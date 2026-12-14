@@ -1,4 +1,4 @@
-.PHONY: dev-core dev-server dev-runner dev-web test-core build-core build-cli build-sidecar dev-desktop
+.PHONY: dev-core dev-server dev-runner dev-web test-core build-core build-cli build-sidecar dev-desktop build-desktop
 
 TARGET_TRIPLE := $(shell rustc -vV 2>/dev/null | sed -n 's/host: //p')
 
@@ -32,4 +32,7 @@ build-sidecar:
 	cd core && go build -trimpath -ldflags="-s -w" -o ../desktop/src-tauri/binaries/flowdeck-core-$(TARGET_TRIPLE) ./cmd/flowdeck-core
 
 dev-desktop:
-	cd desktop && npx @tauri-apps/cli dev
+	cd desktop && npm run dev
+
+build-desktop: build-sidecar
+	cd desktop && npm run build

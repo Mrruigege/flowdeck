@@ -25,5 +25,6 @@ desktop/node_modules/
 
 # Tauri & Rust
 desktop/src-tauri/target/
+desktop/src-tauri/gen/
 desktop/src-tauri/binaries/flowdeck-core-*
 !desktop/src-tauri/binaries/.gitkeep

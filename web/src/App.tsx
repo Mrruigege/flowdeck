@@ -165,7 +165,27 @@ export function App() {
   };
 
   useEffect(() => {
-    loadAll();
+    let cancelled = false;
+    const boot = async () => {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        if (cancelled) return;
+        try {
+          await fetchAt<{ mode: string }>(LOCAL_API_BASE, '', '/api/v1/health');
+          break;
+        } catch {
+          if (attempt < 7) {
+            await new Promise((r) => setTimeout(r, 350));
+          }
+        }
+      }
+      if (!cancelled) {
+        await loadAll();
+      }
+    };
+    boot();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const switchEndpoint = async (next: 'local' | 'remote') => {

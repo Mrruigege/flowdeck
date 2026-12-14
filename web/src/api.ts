@@ -4,7 +4,22 @@ interface ApiEnvelope<T> {
   error?: string;
 }
 
-export const LOCAL_API_BASE = import.meta.env.VITE_API_BASE || '';
+function detectLocalApiBase(): string {
+  const envBase = import.meta.env.VITE_API_BASE;
+  if (envBase) return envBase.replace(/\/+$/, '');
+  if (typeof window !== 'undefined') {
+    const isTauri =
+      '__TAURI_INTERNALS__' in window ||
+      window.location.protocol === 'tauri:' ||
+      window.location.hostname === 'tauri.localhost';
+    if (isTauri) {
+      return 'http://127.0.0.1:18420';
+    }
+  }
+  return '';
+}
+
+export const LOCAL_API_BASE = detectLocalApiBase();
 
 export interface RemoteProfile {
   serverUrl: string;
