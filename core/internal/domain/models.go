@@ -166,9 +166,9 @@ type StageExecution struct {
 	Model            string       `gorm:"size:128" json:"model,omitempty"`
 	Status           string       `gorm:"size:32;default:PENDING;not null" json:"status"` // PENDING | RUNNING | WAITING_APPROVAL | COMPLETED | FAILED | REJECTED
 	Attempt          int          `gorm:"default:1;not null" json:"attempt"`
-	InputPrompt      string       `gorm:"type:text" json:"inputPrompt,omitempty"`
-	OutputSummary    string       `gorm:"type:text" json:"outputSummary,omitempty"`
-	LogsText         string       `gorm:"type:text" json:"logsText,omitempty"`
+	InputPrompt      string       `gorm:"type:longtext" json:"inputPrompt,omitempty"`
+	OutputSummary    string       `gorm:"type:longtext" json:"outputSummary,omitempty"`
+	LogsText         string       `gorm:"type:longtext" json:"logsText,omitempty"`
 	PromptTokens     int          `gorm:"default:0;not null" json:"promptTokens"`
 	CompletionTokens int          `gorm:"default:0;not null" json:"completionTokens"`
 	DurationMs       int64        `gorm:"default:0;not null" json:"durationMs"`
@@ -190,7 +190,7 @@ type Artifact struct {
 	Scope          Scope     `gorm:"size:16;not null;index" json:"scope"`
 	Kind           string    `gorm:"size:32;not null;index" json:"kind"` // PRD | TECH_PLAN | GIT_DIFF | TEST_REPORT | SUMMARY
 	Title          string    `gorm:"size:255;not null" json:"title"`
-	Content        string    `gorm:"type:text;not null" json:"content"`
+	Content        string    `gorm:"type:longtext;not null" json:"content"`
 	MetadataJSON   string    `gorm:"type:text" json:"metadataJson,omitempty"`
 	OriginUID      string    `gorm:"size:64;index" json:"originUid,omitempty"`
 	CreatedAt      time.Time `json:"createdAt"`
@@ -311,7 +311,7 @@ type SkillDefinition struct {
 	Scope       Scope     `gorm:"size:16;default:TEAM;not null;index" json:"scope"`
 	Name        string    `gorm:"size:128;not null" json:"name"`
 	Description string    `gorm:"size:512" json:"description"`
-	ContentMd   string    `gorm:"type:text;not null" json:"contentMd"`
+	ContentMd   string    `gorm:"type:longtext;not null" json:"contentMd"`
 	SourceType  string    `gorm:"size:32;default:INLINE;not null" json:"sourceType"`
 	SourcePath  string    `gorm:"size:512" json:"sourcePath,omitempty"`
 	Builtin     bool      `gorm:"default:false;not null" json:"builtin"`

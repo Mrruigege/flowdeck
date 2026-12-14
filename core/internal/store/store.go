@@ -1,20 +1,51 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/auth"
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/glebarez/sqlite"
+	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
+
+var safeMySQLIdentRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+func ensureMySQLDatabase(dsn string) error {
+	cfg, err := gomysql.ParseDSN(dsn)
+	if err != nil {
+		return fmt.Errorf("parse mysql dsn: %w", err)
+	}
+	dbName := strings.TrimSpace(cfg.DBName)
+	if dbName == "" {
+		return nil
+	}
+	if !safeMySQLIdentRe.MatchString(dbName) {
+		return fmt.Errorf("unsafe mysql database name %q", dbName)
+	}
+	adminCfg := *cfg
+	adminCfg.DBName = ""
+	rawDB, err := sql.Open("mysql", adminCfg.FormatDSN())
+	if err != nil {
+		return err
+	}
+	defer rawDB.Close()
+	_, err = rawDB.Exec(fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", dbName))
+	if err != nil {
+		return fmt.Errorf("auto-create database %q failed (%w); please run: CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;", dbName, err, dbName)
+	}
+	return nil
+}
 
 // Open initializes either SQLite (local desktop / quick preview) or MySQL 8 (team production server).
 func Open(driver, dsn string) (*gorm.DB, error) {
@@ -30,6 +61,14 @@ func Open(driver, dsn string) (*gorm.DB, error) {
 		db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
 			Logger: logger.Default.LogMode(logger.Silent),
 		})
+		if err != nil && strings.Contains(err.Error(), "1049") {
+			if createErr := ensureMySQLDatabase(dsn); createErr != nil {
+				return nil, fmt.Errorf("open mysql: %w", createErr)
+			}
+			db, err = gorm.Open(mysql.Open(dsn), &gorm.Config{
+				Logger: logger.Default.LogMode(logger.Silent),
+			})
+		}
 		if err != nil {
 			return nil, fmt.Errorf("open mysql: %w", err)
 		}
