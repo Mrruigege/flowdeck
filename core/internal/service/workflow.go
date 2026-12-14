@@ -134,6 +134,12 @@ func (s *WorkflowService) StartRun(ctx context.Context, in StartRunInput) (*doma
 	if repoPath == "" {
 		repoPath = strings.TrimSpace(req.RepoPath)
 	}
+	if repoPath == "" && req.ProjectUID != "" {
+		var proj domain.Project
+		if s.db.Where("uid = ?", req.ProjectUID).First(&proj).Error == nil {
+			repoPath = strings.TrimSpace(proj.RepoPath)
+		}
+	}
 
 	var wtPath, branchName, baseCommit string
 	if repoPath != "" {
@@ -274,6 +280,18 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 				Status:           "WAITING_APPROVAL",
 				Summary:          fmt.Sprintf("阶段「%s」等待人工审阅 Git Diff", nodeName),
 			})
+			_ = s.db.Create(&domain.InboxItem{
+				UID:      "ibx_" + uuid.NewString()[:8],
+				SpaceUID: run.SpaceUID,
+				Scope:    run.Scope,
+				Category: "APPROVAL",
+				Severity: "WARNING",
+				Title:    fmt.Sprintf("待审批 [%s] %s", req.Code, req.Title),
+				Body:     fmt.Sprintf("阶段「%s」已生成 Git Diff 快照（分支 %s），请审阅并执行通过或打回修复。", nodeName, fallback(run.BranchName, "-")),
+				RefType:  "RUN",
+				RefUID:   run.UID,
+				Status:   "UNREAD",
+			}).Error
 			return
 
 		case "parallel":
@@ -545,7 +563,7 @@ func (s *WorkflowService) executeSingleNode(
 		Env:      env,
 	}
 	if bot != nil {
-		execReq.SystemPrompt = bot.SystemPrompt
+		execReq.SystemPrompt = composeBotSystemPrompt(s.db, bot)
 		execReq.BaseURL = bot.BaseURL
 		execReq.APIKeyEnv = bot.APIKeyEnv
 	}
@@ -1064,6 +1082,13 @@ func (s *WorkflowService) buildStagePrompt(run *domain.WorkflowRun, req *domain.
 		b.WriteString(fmt.Sprintf("Worktree 分支: %s\n", run.BranchName))
 	}
 
+	if req.ProjectUID != "" {
+		var proj domain.Project
+		if s.db.Where("uid = ?", req.ProjectUID).First(&proj).Error == nil && strings.TrimSpace(proj.ProjectRules) != "" {
+			b.WriteString("\n## 项目规范 (" + proj.Name + ")\n" + proj.ProjectRules + "\n")
+		}
+	}
+
 	var memories []domain.MemoryItem
 	_ = s.db.Where("pinned = ?", true).
 		Order("CASE WHEN layer = 'TEAM_GLOBAL' THEN 0 WHEN layer = 'TEAM_PROJECT' THEN 1 ELSE 2 END, id ASC").
@@ -1121,6 +1146,18 @@ func (s *WorkflowService) failRun(run *domain.WorkflowRun, req *domain.Requireme
 			Status:           "FAILED",
 			Summary:          msg,
 		})
+		_ = s.db.Create(&domain.InboxItem{
+			UID:      "ibx_" + uuid.NewString()[:8],
+			SpaceUID: run.SpaceUID,
+			Scope:    run.Scope,
+			Category: "ERROR",
+			Severity: "ERROR",
+			Title:    fmt.Sprintf("执行异常 [%s] %s", req.Code, req.Title),
+			Body:     truncateStr(msg, 360),
+			RefType:  "RUN",
+			RefUID:   run.UID,
+			Status:   "UNREAD",
+		}).Error
 	}
 }
 

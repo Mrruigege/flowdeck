@@ -8,16 +8,46 @@ export interface Space {
   description: string;
 }
 
+export interface ProjectRepository {
+  uid: string;
+  projectUid: string;
+  name: string;
+  repoRole: string;
+  repoPath: string;
+  gitRemoteUrl?: string;
+  baseBranch: string;
+  primaryRepo: boolean;
+}
+
+export interface Project {
+  uid: string;
+  code: string;
+  spaceUid: string;
+  scope: Scope;
+  name: string;
+  description: string;
+  repoPath?: string;
+  gitRemoteUrl?: string;
+  baseBranch: string;
+  branchPrefix: string;
+  mergeStrategy: string;
+  projectRules?: string;
+  repositories?: ProjectRepository[];
+  createdAt: string;
+}
+
 export interface Requirement {
   uid: string;
   code: string;
   spaceUid: string;
+  projectUid?: string;
   scope: Scope;
   title: string;
   description: string;
   status: string;
   priority: string;
   sourceType: string;
+  sourceRef?: string;
   repoPath?: string;
   assignee?: string;
   executionMode: string;
@@ -40,6 +70,8 @@ export interface BotAgent {
   apiKeyEnv?: string;
   systemPrompt?: string;
   runnerTag?: string;
+  skillUidsCsv?: string;
+  mcpToolUidsCsv?: string;
   enabled: boolean;
 }
 
@@ -191,6 +223,19 @@ export interface RemoteBridgeStatus {
   lastError?: string;
 }
 
+export interface SkillDefinition {
+  uid: string;
+  code: string;
+  spaceUid: string;
+  scope: Scope;
+  name: string;
+  description: string;
+  contentMd: string;
+  sourceType: string;
+  builtin: boolean;
+  enabled: boolean;
+}
+
 export interface MCPTool {
   uid: string;
   spaceUid: string;
@@ -205,6 +250,22 @@ export interface MCPTool {
   enabled: boolean;
 }
 
+export interface MCPToolCallLog {
+  uid: string;
+  toolUid: string;
+  toolName: string;
+  callerSource: string;
+  httpMethod: string;
+  resolvedUrl: string;
+  requestArgsJson?: string;
+  statusCode: number;
+  success: boolean;
+  elapsedMs: number;
+  errorMessage?: string;
+  responsePreview?: string;
+  createdAt: string;
+}
+
 export interface NotificationChannel {
   uid: string;
   spaceUid: string;
@@ -215,6 +276,119 @@ export interface NotificationChannel {
   secretEnv?: string;
   eventsCsv: string;
   enabled: boolean;
+}
+
+export interface ChatSession {
+  uid: string;
+  spaceUid: string;
+  scope: Scope;
+  botUid: string;
+  botName: string;
+  projectUid?: string;
+  title: string;
+  messageCount: number;
+  lastMessageAt?: string;
+  createdAt: string;
+}
+
+export interface ChatMessage {
+  uid: string;
+  sessionUid: string;
+  role: 'user' | 'assistant' | string;
+  content: string;
+  toolEventsJson?: string;
+  elapsedMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  modelName?: string;
+  status: string;
+  errorMessage?: string;
+  createdAt: string;
+}
+
+export interface AutopilotJob {
+  uid: string;
+  code: string;
+  spaceUid: string;
+  scope: Scope;
+  name: string;
+  description: string;
+  runbook: string;
+  botUid: string;
+  botName?: string;
+  projectUid?: string;
+  triggerType: 'CRON' | 'WEBHOOK' | 'MANUAL' | string;
+  cronExpr?: string;
+  webhookToken?: string;
+  dryRun: boolean;
+  enabled: boolean;
+  lastRunAt?: string;
+  lastStatus?: string;
+}
+
+export interface AutopilotRun {
+  uid: string;
+  jobUid: string;
+  triggerSource: string;
+  status: string;
+  triggerPayload?: string;
+  outputSummary?: string;
+  errorMessage?: string;
+  promptTokens: number;
+  completionTokens: number;
+  durationMs: number;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface InboxItem {
+  uid: string;
+  spaceUid: string;
+  scope: Scope;
+  category: 'APPROVAL' | 'ERROR' | 'DONE' | 'AUTOPILOT' | 'SYSTEM' | string;
+  severity: 'INFO' | 'WARNING' | 'ERROR' | string;
+  title: string;
+  body: string;
+  refType?: string;
+  refUid?: string;
+  status: 'UNREAD' | 'READ' | 'ARCHIVED' | string;
+  createdAt: string;
+}
+
+export interface AnalyticsOverview {
+  totalRequirements: number;
+  doneRequirements: number;
+  waitingReview: number;
+  runningCount: number;
+  completionRate: number;
+  totalRuns: number;
+  approvedRuns: number;
+  failedRuns: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  estimatedCostUsd: number;
+  unreadInbox: number;
+  onlineRunners: number;
+  mcpTotalCalls: number;
+  mcpSuccessCalls: number;
+  botStats: Array<{
+    botName: string;
+    executorKind: string;
+    calls: number;
+    failures: number;
+    promptTokens: number;
+    completionTokens: number;
+    avgDurationMs: number;
+    estimatedCostUsd: number;
+  }>;
+  stageBottlenecks: Array<{
+    nodeKey: string;
+    nodeName: string;
+    executions: number;
+    retries: number;
+    failures: number;
+    avgDurationMs: number;
+  }>;
 }
 
 export interface ImportPackSummary {

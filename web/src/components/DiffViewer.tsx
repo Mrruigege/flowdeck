@@ -145,11 +145,12 @@ export function DiffViewer({
 
   if (!diffArtifact || files.length === 0) {
     return (
-      <div className="fd-empty-box">
-        <p>当前尚未捕获到 Worktree Git Diff 变更。</p>
+      <div className="empty-state">
+        <FileCode2 size={22} />
+        <span>尚未捕获到 Worktree Git Diff 变更</span>
         {canRefresh && onRefreshDiff && (
-          <button type="button" className="fd-btn fd-btn-sm" onClick={handleRefresh} disabled={refreshing}>
-            <RefreshCw size={13} /> {refreshing ? '刷新中...' : '重新捕获 Worktree Diff'}
+          <button type="button" className="btn btn-xs" onClick={handleRefresh} disabled={refreshing}>
+            <RefreshCw size={12} /> {refreshing ? '刷新中...' : '重新捕获 Diff'}
           </button>
         )}
       </div>
@@ -157,40 +158,40 @@ export function DiffViewer({
   }
 
   return (
-    <div className="fd-diff-wrap">
-      <div className="fd-diff-toolbar">
-        <div className="fd-diff-summary">
-          <strong>{diffArtifact.title}</strong>
-          {branchName && <span className="fd-code">branch: {branchName}</span>}
-          <span className="fd-muted">点击任意代码行号即可添加行内审阅批注（打回时自动注入 AI 上下文）</span>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <strong style={{ fontSize: 12.5 }}>{diffArtifact.title}</strong>
+          {branchName && <span className="pill is-cyan mono">{branchName}</span>}
+          <span className="muted">点击行号添加行内批注</span>
         </div>
         {canRefresh && onRefreshDiff && (
-          <button type="button" className="fd-btn fd-btn-sm" onClick={handleRefresh} disabled={refreshing}>
-            <RefreshCw size={13} /> {refreshing ? '刷新中...' : '刷新 Diff'}
+          <button type="button" className="btn btn-xs" onClick={handleRefresh} disabled={refreshing}>
+            <RefreshCw size={11} /> {refreshing ? '刷新中...' : '刷新 Diff'}
           </button>
         )}
       </div>
 
       {files.map((file) => (
-        <div key={file.path} className="fd-diff-file">
-          <div className="fd-diff-file-head">
-            <span className="fd-diff-file-path">
-              <FileCode2 size={14} /> {file.path}
+        <div key={file.path} className="diff-file-card">
+          <div className="diff-file-head">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <FileCode2 size={13} /> {file.path}
             </span>
-            <span className="fd-diff-file-stat">
-              <span className="fd-stat-add">+{file.additions}</span>
-              <span className="fd-stat-del">-{file.deletions}</span>
+            <span style={{ display: 'inline-flex', gap: 6 }}>
+              <span style={{ color: 'var(--green)' }}>+{file.additions}</span>
+              <span style={{ color: 'var(--red)' }}>-{file.deletions}</span>
             </span>
           </div>
 
-          <div className="fd-diff-table" role="region" aria-label={`Diff for ${file.path}`}>
+          <div style={{ overflowX: 'auto' }}>
             {file.lines.map((line, idx) => {
               if (line.kind === 'hunk') {
                 return (
-                  <div key={idx} className="fd-diff-row is-hunk">
-                    <span className="fd-diff-ln" />
-                    <span className="fd-diff-ln" />
-                    <code className="fd-diff-code">{line.text}</code>
+                  <div key={idx} className="diff-row is-hunk">
+                    <span className="diff-ln" />
+                    <span className="diff-ln" />
+                    <code className="diff-code">{line.text}</code>
                   </div>
                 );
               }
@@ -204,11 +205,11 @@ export function DiffViewer({
 
               return (
                 <React.Fragment key={idx}>
-                  <div className={`fd-diff-row is-${line.kind}`}>
-                    <span className="fd-diff-ln">{line.oldLine ?? ''}</span>
+                  <div className={`diff-row is-${line.kind}`}>
+                    <span className="diff-ln">{line.oldLine ?? ''}</span>
                     <button
                       type="button"
-                      className="fd-diff-ln fd-diff-ln-btn"
+                      className="diff-ln diff-ln-btn"
                       title={`在第 ${targetNum} 行添加批注`}
                       onClick={() => {
                         setDraftTarget({ filePath: file.path, lineNumber: targetNum, side });
@@ -216,10 +217,10 @@ export function DiffViewer({
                       }}
                     >
                       {line.newLine ?? ''}
-                      <MessageSquarePlus size={11} className="fd-ln-icon" />
+                      <MessageSquarePlus size={10} className="ln-plus" />
                     </button>
-                    <code className="fd-diff-code">
-                      <span className="fd-diff-sign">
+                    <code className="diff-code">
+                      <span style={{ opacity: 0.65, display: 'inline-block', width: 12 }}>
                         {line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}
                       </span>
                       {line.text}
@@ -227,43 +228,39 @@ export function DiffViewer({
                   </div>
 
                   {lineComments.map((c) => (
-                    <div key={c.uid} className={`fd-inline-comment ${c.resolved ? 'is-resolved' : ''}`}>
-                      <div className="fd-inline-comment-head">
-                        <strong>{c.author}</strong>
-                        <span className="fd-code">
-                          {c.filePath}:{c.lineNumber} ({c.side})
+                    <div key={c.uid} className={`diff-inline-cmt ${c.resolved ? 'is-resolved' : ''}`}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <strong>{c.author}</strong>
+                          <span className="mono muted">
+                            {c.filePath}:{c.lineNumber}
+                          </span>
                         </span>
-                        <button
-                          type="button"
-                          className="fd-btn fd-btn-xs"
-                          onClick={() => onToggleResolve(c.uid)}
-                        >
-                          <Check size={11} /> {c.resolved ? '已解决' : '标记已解决'}
+                        <button type="button" className="btn btn-xs" onClick={() => onToggleResolve(c.uid)}>
+                          <Check size={11} /> {c.resolved ? '已解决' : '标记解决'}
                         </button>
                       </div>
-                      <div className="fd-inline-comment-body">{c.body}</div>
+                      <div>{c.body}</div>
                     </div>
                   ))}
 
                   {isDraftOpen && (
-                    <form className="fd-inline-form" onSubmit={submitComment}>
-                      <div className="fd-inline-form-meta">
-                        在 <code>{file.path}:{targetNum}</code> 添加行内审阅批注
-                      </div>
-                      <div className="fd-inline-form-row">
-                        <input
-                          autoFocus
-                          value={draftBody}
-                          onChange={(e) => setDraftBody(e.target.value)}
-                          placeholder="输入需要 AI 修复的具体意见，例如：请补充空值校验与单测..."
-                        />
-                        <button type="submit" className="fd-btn fd-btn-primary fd-btn-sm" disabled={saving || !draftBody.trim()}>
-                          <Send size={12} /> 添加批注
-                        </button>
-                        <button type="button" className="fd-btn fd-btn-sm" onClick={() => setDraftTarget(null)}>
-                          取消
-                        </button>
-                      </div>
+                    <form className="diff-inline-form" onSubmit={submitComment}>
+                      <span className="mono muted">{file.path}:{targetNum}</span>
+                      <input
+                        autoFocus
+                        className="input"
+                        style={{ flex: 1 }}
+                        value={draftBody}
+                        onChange={(e) => setDraftBody(e.target.value)}
+                        placeholder="输入行内审阅意见（打回时自动注入 AI 修复上下文）..."
+                      />
+                      <button type="submit" className="btn btn-ink btn-xs" disabled={saving || !draftBody.trim()}>
+                        <Send size={11} /> 添加批注
+                      </button>
+                      <button type="button" className="btn btn-xs" onClick={() => setDraftTarget(null)}>
+                        取消
+                      </button>
                     </form>
                   )}
                 </React.Fragment>
@@ -272,23 +269,6 @@ export function DiffViewer({
           </div>
         </div>
       ))}
-
-      {comments.length > 0 && (
-        <div className="fd-comment-summary">
-          <strong>当前运行累计批注（{comments.length} 条，未解决 {comments.filter((c) => !c.resolved).length} 条）</strong>
-          <div className="fd-list">
-            {comments.map((c) => (
-              <div key={c.uid} className="fd-comment-chip">
-                <span className="fd-code">{c.filePath}:{c.lineNumber}</span>
-                <span>{c.body}</span>
-                <span className={`fd-badge ${c.resolved ? 'is-ok' : 'is-warn'}`}>
-                  {c.resolved ? '已解决' : '待修复'}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -25,6 +25,8 @@ type Server struct {
 	hub        *runner.Hub
 	bridge     *runner.RemoteBridge
 	workflow   *service.WorkflowService
+	chat       *service.ChatService
+	autopilot  *service.AutopilotService
 	mcpGateway *mcp.Gateway
 	mux        *http.ServeMux
 }
@@ -42,11 +44,17 @@ func NewServer(cfg *config.Config, db *gorm.DB) *Server {
 		hub:        hub,
 		bridge:     runner.NewRemoteBridge(cfg.DataDir, reg),
 		workflow:   wf,
+		chat:       service.NewChatService(db, reg),
+		autopilot:  service.NewAutopilotService(db, reg),
 		mcpGateway: mcp.NewGateway(db, nil),
 		mux:        http.NewServeMux(),
 	}
 	s.routes()
 	return s
+}
+
+func (s *Server) AutopilotService() *service.AutopilotService {
+	return s.autopilot
 }
 
 func (s *Server) Close() {
@@ -128,10 +136,49 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/mcp/tools", s.requireRole(domain.RoleMember, s.handleCreateMCPTool))
 	s.mux.HandleFunc("DELETE /api/v1/mcp/tools/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteMCPTool))
 	s.mux.HandleFunc("POST /api/v1/mcp/tools/{uid}/invoke", s.requireRole(domain.RoleMember, s.handleInvokeMCPTool))
+	s.mux.HandleFunc("GET /api/v1/mcp/logs", s.requireRole(domain.RoleViewer, s.handleListMCPLogs))
 	s.mux.HandleFunc("GET /api/v1/channels", s.requireRole(domain.RoleViewer, s.handleListChannels))
 	s.mux.HandleFunc("POST /api/v1/channels", s.requireRole(domain.RoleMember, s.handleCreateChannel))
 	s.mux.HandleFunc("DELETE /api/v1/channels/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteChannel))
 	s.mux.HandleFunc("POST /api/v1/channels/{uid}/test", s.requireRole(domain.RoleMember, s.handleTestChannel))
+
+	// DevFlow Core Modules: Projects, Templates CRUD, Skills, AI Chat, Autopilots, Inbox, Analytics
+	s.mux.HandleFunc("GET /api/v1/projects", s.requireRole(domain.RoleViewer, s.handleListProjects))
+	s.mux.HandleFunc("POST /api/v1/projects", s.requireRole(domain.RoleMember, s.handleCreateProject))
+	s.mux.HandleFunc("PATCH /api/v1/projects/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateProject))
+	s.mux.HandleFunc("DELETE /api/v1/projects/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteProject))
+	s.mux.HandleFunc("POST /api/v1/projects/{uid}/repos", s.requireRole(domain.RoleMember, s.handleAddProjectRepo))
+	s.mux.HandleFunc("DELETE /api/v1/projects/{uid}/repos/{repoUid}", s.requireRole(domain.RoleMember, s.handleDeleteProjectRepo))
+
+	s.mux.HandleFunc("POST /api/v1/templates", s.requireRole(domain.RoleMember, s.handleCreateTemplate))
+	s.mux.HandleFunc("PATCH /api/v1/templates/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateTemplate))
+	s.mux.HandleFunc("DELETE /api/v1/templates/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteTemplate))
+
+	s.mux.HandleFunc("GET /api/v1/skills", s.requireRole(domain.RoleViewer, s.handleListSkills))
+	s.mux.HandleFunc("POST /api/v1/skills", s.requireRole(domain.RoleMember, s.handleCreateSkill))
+	s.mux.HandleFunc("PATCH /api/v1/skills/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateSkill))
+	s.mux.HandleFunc("DELETE /api/v1/skills/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteSkill))
+
+	s.mux.HandleFunc("GET /api/v1/chat/sessions", s.requireRole(domain.RoleViewer, s.handleListChatSessions))
+	s.mux.HandleFunc("POST /api/v1/chat/sessions", s.requireRole(domain.RoleMember, s.handleCreateChatSession))
+	s.mux.HandleFunc("DELETE /api/v1/chat/sessions/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteChatSession))
+	s.mux.HandleFunc("GET /api/v1/chat/sessions/{uid}/messages", s.requireRole(domain.RoleViewer, s.handleListChatMessages))
+	s.mux.HandleFunc("POST /api/v1/chat/sessions/{uid}/messages", s.requireRole(domain.RoleMember, s.handleSendChatMessage))
+
+	s.mux.HandleFunc("GET /api/v1/autopilots", s.requireRole(domain.RoleViewer, s.handleListAutopilots))
+	s.mux.HandleFunc("POST /api/v1/autopilots", s.requireRole(domain.RoleMember, s.handleCreateAutopilot))
+	s.mux.HandleFunc("PATCH /api/v1/autopilots/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateAutopilot))
+	s.mux.HandleFunc("DELETE /api/v1/autopilots/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteAutopilot))
+	s.mux.HandleFunc("POST /api/v1/autopilots/{uid}/trigger", s.requireRole(domain.RoleMember, s.handleTriggerAutopilot))
+	s.mux.HandleFunc("GET /api/v1/autopilots/{uid}/runs", s.requireRole(domain.RoleViewer, s.handleListAutopilotRuns))
+	s.mux.HandleFunc("POST /api/v1/intake/autopilot/{token}", s.handleAutopilotWebhook)
+
+	s.mux.HandleFunc("GET /api/v1/inbox", s.requireRole(domain.RoleViewer, s.handleListInbox))
+	s.mux.HandleFunc("GET /api/v1/inbox/unread-count", s.requireRole(domain.RoleViewer, s.handleInboxUnreadCount))
+	s.mux.HandleFunc("POST /api/v1/inbox/{uid}/read", s.requireRole(domain.RoleMember, s.handleMarkInboxRead))
+	s.mux.HandleFunc("POST /api/v1/inbox/read-all", s.requireRole(domain.RoleMember, s.handleMarkAllInboxRead))
+
+	s.mux.HandleFunc("GET /api/v1/analytics/overview", s.requireRole(domain.RoleViewer, s.handleAnalyticsOverview))
 }
 
 func (s *Server) requireRole(minRole domain.Role, next http.HandlerFunc) http.HandlerFunc {
@@ -326,6 +373,7 @@ func (s *Server) handleListRequirements(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		SpaceUID      string `json:"spaceUid"`
+		ProjectUID    string `json:"projectUid"`
 		Title         string `json:"title"`
 		Description   string `json:"description"`
 		Priority      string `json:"priority"`
@@ -349,10 +397,24 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 			writeErr(w, http.StatusBadRequest, "space not found")
 			return
 		}
-	} else {
+	} else if strings.TrimSpace(in.ProjectUID) != "" {
+		var proj domain.Project
+		if err := s.db.Where("uid = ?", in.ProjectUID).First(&proj).Error; err == nil {
+			_ = s.db.Where("uid = ?", proj.SpaceUID).First(&space).Error
+		}
+	}
+	if space.ID == 0 {
 		if err := s.db.Where("scope = ?", domain.ScopePersonal).First(&space).Error; err != nil {
 			writeErr(w, http.StatusInternalServerError, "default personal space missing")
 			return
+		}
+	}
+
+	projectUID := strings.TrimSpace(in.ProjectUID)
+	if projectUID == "" {
+		var defProj domain.Project
+		if s.db.Where("scope = ?", space.Scope).Order("id ASC").First(&defProj).Error == nil {
+			projectUID = defProj.UID
 		}
 	}
 
@@ -369,6 +431,7 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		UID:           "req_" + uuid.NewString()[:8],
 		Code:          fmt.Sprintf("FD-%d", 101+total),
 		SpaceUID:      space.UID,
+		ProjectUID:    projectUID,
 		Scope:         space.Scope,
 		Title:         strings.TrimSpace(in.Title),
 		Description:   strings.TrimSpace(in.Description),
@@ -471,8 +534,10 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		Model        string              `json:"model"`
 		BaseURL      string              `json:"baseUrl"`
 		APIKeyEnv    string              `json:"apiKeyEnv"`
-		SystemPrompt string              `json:"systemPrompt"`
-		RunnerTag    string              `json:"runnerTag"`
+		SystemPrompt   string              `json:"systemPrompt"`
+		RunnerTag      string              `json:"runnerTag"`
+		SkillUIDsCSV   string              `json:"skillUidsCsv"`
+		MCPToolUIDsCSV string              `json:"mcpToolUidsCsv"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
@@ -516,9 +581,11 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		Model:        strings.TrimSpace(in.Model),
 		BaseURL:      strings.TrimSpace(in.BaseURL),
 		APIKeyEnv:    strings.TrimSpace(in.APIKeyEnv),
-		SystemPrompt: strings.TrimSpace(in.SystemPrompt),
-		RunnerTag:    strings.TrimSpace(in.RunnerTag),
-		Enabled:      true,
+		SystemPrompt:   strings.TrimSpace(in.SystemPrompt),
+		RunnerTag:      strings.TrimSpace(in.RunnerTag),
+		SkillUIDsCSV:   strings.TrimSpace(in.SkillUIDsCSV),
+		MCPToolUIDsCSV: strings.TrimSpace(in.MCPToolUIDsCSV),
+		Enabled:        true,
 	}
 	if err := s.db.Create(&bot).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -547,8 +614,10 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		Model        *string              `json:"model"`
 		BaseURL      *string              `json:"baseUrl"`
 		APIKeyEnv    *string              `json:"apiKeyEnv"`
-		SystemPrompt *string              `json:"systemPrompt"`
-		Enabled      *bool                `json:"enabled"`
+		SystemPrompt   *string              `json:"systemPrompt"`
+		SkillUIDsCSV   *string              `json:"skillUidsCsv"`
+		MCPToolUIDsCSV *string              `json:"mcpToolUidsCsv"`
+		Enabled        *bool                `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
@@ -575,6 +644,12 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.SystemPrompt != nil {
 		updates["system_prompt"] = strings.TrimSpace(*in.SystemPrompt)
+	}
+	if in.SkillUIDsCSV != nil {
+		updates["skill_uids_csv"] = strings.TrimSpace(*in.SkillUIDsCSV)
+	}
+	if in.MCPToolUIDsCSV != nil {
+		updates["mcp_tool_uids_csv"] = strings.TrimSpace(*in.MCPToolUIDsCSV)
 	}
 	if in.Enabled != nil {
 		updates["enabled"] = *in.Enabled

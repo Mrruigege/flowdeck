@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -143,7 +144,7 @@ func (g *Gateway) HandleRPC(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		res, err := g.InvokeTool(r.Context(), tool, params.Arguments)
+		res, err := g.InvokeToolWithSource(r.Context(), tool, params.Arguments, "MCP_RPC")
 		if err != nil {
 			writeRPC(w, rpcResponse{
 				JSONRPC: "2.0",
@@ -175,13 +176,34 @@ func (g *Gateway) HandleRPC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) InvokeTool(ctx context.Context, tool domain.MCPTool, args map[string]any) (*InvokeResult, error) {
+	return g.InvokeToolWithSource(ctx, tool, args, "UI_TEST")
+}
+
+func (g *Gateway) InvokeToolWithSource(ctx context.Context, tool domain.MCPTool, args map[string]any, source string) (*InvokeResult, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
+	start := time.Now()
 	targetURL := interpolateURL(tool.URLTemplate, args)
 	method := strings.ToUpper(strings.TrimSpace(tool.Method))
 	if method == "" {
 		method = http.MethodGet
+	}
+	argsRaw, _ := json.Marshal(args)
+	logEntry := domain.MCPToolCallLog{
+		UID:             "mcl_" + uuid.NewString()[:8],
+		ToolUID:         tool.UID,
+		ToolName:        tool.Name,
+		CallerSource:    source,
+		HTTPMethod:      method,
+		ResolvedURL:     targetURL,
+		RequestArgsJSON: string(argsRaw),
+	}
+	saveLog := func() {
+		logEntry.ElapsedMs = time.Since(start).Milliseconds()
+		if g.db != nil {
+			_ = g.db.Create(&logEntry).Error
+		}
 	}
 
 	var bodyReader io.Reader
@@ -197,6 +219,8 @@ func (g *Gateway) InvokeTool(ctx context.Context, tool domain.MCPTool, args map[
 
 	httpReq, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
 	if err != nil {
+		logEntry.ErrorMessage = err.Error()
+		saveLog()
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 	if bodyReader != nil {
@@ -214,18 +238,35 @@ func (g *Gateway) InvokeTool(ctx context.Context, tool domain.MCPTool, args map[
 
 	resp, err := g.client.Do(httpReq)
 	if err != nil {
+		logEntry.ErrorMessage = err.Error()
+		saveLog()
 		return nil, fmt.Errorf("upstream HTTP call failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil {
+		logEntry.ErrorMessage = err.Error()
+		saveLog()
 		return nil, err
 	}
+	isErr := resp.StatusCode < 200 || resp.StatusCode >= 300
+	preview := string(raw)
+	if len(preview) > 1200 {
+		preview = preview[:1200] + "...(truncated)"
+	}
+	logEntry.StatusCode = resp.StatusCode
+	logEntry.Success = !isErr
+	logEntry.ResponsePreview = preview
+	if isErr {
+		logEntry.ErrorMessage = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	saveLog()
+
 	return &InvokeResult{
 		StatusCode: resp.StatusCode,
 		Body:       string(raw),
-		IsError:    resp.StatusCode < 200 || resp.StatusCode >= 300,
+		IsError:    isErr,
 	}, nil
 }
 

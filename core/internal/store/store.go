@@ -48,7 +48,16 @@ func OpenSQLite(dsn string) (*gorm.DB, error) {
 		&domain.AuthToken{},
 		&domain.RunnerNode{},
 		&domain.MCPTool{},
+		&domain.MCPToolCallLog{},
 		&domain.NotificationChannel{},
+		&domain.Project{},
+		&domain.ProjectRepository{},
+		&domain.SkillDefinition{},
+		&domain.ChatSession{},
+		&domain.ChatMessage{},
+		&domain.AutopilotJob{},
+		&domain.AutopilotRun{},
+		&domain.InboxItem{},
 	); err != nil {
 		return nil, err
 	}
@@ -228,6 +237,7 @@ func seedDefaults(db *gorm.DB) error {
 			UID:           "req_" + uuid.NewString()[:8],
 			Code:          "FD-101",
 			SpaceUID:      teamSpace.UID,
+			ProjectUID:    "prj_flowdeck_core",
 			Scope:         domain.ScopeTeam,
 			Title:         "实现 Git Worktree 可视化 Diff 审阅与行内批注回流",
 			Description:   "团队需求示例：编码阶段由开发者本机 Runner 执行，Diff 与摘要自动收敛回团队工作区；审批不通过时携带行内批注自动打回重做。",
@@ -241,6 +251,7 @@ func seedDefaults(db *gorm.DB) error {
 			UID:           "req_" + uuid.NewString()[:8],
 			Code:          "FD-102",
 			SpaceUID:      personalSpace.UID,
+			ProjectUID:    "prj_personal_lab",
 			Scope:         domain.ScopePersonal,
 			Title:         "本地原型：测试 Ollama 本地模型做日志脱敏总结",
 			Description:   "个人实验示例：先在本地零审批跑通，验证有效后可一键 Promote 到团队空间共享。",
@@ -336,6 +347,140 @@ func ensureMVPDefaults(db *gorm.DB) error {
 		}
 		if err := db.Create(&seedTool).Error; err != nil {
 			return err
+		}
+	}
+
+	var projCnt int64
+	db.Model(&domain.Project{}).Count(&projCnt)
+	if projCnt == 0 {
+		projects := []domain.Project{
+			{
+				UID:           "prj_flowdeck_core",
+				Code:          "flowdeck",
+				SpaceUID:      "spc_team_default",
+				Scope:         domain.ScopeTeam,
+				Name:          "FlowDeck 研发工作台",
+				Description:   "核心团队项目：支持多仓库 Worktree 隔离开发、并行门禁校验与 Diff 审批回流。",
+				BaseBranch:    "main",
+				BranchPrefix:  "flowdeck/",
+				MergeStrategy: "CREATE_MR",
+				ProjectRules:  "1. 任何核心改动需补充 `-race` 单元测试；2. 不允许将明文 API Key 写入仓库或数据库。",
+			},
+			{
+				UID:           "prj_personal_lab",
+				Code:          "local-lab",
+				SpaceUID:      "spc_personal_default",
+				Scope:         domain.ScopePersonal,
+				Name:          "个人实验沙箱",
+				Description:   "本机私有实验项目：快速验证新模型、Prompt 与本地工具链，成熟后可一键 Promote 至团队项目。",
+				BaseBranch:    "main",
+				BranchPrefix:  "lab/",
+				MergeStrategy: "PATCH_ONLY",
+				ProjectRules:  "优先最小化改动并输出中文总结。",
+			},
+		}
+		for i := range projects {
+			if err := db.Create(&projects[i]).Error; err != nil {
+				return err
+			}
+		}
+		// Backfill existing unlinked requirements into default projects
+		db.Model(&domain.Requirement{}).Where("project_uid = '' AND scope = ?", domain.ScopeTeam).Update("project_uid", "prj_flowdeck_core")
+		db.Model(&domain.Requirement{}).Where("project_uid = '' AND scope = ?", domain.ScopePersonal).Update("project_uid", "prj_personal_lab")
+	}
+
+	var skillCnt int64
+	db.Model(&domain.SkillDefinition{}).Count(&skillCnt)
+	if skillCnt == 0 {
+		skills := []domain.SkillDefinition{
+			{
+				UID:         "skl_go_tdd",
+				Code:        "go-race-tdd",
+				SpaceUID:    "spc_team_default",
+				Scope:       domain.ScopeTeam,
+				Name:        "Go 并发安全与表驱动单测规范",
+				Description: "指导编码 Agent 在改动 Go 服务时优先补齐 `-race` 竞态安全测试与边界错误校验。",
+				ContentMd:   "# Go 并发与测试 Skill\n- 所有共享状态读写必须加锁或使用原子操作。\n- 新增 API 必须编写 `httptest` 端到端用例并运行 `go test -race ./...`。\n- 禁止忽略 `error` 返回值。",
+				SourceType:  "INLINE",
+				Builtin:     true,
+				Enabled:     true,
+			},
+			{
+				UID:         "skl_diff_review",
+				Code:        "cross-model-review",
+				SpaceUID:    "spc_team_default",
+				Scope:       domain.ScopeTeam,
+				Name:        "跨模型独立代码审查清单",
+				Description: "从安全性、并发竞态、错误处理、性能退化四个维度逐行审查 Git Diff。",
+				ContentMd:   "# Code Review Checklist\n1. **安全**：是否存在注入、越权、明文密钥泄露？\n2. **并发**：是否存在数据竞争、Goroutine 泄漏？\n3. **边界**：空值、超时、大输入是否优雅降级？\n4. **可维护性**：是否保持最小变更范围？",
+				SourceType:  "INLINE",
+				Builtin:     true,
+				Enabled:     true,
+			},
+			{
+				UID:         "skl_prd_struct",
+				Code:        "prd-tech-design",
+				SpaceUID:    "spc_team_default",
+				Scope:       domain.ScopeTeam,
+				Name:        "结构化需求拆解与技术方案模板",
+				Description: "统一输出背景目标、核心数据模型变更、API 契约、风险与回滚方案。",
+				ContentMd:   "# 技术方案结构\n- 背景与验收标准\n- 涉及模块与文件路径\n- 核心状态机与接口契约\n- 测试与灰度回滚策略",
+				SourceType:  "INLINE",
+				Builtin:     true,
+				Enabled:     true,
+			},
+		}
+		for i := range skills {
+			if err := db.Create(&skills[i]).Error; err != nil {
+				return err
+			}
+		}
+	}
+
+	var apCnt int64
+	db.Model(&domain.AutopilotJob{}).Count(&apCnt)
+	if apCnt == 0 {
+		var firstBot domain.BotAgent
+		_ = db.Order("id ASC").First(&firstBot).Error
+		jobs := []domain.AutopilotJob{
+			{
+				UID:          "apj_daily_review",
+				Code:         "daily-code-audit",
+				SpaceUID:     "spc_team_default",
+				Scope:        domain.ScopeTeam,
+				Name:         "每日主干代码健康与安全巡检",
+				Description:  "每天上午 9:30 自动检查近 24h 变更、潜在并发风险与测试覆盖率，并沉淀摘要至收件箱。",
+				Runbook:      "检查目标项目近期代码变更，梳理潜在风险点、未处理 TODO 与建议补充的单测清单，输出结构化巡检报告。",
+				BotUID:       firstBot.UID,
+				BotName:      firstBot.Name,
+				ProjectUID:   "prj_flowdeck_core",
+				TriggerType:  "CRON",
+				CronExpr:     "30 9 * * 1-5",
+				WebhookToken: "whk_" + uuid.NewString()[:12],
+				DryRun:       true,
+				Enabled:      true,
+			},
+			{
+				UID:          "apj_alert_triage",
+				Code:         "ci-failure-triage",
+				SpaceUID:     "spc_team_default",
+				Scope:        domain.ScopeTeam,
+				Name:         "CI 构建失败告警自动归因",
+				Description:  "通过 Webhook 接收构建失败日志，自动定位根因并给出修复建议。",
+				Runbook:      "分析传入的构建/测试报错日志，定位失败根因、相关代码位置与最小修复补丁建议。",
+				BotUID:       firstBot.UID,
+				BotName:      firstBot.Name,
+				ProjectUID:   "prj_flowdeck_core",
+				TriggerType:  "WEBHOOK",
+				WebhookToken: "whk_" + uuid.NewString()[:12],
+				DryRun:       true,
+				Enabled:      true,
+			},
+		}
+		for i := range jobs {
+			if err := db.Create(&jobs[i]).Error; err != nil {
+				return err
+			}
 		}
 	}
 	return nil

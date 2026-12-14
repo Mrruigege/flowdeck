@@ -37,6 +37,7 @@ type Requirement struct {
 	UID           string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
 	Code          string    `gorm:"size:32;uniqueIndex;not null" json:"code"`
 	SpaceUID      string    `gorm:"size:64;not null;index" json:"spaceUid"`
+	ProjectUID    string    `gorm:"size:64;index" json:"projectUid,omitempty"`
 	Scope         Scope     `gorm:"size:16;not null;index" json:"scope"`
 	Title         string    `gorm:"size:255;not null" json:"title"`
 	Description   string    `gorm:"type:text" json:"description"`
@@ -67,9 +68,11 @@ type BotAgent struct {
 	Model        string       `gorm:"size:128" json:"model"`
 	BaseURL      string       `gorm:"size:255" json:"baseUrl,omitempty"`
 	APIKeyEnv    string       `gorm:"size:64" json:"apiKeyEnv,omitempty"`
-	SystemPrompt string       `gorm:"type:text" json:"systemPrompt"`
-	RunnerTag    string       `gorm:"size:64" json:"runnerTag,omitempty"`
-	Enabled      bool         `gorm:"default:true;not null" json:"enabled"`
+	SystemPrompt   string       `gorm:"type:text" json:"systemPrompt"`
+	RunnerTag      string       `gorm:"size:64" json:"runnerTag,omitempty"`
+	SkillUIDsCSV   string       `gorm:"size:512" json:"skillUidsCsv,omitempty"`
+	MCPToolUIDsCSV string       `gorm:"size:512" json:"mcpToolUidsCsv,omitempty"`
+	Enabled        bool         `gorm:"default:true;not null" json:"enabled"`
 	CreatedAt    time.Time    `json:"createdAt"`
 	UpdatedAt    time.Time    `json:"updatedAt"`
 }
@@ -178,6 +181,7 @@ type MemoryItem struct {
 	ID            uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
 	UID           string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
 	SpaceUID      string    `gorm:"size:64;not null;index" json:"spaceUid"`
+	ProjectUID    string    `gorm:"size:64;index" json:"projectUid,omitempty"`
 	Scope         Scope     `gorm:"size:16;not null;index" json:"scope"`
 	Layer         string    `gorm:"size:24;default:PERSONAL;not null;index" json:"layer"` // TEAM_GLOBAL | TEAM_PROJECT | PERSONAL
 	Category      string    `gorm:"size:32;default:GUIDELINE;not null" json:"category"`
@@ -222,6 +226,171 @@ type NotificationChannel struct {
 	Enabled    bool      `gorm:"default:true;not null" json:"enabled"`
 	CreatedAt  time.Time `json:"createdAt"`
 	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+// Project groups repositories, git conventions, and worktrees/requirements (from devflow DevProject).
+type Project struct {
+	ID            uint64              `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID           string              `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	Code          string              `gorm:"size:64;uniqueIndex;not null" json:"code"`
+	SpaceUID      string              `gorm:"size:64;not null;index" json:"spaceUid"`
+	Scope         Scope               `gorm:"size:16;default:TEAM;not null;index" json:"scope"`
+	Name          string              `gorm:"size:128;not null" json:"name"`
+	Description   string              `gorm:"size:512" json:"description"`
+	RepoPath      string              `gorm:"size:512" json:"repoPath"`
+	GitRemoteURL  string              `gorm:"size:512" json:"gitRemoteUrl,omitempty"`
+	BaseBranch    string              `gorm:"size:128;default:main;not null" json:"baseBranch"`
+	BranchPrefix  string              `gorm:"size:64;default:flowdeck/;not null" json:"branchPrefix"`
+	MergeStrategy string              `gorm:"size:32;default:CREATE_MR;not null" json:"mergeStrategy"`
+	ProjectRules  string              `gorm:"type:text" json:"projectRules,omitempty"`
+	Repositories  []ProjectRepository `gorm:"-" json:"repositories,omitempty"`
+	CreatedAt     time.Time           `json:"createdAt"`
+	UpdatedAt     time.Time           `json:"updatedAt"`
+}
+
+// ProjectRepository binds one or more Git repos to a Project (e.g. backend + frontend).
+type ProjectRepository struct {
+	ID           uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID          string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	ProjectUID   string    `gorm:"size:64;not null;index" json:"projectUid"`
+	Name         string    `gorm:"size:128;not null" json:"name"`
+	RepoRole     string    `gorm:"size:32;default:GENERAL;not null" json:"repoRole"` // BACKEND | FRONTEND | FULLSTACK | GENERAL
+	RepoPath     string    `gorm:"size:512;not null" json:"repoPath"`
+	GitRemoteURL string    `gorm:"size:512" json:"gitRemoteUrl,omitempty"`
+	BaseBranch   string    `gorm:"size:128;default:main;not null" json:"baseBranch"`
+	PrimaryRepo  bool      `gorm:"default:false;not null" json:"primaryRepo"`
+	CreatedAt    time.Time `json:"createdAt"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+}
+
+// SkillDefinition stores reusable Markdown Skills mountable onto BotAgents (from devflow Skills Center).
+type SkillDefinition struct {
+	ID          uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID         string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	Code        string    `gorm:"size:64;uniqueIndex;not null" json:"code"`
+	SpaceUID    string    `gorm:"size:64;not null;index" json:"spaceUid"`
+	Scope       Scope     `gorm:"size:16;default:TEAM;not null;index" json:"scope"`
+	Name        string    `gorm:"size:128;not null" json:"name"`
+	Description string    `gorm:"size:512" json:"description"`
+	ContentMd   string    `gorm:"type:text;not null" json:"contentMd"`
+	SourceType  string    `gorm:"size:32;default:INLINE;not null" json:"sourceType"`
+	SourcePath  string    `gorm:"size:512" json:"sourcePath,omitempty"`
+	Builtin     bool      `gorm:"default:false;not null" json:"builtin"`
+	Enabled     bool      `gorm:"default:true;not null" json:"enabled"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// MCPToolCallLog audits every invocation through the HTTP->MCP gateway (from devflow McpToolCallLog).
+type MCPToolCallLog struct {
+	ID              uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID             string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	ToolUID         string    `gorm:"size:64;index" json:"toolUid"`
+	ToolName        string    `gorm:"size:128;not null;index" json:"toolName"`
+	CallerSource    string    `gorm:"size:32;default:MCP_RPC;not null" json:"callerSource"` // MCP_RPC | UI_TEST | AGENT
+	HTTPMethod      string    `gorm:"size:16" json:"httpMethod"`
+	ResolvedURL     string    `gorm:"size:1024" json:"resolvedUrl"`
+	RequestArgsJSON string    `gorm:"type:text" json:"requestArgsJson,omitempty"`
+	StatusCode      int       `gorm:"default:0;not null" json:"statusCode"`
+	Success         bool      `gorm:"default:false;not null" json:"success"`
+	ElapsedMs       int64     `gorm:"default:0;not null" json:"elapsedMs"`
+	ErrorMessage    string    `gorm:"size:1024" json:"errorMessage,omitempty"`
+	ResponsePreview string    `gorm:"type:text" json:"responsePreview,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
+}
+
+// ChatSession represents an interactive AI Chat session bound to a BotAgent (from devflow BotChatSession).
+type ChatSession struct {
+	ID            uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID           string     `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	SpaceUID      string     `gorm:"size:64;not null;index" json:"spaceUid"`
+	Scope         Scope      `gorm:"size:16;default:PERSONAL;not null;index" json:"scope"`
+	UserUID       string     `gorm:"size:64;index" json:"userUid,omitempty"`
+	BotUID        string     `gorm:"size:64;not null;index" json:"botUid"`
+	BotName       string     `gorm:"size:128" json:"botName"`
+	ProjectUID    string     `gorm:"size:64;index" json:"projectUid,omitempty"`
+	Title         string     `gorm:"size:200;default:新对话;not null" json:"title"`
+	MessageCount  int        `gorm:"default:0;not null" json:"messageCount"`
+	LastMessageAt *time.Time `json:"lastMessageAt,omitempty"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	UpdatedAt     time.Time  `json:"updatedAt"`
+}
+
+// ChatMessage stores one turn inside a ChatSession with token & tool event metadata.
+type ChatMessage struct {
+	ID               uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID              string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	SessionUID       string    `gorm:"size:64;not null;index" json:"sessionUid"`
+	Role             string    `gorm:"size:16;not null" json:"role"` // user | assistant
+	Content          string    `gorm:"type:text;not null" json:"content"`
+	ToolEventsJSON   string    `gorm:"type:text" json:"toolEventsJson,omitempty"`
+	ElapsedMs        int64     `gorm:"default:0;not null" json:"elapsedMs"`
+	PromptTokens     int       `gorm:"default:0;not null" json:"promptTokens"`
+	CompletionTokens int       `gorm:"default:0;not null" json:"completionTokens"`
+	ModelName        string    `gorm:"size:128" json:"modelName,omitempty"`
+	Status           string    `gorm:"size:16;default:DONE;not null" json:"status"` // DONE | FAILED
+	ErrorMessage     string    `gorm:"size:1024" json:"errorMessage,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
+}
+
+// AutopilotJob defines a Cron/Webhook/Manual automated AI Runbook (from devflow AutopilotJob).
+type AutopilotJob struct {
+	ID           uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID          string     `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	Code         string     `gorm:"size:64;uniqueIndex;not null" json:"code"`
+	SpaceUID     string     `gorm:"size:64;not null;index" json:"spaceUid"`
+	Scope        Scope      `gorm:"size:16;default:TEAM;not null;index" json:"scope"`
+	Name         string     `gorm:"size:160;not null" json:"name"`
+	Description  string     `gorm:"size:512" json:"description"`
+	Runbook      string     `gorm:"type:text;not null" json:"runbook"`
+	BotUID       string     `gorm:"size:64;not null" json:"botUid"`
+	BotName      string     `gorm:"size:128" json:"botName,omitempty"`
+	ProjectUID   string     `gorm:"size:64;index" json:"projectUid,omitempty"`
+	TriggerType  string     `gorm:"size:24;default:CRON;not null" json:"triggerType"` // CRON | WEBHOOK | MANUAL
+	CronExpr     string     `gorm:"size:64" json:"cronExpr,omitempty"`
+	WebhookToken string     `gorm:"size:128;index" json:"webhookToken,omitempty"`
+	DryRun       bool       `gorm:"default:true;not null" json:"dryRun"`
+	Enabled      bool       `gorm:"default:true;not null" json:"enabled"`
+	LastRunAt    *time.Time `json:"lastRunAt,omitempty"`
+	LastStatus   string     `gorm:"size:32" json:"lastStatus,omitempty"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	UpdatedAt    time.Time  `json:"updatedAt"`
+}
+
+// AutopilotRun records a single execution of an AutopilotJob.
+type AutopilotRun struct {
+	ID               uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID              string     `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	JobUID           string     `gorm:"size:64;not null;index" json:"jobUid"`
+	TriggerSource    string     `gorm:"size:24;default:MANUAL;not null" json:"triggerSource"` // MANUAL | CRON | WEBHOOK
+	Status           string     `gorm:"size:24;default:RUNNING;not null" json:"status"`      // RUNNING | COMPLETED | FAILED
+	TriggerPayload   string     `gorm:"type:text" json:"triggerPayload,omitempty"`
+	OutputSummary    string     `gorm:"type:text" json:"outputSummary,omitempty"`
+	LogsText         string     `gorm:"type:text" json:"logsText,omitempty"`
+	ErrorMessage     string     `gorm:"type:text" json:"errorMessage,omitempty"`
+	PromptTokens     int        `gorm:"default:0;not null" json:"promptTokens"`
+	CompletionTokens int        `gorm:"default:0;not null" json:"completionTokens"`
+	DurationMs       int64      `gorm:"default:0;not null" json:"durationMs"`
+	StartedAt        time.Time  `json:"startedAt"`
+	FinishedAt       *time.Time `json:"finishedAt,omitempty"`
+	CreatedAt        time.Time  `json:"createdAt"`
+}
+
+// InboxItem aggregates approval requests, execution errors, and autopilot results (from devflow InboxNotification).
+type InboxItem struct {
+	ID        uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID       string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	SpaceUID  string    `gorm:"size:64;not null;index" json:"spaceUid"`
+	Scope     Scope     `gorm:"size:16;default:TEAM;not null;index" json:"scope"`
+	Category  string    `gorm:"size:32;default:APPROVAL;not null;index" json:"category"` // APPROVAL | ERROR | DONE | AUTOPILOT | SYSTEM
+	Severity  string    `gorm:"size:16;default:INFO;not null" json:"severity"`           // INFO | WARNING | ERROR
+	Title     string    `gorm:"size:200;not null" json:"title"`
+	Body      string    `gorm:"type:text" json:"body"`
+	RefType   string    `gorm:"size:32" json:"refType,omitempty"` // RUN | REQUIREMENT | AUTOPILOT
+	RefUID    string    `gorm:"size:64" json:"refUid,omitempty"`
+	Status    string    `gorm:"size:16;default:UNREAD;not null;index" json:"status"` // UNREAD | READ | ARCHIVED
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 type Role string

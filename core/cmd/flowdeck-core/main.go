@@ -88,6 +88,7 @@ func main() {
 
 	srv := api.NewServer(cfg, db)
 	defer srv.Close()
+	srv.AutopilotService().StartScheduler(ctx)
 
 	// Optional hybrid auto-connect on startup in local mode when FLOWDECK_SERVER_URL + token are set.
 	if cfg.Mode == config.ModeLocal && cfg.ServerURL != "" {

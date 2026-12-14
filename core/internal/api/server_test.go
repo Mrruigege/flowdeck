@@ -329,3 +329,80 @@ func TestM3WorkflowPackMCPAndChannelsAPI(t *testing.T) {
 		t.Fatalf("import pack failed: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestDevFlowMigratedModulesAPI(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	h := srv.Handler()
+
+	// 1. Projects & Multi-Repo
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/projects", strings.NewReader(`{"name":"Order Platform","code":"order-plat","scope":"TEAM","baseBranch":"main"}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"order-plat"`) {
+		t.Fatalf("create project failed: %d %s", w.Code, w.Body.String())
+	}
+	var projResp struct {
+		Data struct {
+			UID string `json:"uid"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &projResp)
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projResp.Data.UID+"/repos", strings.NewReader(`{"name":"order-api","repoRole":"BACKEND","repoPath":"/tmp/order-api","primaryRepo":true}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"order-api"`) {
+		t.Fatalf("add repo failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 2. Skills Center
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/skills", strings.NewReader(`{"name":"SQL Safety Skill","contentMd":"# Always use parameterized queries"}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"SQL Safety Skill"`) {
+		t.Fatalf("create skill failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. AI Chat Session + SSE streaming turn
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/chat/sessions", strings.NewReader(`{"title":"Architecture Q&A"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("create chat session failed: %d %s", w.Code, w.Body.String())
+	}
+	var chatResp struct {
+		Data struct {
+			UID string `json:"uid"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &chatResp)
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/chat/sessions/"+chatResp.Data.UID+"/messages", strings.NewReader(`{"content":"设计一下缓存失效方案","dryRun":true,"stream":true}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") || !strings.Contains(w.Body.String(), "event: done") {
+		t.Fatalf("chat stream failed: %d ct=%s body=%s", w.Code, w.Header().Get("Content-Type"), w.Body.String())
+	}
+
+	// 4. Autopilot Trigger -> auto-creates Inbox receipt
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/autopilots/apj_daily_review/trigger", strings.NewReader(`{}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("trigger autopilot failed: %d %s", w.Code, w.Body.String())
+	}
+	srv.AutopilotService().WaitIdle()
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/inbox/unread-count", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"unreadCount":1`) {
+		t.Fatalf("expected 1 unread inbox item after autopilot, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 5. Analytics Overview
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/analytics/overview", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"totalRequirements"`) || !strings.Contains(w.Body.String(), `"estimatedCostUsd"`) {
+		t.Fatalf("analytics overview failed: %d %s", w.Code, w.Body.String())
+	}
+}
