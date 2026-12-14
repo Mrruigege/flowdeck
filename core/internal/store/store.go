@@ -4,14 +4,50 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/auth"
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
+
+// Open initializes either SQLite (local desktop / quick preview) or MySQL 8 (team production server).
+func Open(driver, dsn string) (*gorm.DB, error) {
+	drv := strings.ToLower(strings.TrimSpace(driver))
+	if drv == "" {
+		drv = "sqlite"
+	}
+	switch drv {
+	case "mysql":
+		if strings.TrimSpace(dsn) == "" {
+			return nil, fmt.Errorf("mysql driver requires FLOWDECK_DB_DSN / --db-dsn")
+		}
+		db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
+			Logger: logger.Default.LogMode(logger.Silent),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("open mysql: %w", err)
+		}
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.SetMaxOpenConns(25)
+			sqlDB.SetMaxIdleConns(10)
+			sqlDB.SetConnMaxLifetime(30 * time.Minute)
+		}
+		if err := migrateAndSeed(db); err != nil {
+			return nil, err
+		}
+		return db, nil
+	case "sqlite":
+		return OpenSQLite(dsn)
+	default:
+		return nil, fmt.Errorf("unsupported db driver %q (use sqlite or mysql)", driver)
+	}
+}
 
 func OpenSQLite(dsn string) (*gorm.DB, error) {
 	if dsn != ":memory:" {
@@ -26,14 +62,19 @@ func OpenSQLite(dsn string) (*gorm.DB, error) {
 		return nil, err
 	}
 	if sqlDB, err := db.DB(); err == nil {
-		// SQLite supports a single writer at a time; pinning MaxOpenConns(1) prevents
-		// SQLITE_BUSY under concurrent goroutines and keeps :memory: databases shared.
 		sqlDB.SetMaxOpenConns(1)
 	}
 	if dsn != ":memory:" {
 		db.Exec("PRAGMA journal_mode=WAL;")
 		db.Exec("PRAGMA busy_timeout=5000;")
 	}
+	if err := migrateAndSeed(db); err != nil {
+		return nil, err
+	}
+	return db, nil
+}
+
+func migrateAndSeed(db *gorm.DB) error {
 	if err := db.AutoMigrate(
 		&domain.WorkspaceSession{},
 		&domain.LocalRepo{},
@@ -61,12 +102,12 @@ func OpenSQLite(dsn string) (*gorm.DB, error) {
 		&domain.AutopilotRun{},
 		&domain.InboxItem{},
 	); err != nil {
-		return nil, err
+		return err
 	}
 	if err := seedDefaults(db); err != nil {
-		return nil, err
+		return err
 	}
-	return db, nil
+	return nil
 }
 
 func seedDefaults(db *gorm.DB) error {

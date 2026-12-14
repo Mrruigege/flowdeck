@@ -27,6 +27,8 @@ func main() {
 	modeFlag := flag.String("mode", string(cfg.Mode), "runtime mode: local | server | runner")
 	addrFlag := flag.String("addr", cfg.Addr, "HTTP listen address")
 	dataDirFlag := flag.String("data-dir", cfg.DataDir, "data directory for local sqlite and workspaces")
+	dbDriverFlag := flag.String("db-driver", cfg.DBDriver, "database driver: sqlite | mysql (mysql recommended for team server)")
+	dbDSNFlag := flag.String("db-dsn", cfg.DBDSN, "database DSN (MySQL DSN or SQLite file path)")
 	serverURLFlag := flag.String("server-url", cfg.ServerURL, "Team Server URL for runner/hybrid mode")
 	tokenFlag := flag.String("token", cfg.RunnerToken, "Bearer token for runner registration")
 	runnerNameFlag := flag.String("runner-name", cfg.RunnerName, "Display name of this Runner node")
@@ -37,6 +39,8 @@ func main() {
 	cfg.Mode = config.Mode(*modeFlag)
 	cfg.Addr = *addrFlag
 	cfg.DataDir = *dataDirFlag
+	cfg.DBDriver = strings.ToLower(strings.TrimSpace(*dbDriverFlag))
+	cfg.DBDSN = strings.TrimSpace(*dbDSNFlag)
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(*serverURLFlag), "/")
 	cfg.RunnerToken = strings.TrimSpace(*tokenFlag)
 	cfg.RunnerName = strings.TrimSpace(*runnerNameFlag)
@@ -80,10 +84,16 @@ func main() {
 		return
 	}
 
-	dbPath := filepath.Join(cfg.DataDir, "flowdeck.db")
-	db, err := store.OpenSQLite(dbPath)
+	dsn := cfg.DBDSN
+	if cfg.DBDriver == "" || cfg.DBDriver == "sqlite" {
+		cfg.DBDriver = "sqlite"
+		if dsn == "" {
+			dsn = filepath.Join(cfg.DataDir, "flowdeck.db")
+		}
+	}
+	db, err := store.Open(cfg.DBDriver, dsn)
 	if err != nil {
-		log.Fatalf("[flowdeck-core] open sqlite failed: %v", err)
+		log.Fatalf("[flowdeck-core] open database (%s) failed: %v", cfg.DBDriver, err)
 	}
 
 	srv := api.NewServer(cfg, db)
@@ -103,7 +113,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[flowdeck-core] listening on http://%s (mode=%s, db=%s)", cfg.Addr, cfg.Mode, dbPath)
+		log.Printf("[flowdeck-core] listening on http://%s (mode=%s, db=%s)", cfg.Addr, cfg.Mode, cfg.DBDriver)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[flowdeck-core] server failed: %v", err)
 		}

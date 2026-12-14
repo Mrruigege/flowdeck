@@ -59,6 +59,7 @@ export function App() {
   const [bridgeStatus, setBridgeStatus] = useState<RemoteBridgeStatus>({ connected: false });
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [coreMode, setCoreMode] = useState<string>('local');
+  const [dbDriver, setDbDriver] = useState<string>('sqlite');
   const [authRequired, setAuthRequired] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -114,8 +115,9 @@ export function App() {
     }
 
     try {
-      const health = await fetchAPI<{ mode: string }>('/api/v1/health');
+      const health = await fetchAPI<{ mode: string; dbDriver?: string }>('/api/v1/health');
       setCoreMode(health.mode);
+      setDbDriver(health.dbDriver || 'sqlite');
 
       // If running directly against a remote --mode=server in browser, default straight to Team Console!
       if (health.mode === 'server' && targetSurface === 'local_ide') {
@@ -391,6 +393,7 @@ export function App() {
           <TeamConsole
             currentUser={currentUser}
             coreMode={coreMode}
+            dbDriver={dbDriver}
             projects={projects}
             requirements={requirements}
             runs={runs}

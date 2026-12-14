@@ -18,6 +18,8 @@ type Config struct {
 	Mode          Mode
 	Addr          string
 	DataDir       string
+	DBDriver      string // sqlite (default for local) | mysql (recommended for team server)
+	DBDSN         string // SQLite path or MySQL DSN e.g. user:pass@tcp(127.0.0.1:3306)/flowdeck?charset=utf8mb4&parseTime=True&loc=Local
 	ServerURL     string // Used in runner/hybrid mode to connect to Team Server
 	RunnerName    string
 	RunnerTags    []string
@@ -33,6 +35,7 @@ func Default() *Config {
 		Mode:        ModeLocal,
 		Addr:        "127.0.0.1:18420",
 		DataDir:     filepath.Join(home, ".flowdeck"),
+		DBDriver:    "sqlite",
 		RunnerName:  host,
 		RunnerTags:  []string{"local"},
 		RunnerScope: "PERSONAL",
@@ -48,6 +51,12 @@ func (c *Config) ApplyEnv() {
 	}
 	if v := strings.TrimSpace(os.Getenv("FLOWDECK_DATA_DIR")); v != "" {
 		c.DataDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FLOWDECK_DB_DRIVER")); v != "" {
+		c.DBDriver = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("FLOWDECK_DB_DSN")); v != "" {
+		c.DBDSN = v
 	}
 	if v := strings.TrimSpace(os.Getenv("FLOWDECK_SERVER_URL")); v != "" {
 		c.ServerURL = strings.TrimRight(v, "/")

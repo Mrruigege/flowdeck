@@ -71,11 +71,15 @@ make dev-web
 
 打开浏览器后点击任意需求上的 **「并行演练」**，即可零 API Key 体验三阶段/并行状态机、真实 Git Worktree Diff、SSE 实时日志流、行内批注与打回 AI 自动修复闭环。
 
-### 2. 团队中心 Server + 远程/本机 Runner 协同
+### 2. 团队中心 Server（SQLite 或 MySQL 8）+ 远程/本机 Runner 协同
 
 ```bash
-# 启动团队中心控制面（默认 http://0.0.0.0:18421，测试账号 admin/flowdeck-admin、developer/flowdeck-dev、viewer/flowdeck-viewer）
+# 方式 A：零配置 SQLite 启动团队中心（默认 http://0.0.0.0:18421，测试账号 admin/flowdeck-admin、developer/flowdeck-dev、viewer/flowdeck-viewer）
 make dev-server
+
+# 方式 B：接入 MySQL 8 作为团队中心存储（推荐生产/多人并发团队使用）
+FLOWDECK_DB_DSN="root:password@tcp(127.0.0.1:3306)/flowdeck?charset=utf8mb4&parseTime=True&loc=Local" make dev-server-mysql
+# 或直接使用参数：flowdeck-core --mode=server --db-driver=mysql --db-dsn="<dsn>"
 
 # 启动独立 Runner 节点（或直接在前端顶部点击「登录团队」自动挂载本机为个人 Local Runner）
 FLOWDECK_SERVER_URL=http://127.0.0.1:18421 FLOWDECK_RUNNER_TOKEN=<token> make dev-runner

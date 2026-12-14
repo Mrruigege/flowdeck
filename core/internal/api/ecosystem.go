@@ -2,7 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
@@ -107,6 +111,62 @@ func (s *Server) handleCreateMCPTool(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, tool)
 }
 
+func (s *Server) handleUpdateMCPTool(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var existing domain.MCPTool
+	if err := s.db.Where("uid = ?", uid).First(&existing).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "MCP tool not found")
+		return
+	}
+	var in struct {
+		Name            *string `json:"name"`
+		Description     *string `json:"description"`
+		Method          *string `json:"method"`
+		URLTemplate     *string `json:"urlTemplate"`
+		HeadersJSON     *string `json:"headersJson"`
+		InputSchemaJSON *string `json:"inputSchemaJson"`
+		BodyTemplate    *string `json:"bodyTemplate"`
+		Enabled         *bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	updates := map[string]any{}
+	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
+		updates["name"] = strings.TrimSpace(*in.Name)
+	}
+	if in.Description != nil {
+		updates["description"] = strings.TrimSpace(*in.Description)
+	}
+	if in.Method != nil && strings.TrimSpace(*in.Method) != "" {
+		updates["method"] = strings.ToUpper(strings.TrimSpace(*in.Method))
+	}
+	if in.URLTemplate != nil && strings.TrimSpace(*in.URLTemplate) != "" {
+		updates["url_template"] = strings.TrimSpace(*in.URLTemplate)
+	}
+	if in.HeadersJSON != nil {
+		updates["headers_json"] = strings.TrimSpace(*in.HeadersJSON)
+	}
+	if in.InputSchemaJSON != nil && strings.TrimSpace(*in.InputSchemaJSON) != "" {
+		updates["input_schema_json"] = strings.TrimSpace(*in.InputSchemaJSON)
+	}
+	if in.BodyTemplate != nil {
+		updates["body_template"] = strings.TrimSpace(*in.BodyTemplate)
+	}
+	if in.Enabled != nil {
+		updates["enabled"] = *in.Enabled
+	}
+	if len(updates) > 0 {
+		if err := s.db.Model(&existing).Updates(updates).Error; err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = s.db.Where("uid = ?", uid).First(&existing).Error
+	}
+	writeOK(w, existing)
+}
+
 func (s *Server) handleDeleteMCPTool(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	res := s.db.Where("uid = ?", uid).Delete(&domain.MCPTool{})
@@ -139,6 +199,210 @@ func (s *Server) handleInvokeMCPTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, res)
+}
+
+var openAPIPathParamRe = regexp.MustCompile(`\{([a-zA-Z0-9_.-]+)\}`)
+
+// handleImportOpenAPITools parses an OpenAPI 3.0 / Swagger JSON spec and batch-registers HTTP->MCP tools.
+func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		BaseURL     string `json:"baseUrl"`
+		HeadersJSON string `json:"headersJson"`
+		Prefix      string `json:"prefix"`
+		SpecJSON    string `json:"specJson"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if strings.TrimSpace(in.SpecJSON) == "" {
+		writeErr(w, http.StatusBadRequest, "specJson is required")
+		return
+	}
+	var doc struct {
+		Servers []struct {
+			URL string `json:"url"`
+		} `json:"servers"`
+		Paths map[string]map[string]struct {
+			OperationID string `json:"operationId"`
+			Summary     string `json:"summary"`
+			Description string `json:"description"`
+			Parameters  []struct {
+				Name        string `json:"name"`
+				In          string `json:"in"`
+				Required    bool   `json:"required"`
+				Description string `json:"description"`
+				Schema      struct {
+					Type string `json:"type"`
+				} `json:"schema"`
+			} `json:"parameters"`
+		} `json:"paths"`
+	}
+	if err := json.Unmarshal([]byte(in.SpecJSON), &doc); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid OpenAPI JSON: "+err.Error())
+		return
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+	if baseURL == "" && len(doc.Servers) > 0 {
+		baseURL = strings.TrimRight(strings.TrimSpace(doc.Servers[0].URL), "/")
+	}
+	if baseURL == "" {
+		writeErr(w, http.StatusBadRequest, "baseUrl is required (or provide servers[0].url in OpenAPI spec)")
+		return
+	}
+
+	imported := make([]domain.MCPTool, 0)
+	for rawPath, methods := range doc.Paths {
+		for method, op := range methods {
+			mUpper := strings.ToUpper(strings.TrimSpace(method))
+			if mUpper != "GET" && mUpper != "POST" && mUpper != "PUT" && mUpper != "PATCH" && mUpper != "DELETE" {
+				continue
+			}
+			// Convert /orders/{id} -> /orders/{{id}}
+			tplPath := openAPIPathParamRe.ReplaceAllString(rawPath, `{{$1}}`)
+			props := map[string]any{}
+			required := make([]string, 0)
+			queryPairs := make([]string, 0)
+
+			for _, p := range op.Parameters {
+				pType := fallback(p.Schema.Type, "string")
+				props[p.Name] = map[string]any{
+					"type":        pType,
+					"description": p.Description,
+				}
+				if p.Required {
+					required = append(required, p.Name)
+				}
+				if strings.EqualFold(p.In, "query") {
+					queryPairs = append(queryPairs, fmt.Sprintf("%s={{%s}}", p.Name, p.Name))
+				}
+			}
+			fullURL := baseURL + tplPath
+			if len(queryPairs) > 0 {
+				fullURL += "?" + strings.Join(queryPairs, "&")
+			}
+
+			name := strings.TrimSpace(op.OperationID)
+			if name == "" {
+				cleanPath := strings.NewReplacer("/", "_", "{", "", "}", "", "-", "_").Replace(strings.Trim(rawPath, "/"))
+				name = strings.ToLower(mUpper + "_" + cleanPath)
+			}
+			if pref := strings.TrimSpace(in.Prefix); pref != "" {
+				name = pref + "_" + name
+			}
+			schemaBytes, _ := json.Marshal(map[string]any{
+				"type":       "object",
+				"properties": props,
+				"required":   required,
+			})
+			desc := fallback(strings.TrimSpace(op.Summary), fallback(strings.TrimSpace(op.Description), mUpper+" "+rawPath))
+
+			var existing domain.MCPTool
+			if s.db.Where("name = ?", name).First(&existing).Error == nil {
+				_ = s.db.Model(&existing).Updates(map[string]any{
+					"description":       desc,
+					"method":            mUpper,
+					"url_template":      fullURL,
+					"headers_json":      strings.TrimSpace(in.HeadersJSON),
+					"input_schema_json": string(schemaBytes),
+				}).Error
+				_ = s.db.Where("uid = ?", existing.UID).First(&existing).Error
+				imported = append(imported, existing)
+			} else {
+				rec := domain.MCPTool{
+					UID:             "mcp_" + uuid.NewString()[:8],
+					SpaceUID:        "spc_team_default",
+					Scope:           domain.ScopeTeam,
+					Name:            name,
+					Description:     desc,
+					Method:          mUpper,
+					URLTemplate:     fullURL,
+					HeadersJSON:     strings.TrimSpace(in.HeadersJSON),
+					InputSchemaJSON: string(schemaBytes),
+					Enabled:         true,
+				}
+				if err := s.db.Create(&rec).Error; err == nil {
+					imported = append(imported, rec)
+				}
+			}
+		}
+	}
+	writeOK(w, map[string]any{"importedCount": len(imported), "tools": imported})
+}
+
+// handleImportLocalSkill imports a SKILL.md file from the local filesystem into the Skills Center.
+func (s *Server) handleImportLocalSkill(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		LocalPath string       `json:"localPath"`
+		Name      string       `json:"name"`
+		Code      string       `json:"code"`
+		Scope     domain.Scope `json:"scope"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	p := strings.TrimSpace(in.LocalPath)
+	if p == "" {
+		writeErr(w, http.StatusBadRequest, "localPath is required")
+		return
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "path not found: "+err.Error())
+		return
+	}
+	targetFile := p
+	if info.IsDir() {
+		targetFile = filepath.Join(p, "SKILL.md")
+	}
+	raw, err := os.ReadFile(targetFile)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "failed to read SKILL.md: "+err.Error())
+		return
+	}
+	content := strings.TrimSpace(string(raw))
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = filepath.Base(filepath.Dir(targetFile))
+		if name == "." || name == "/" {
+			name = strings.TrimSuffix(filepath.Base(targetFile), filepath.Ext(targetFile))
+		}
+	}
+	code := strings.TrimSpace(in.Code)
+	if code == "" {
+		code = strings.ToLower(strings.NewReplacer(" ", "-", "_", "-").Replace(name))
+	}
+	scope := in.Scope
+	if scope != domain.ScopePersonal {
+		scope = domain.ScopeTeam
+	}
+	spaceUID := "spc_team_default"
+	if scope == domain.ScopePersonal {
+		spaceUID = "spc_personal_default"
+	}
+	sk := domain.SkillDefinition{
+		UID:         "skl_" + uuid.NewString()[:8],
+		Code:        code + "-" + uuid.NewString()[:4],
+		SpaceUID:    spaceUID,
+		Scope:       scope,
+		Name:        name,
+		Description: "本地导入自 " + targetFile,
+		ContentMd:   content,
+		SourceType:  "LOCAL_IMPORT",
+		SourcePath:  targetFile,
+		Enabled:     true,
+	}
+	if err := s.db.Create(&sk).Error; err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, sk)
 }
 
 // Pluggable Notification Channels (Feishu / WeCom / DingTalk / Slack / Webhook)

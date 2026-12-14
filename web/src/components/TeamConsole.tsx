@@ -2,10 +2,15 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
+  BookOpen,
+  Bot,
+  Database,
   FolderGit2,
   GitBranch,
   Inbox,
   Lock,
+  Package,
+  Plug,
   Plus,
   ShieldCheck,
   Sparkles,
@@ -29,12 +34,15 @@ import { AnalyticsView } from './AnalyticsView';
 import { AutopilotsView } from './AutopilotsView';
 import { InboxView } from './InboxView';
 import { MarketplaceView } from './MarketplaceView';
+import { McpCenterView } from './McpCenterView';
 import { PipelinesView } from './PipelinesView';
+import { SkillsCenterView } from './SkillsCenterView';
 import { WorktreeWorkbench } from './WorktreeWorkbench';
 
 interface TeamConsoleProps {
   currentUser: UserProfile | null;
   coreMode: string;
+  dbDriver: string;
   projects: Project[];
   requirements: Requirement[];
   runs: WorkflowRun[];
@@ -56,15 +64,25 @@ interface TeamConsoleProps {
 type ConsoleTab =
   | 'tasks'
   | 'inbox'
-  | 'catalog'
+  | 'skills'
+  | 'mcp'
+  | 'memories'
+  | 'bots'
   | 'pipelines'
   | 'autopilots'
-  | 'governance'
+  | 'packs_channels'
   | 'members_analytics';
+
+const ADMIN_ONLY_TABS: ReadonlySet<ConsoleTab> = new Set([
+  'autopilots',
+  'packs_channels',
+  'members_analytics',
+]);
 
 export function TeamConsole({
   currentUser,
   coreMode,
+  dbDriver,
   projects,
   requirements,
   runs,
@@ -147,16 +165,23 @@ export function TeamConsole({
     }
   };
 
+  const isLockedTab = !isMaintainer && ADMIN_ONLY_TABS.has(tab);
+
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
-      {/* Team Console Enterprise Navigation Sidebar */}
-      <aside className="ide-sidebar" style={{ width: 240 }}>
+      {/* Flattened Enterprise Team Console Navigation Sidebar */}
+      <aside className="ide-sidebar" style={{ width: 232 }}>
         <div className="sidebar-top">
           <div className="sidebar-title-row">
             <span className="pill is-blue" style={{ fontWeight: 600 }}>
               <ShieldCheck size={12} /> TEAM CONSOLE
             </span>
-            <span className="mono muted" style={{ fontSize: 10.5 }}>{coreMode}</span>
+            <span
+              className={`pill mono ${dbDriver === 'mysql' ? 'is-green' : ''}`}
+              title={`运行模式: ${coreMode} · 数据库驱动: ${dbDriver}`}
+            >
+              <Database size={10} /> {dbDriver}
+            </span>
           </div>
           {currentUser && (
             <div className="muted" style={{ fontSize: 11.5 }}>
@@ -170,16 +195,15 @@ export function TeamConsole({
           )}
         </div>
 
-        <div className="sidebar-tree" style={{ padding: '10px 8px', gap: 10 }}>
-          {/* Section 1: Collaboration (Visible to ALL team members) */}
+        <div className="sidebar-tree" style={{ padding: '10px 8px', gap: 12 }}>
+          {/* Section 1: Collaboration */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             <div className="sidebar-title" style={{ padding: '2px 6px 4px' }}>
-              团队协同（全员可见）
+              团队协同
             </div>
             {([
               ['tasks', `团队任务与审阅 (${teamReqs.length})`, FolderGit2],
               ['inbox', `统一收件箱${unreadInbox > 0 ? ` (${unreadInbox})` : ''}`, Inbox],
-              ['catalog', '共享能力目录', Sparkles],
             ] as const).map(([key, label, Icon]) => (
               <button
                 key={key}
@@ -194,17 +218,41 @@ export function TeamConsole({
             ))}
           </div>
 
-          {/* Section 2: Governance (ADMIN / MAINTAINER) */}
+          {/* Section 2: Capability Centers (Flat 1-click access, edit unlocked for ADMIN/MAINTAINER) */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <div className="sidebar-title" style={{ padding: '6px 6px 4px', display: 'flex', alignItems: 'center', gap: 5 }}>
-              团队治理（管理员 / 维护者）
+            <div className="sidebar-title" style={{ padding: '4px 6px' }}>
+              能力中心{isMaintainer ? '（可管理）' : '（只读浏览）'}
+            </div>
+            {([
+              ['skills', 'Skills 技能集市', Sparkles],
+              ['mcp', 'MCP 能力中心', Plug],
+              ['memories', `三层记忆库 (${memories.length})`, BookOpen],
+              ['bots', `混合机器人池 (${bots.length})`, Bot],
+              ['pipelines', `流程模板编排 (${templates.length})`, Workflow],
+            ] as const).map(([key, label, Icon]) => (
+              <button
+                key={key}
+                type="button"
+                className={`tree-item ${tab === key ? 'active' : ''}`}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 8, padding: '7px 8px' }}
+                onClick={() => setTab(key)}
+              >
+                <Icon size={14} />
+                <span style={{ fontSize: 12.5 }}>{label}</span>
+              </button>
+            ))}
+          </div>
+
+          {/* Section 3: Operations & Governance */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <div className="sidebar-title" style={{ padding: '4px 6px', display: 'flex', alignItems: 'center', gap: 5 }}>
+              运维与权限
               {!isMaintainer && <Lock size={11} />}
             </div>
             {([
-              ['governance', 'MCP 网关 · Skills · Pack · 渠道', Sparkles],
-              ['pipelines', `流程模板编排 (${templates.length})`, Workflow],
               ['autopilots', '自动化巡检 (Autopilot)', Zap],
-              ['members_analytics', '成员 RBAC · 效能 · Runner', Activity],
+              ['packs_channels', 'Pack 分发与通知渠道', Package],
+              ['members_analytics', '成员 RBAC 与效能监控', Activity],
             ] as const).map(([key, label, Icon]) => (
               <button
                 key={key}
@@ -227,11 +275,10 @@ export function TeamConsole({
         </div>
       </aside>
 
-      {/* Team Console Main Content */}
+      {/* Main Content */}
       <div className="ide-main">
         {tab === 'tasks' && (
           <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
-            {/* Team Task Queue List */}
             <aside className="ide-sidebar" style={{ width: 280 }}>
               <div className="sidebar-top">
                 <div className="sidebar-title-row">
@@ -325,32 +372,61 @@ export function TeamConsole({
           />
         )}
 
-        {tab === 'catalog' && (
-          <MarketplaceView bots={bots} memories={memories} canWrite={false} onDataChanged={onRefresh} />
+        {tab === 'skills' && (
+          <SkillsCenterView bots={bots} canWrite={isMaintainer} onDataChanged={onRefresh} />
         )}
 
-        {!isMaintainer && (tab === 'governance' || tab === 'pipelines' || tab === 'autopilots' || tab === 'members_analytics') ? (
+        {tab === 'mcp' && (
+          <McpCenterView canWrite={isMaintainer} onDataChanged={onRefresh} />
+        )}
+
+        {tab === 'memories' && (
+          <MarketplaceView section="memories" bots={bots} memories={memories} canWrite={isMaintainer} onDataChanged={onRefresh} />
+        )}
+
+        {tab === 'bots' && (
+          <MarketplaceView section="bots" bots={bots} memories={memories} canWrite={isMaintainer} onDataChanged={onRefresh} />
+        )}
+
+        {tab === 'pipelines' && (
+          <PipelinesView templates={templates} bots={bots} canWrite={isMaintainer} onChanged={onRefresh} />
+        )}
+
+        {isLockedTab ? (
           <div className="empty-state" style={{ flex: 1 }}>
             <Lock size={28} />
-            <strong style={{ color: 'var(--text)' }}>团队治理区仅对 ADMIN / MAINTAINER 开放</strong>
+            <strong style={{ color: 'var(--text)' }}>运维与权限区仅对 ADMIN / MAINTAINER 开放</strong>
             <span className="muted">
-              当前登录角色为 <code className="mono">{role}</code>。你可以在左侧「团队协同」区认领任务、审阅 Diff 或查看共享能力目录，也可以返回本地 Worktree 工作台自由使用团队已下发的 MCP / Skills / 记忆。
+              当前登录角色为 <code className="mono">{role}</code>。你可以在左侧浏览团队 Skills、MCP、记忆与流程模板，或返回本地 Worktree 工作台开发。
             </span>
           </div>
         ) : (
           <>
-            {tab === 'governance' && (
-              <MarketplaceView bots={bots} memories={memories} canWrite={isMaintainer} onDataChanged={onRefresh} />
-            )}
-            {tab === 'pipelines' && (
-              <PipelinesView templates={templates} canWrite={isMaintainer} onChanged={onRefresh} />
-            )}
             {tab === 'autopilots' && (
               <AutopilotsView bots={bots} projects={projects} canWrite={isMaintainer} onInboxChanged={onRefreshInbox} />
+            )}
+            {tab === 'packs_channels' && (
+              <MarketplaceView section="packs_channels" bots={bots} memories={memories} canWrite={isMaintainer} onDataChanged={onRefresh} />
             )}
             {tab === 'members_analytics' && (
               <div className="page-shell">
                 <div className="page-scroll">
+                  <div className="panel-box">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <Database size={14} /> 团队服务端存储引擎
+                      </strong>
+                      <span className={`pill mono ${dbDriver === 'mysql' ? 'is-green' : 'is-cyan'}`}>
+                        driver: {dbDriver} · mode: {coreMode}
+                      </span>
+                    </div>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {dbDriver === 'mysql'
+                        ? '当前已接入 MySQL 8 团队存储后端，支持多人并发读写、高可用部署与团队数据持久沉淀。'
+                        : '当前运行于零依赖 SQLite 模式。部署团队服务端时可通过 FLOWDECK_DB_DRIVER=mysql 与 FLOWDECK_DB_DSN 一键切换至 MySQL 8（参考 make dev-server-mysql）。'}
+                    </div>
+                  </div>
+
                   <div className="panel-box">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>

@@ -142,6 +142,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/mcp/rpc", s.requireRole(domain.RoleViewer, s.handleMCPRPC))
 	s.mux.HandleFunc("GET /api/v1/mcp/tools", s.requireRole(domain.RoleViewer, s.handleListMCPTools))
 	s.mux.HandleFunc("POST /api/v1/mcp/tools", s.requireRole(domain.RoleMember, s.handleCreateMCPTool))
+	s.mux.HandleFunc("PATCH /api/v1/mcp/tools/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateMCPTool))
+	s.mux.HandleFunc("POST /api/v1/mcp/tools/import-openapi", s.requireRole(domain.RoleMember, s.handleImportOpenAPITools))
 	s.mux.HandleFunc("DELETE /api/v1/mcp/tools/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteMCPTool))
 	s.mux.HandleFunc("POST /api/v1/mcp/tools/{uid}/invoke", s.requireRole(domain.RoleMember, s.handleInvokeMCPTool))
 	s.mux.HandleFunc("GET /api/v1/mcp/logs", s.requireRole(domain.RoleViewer, s.handleListMCPLogs))
@@ -164,6 +166,7 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("GET /api/v1/skills", s.requireRole(domain.RoleViewer, s.handleListSkills))
 	s.mux.HandleFunc("POST /api/v1/skills", s.requireRole(domain.RoleMember, s.handleCreateSkill))
+	s.mux.HandleFunc("POST /api/v1/skills/import-local", s.requireRole(domain.RoleMember, s.handleImportLocalSkill))
 	s.mux.HandleFunc("PATCH /api/v1/skills/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateSkill))
 	s.mux.HandleFunc("DELETE /api/v1/skills/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteSkill))
 
@@ -227,8 +230,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{
 		"status":        "UP",
 		"service":       "flowdeck-core",
-		"version":       "0.4.0-m3",
+		"version":       "0.5.0",
 		"mode":          s.cfg.Mode,
+		"dbDriver":      fallback(s.cfg.DBDriver, "sqlite"),
 		"onlineRunners": s.hub.OnlineCount(),
 		"timestamp":     time.Now().UTC().Format(time.RFC3339),
 	})

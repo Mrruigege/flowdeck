@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -457,5 +459,71 @@ func TestWorkspaceSessionLocalFirstAndTeamIntegration(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/capabilities/resolved", nil))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "flowdeck-local") {
 		t.Fatalf("resolved capabilities failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestOpenAPIImportMCPUpdateAndLocalSkillImport(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. Health reports dbDriver
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"dbDriver":"sqlite"`) {
+		t.Fatalf("expected dbDriver in health: %s", w.Body.String())
+	}
+
+	// 2. OpenAPI JSON batch import -> converts {id} to {{id}}
+	spec := `{"openapi":"3.0.0","servers":[{"url":"https://api.example.com"}],"paths":{"/orders/{orderId}":{"get":{"operationId":"get_order","summary":"Query order","parameters":[{"name":"orderId","in":"path","required":true,"schema":{"type":"string"}},{"name":"detail","in":"query","required":false,"schema":{"type":"boolean"}}]}}}}`
+	impPayload, _ := json.Marshal(map[string]string{
+		"prefix":   "erp",
+		"specJson": spec,
+	})
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/mcp/tools/import-openapi", bytes.NewReader(impPayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"erp_get_order"`) || !strings.Contains(w.Body.String(), `{{orderId}}`) {
+		t.Fatalf("openapi import failed: %d %s", w.Code, w.Body.String())
+	}
+	var impResp struct {
+		Data struct {
+			ImportedCount int `json:"importedCount"`
+			Tools         []struct {
+				UID string `json:"uid"`
+			} `json:"tools"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &impResp)
+	if impResp.Data.ImportedCount != 1 || len(impResp.Data.Tools) != 1 {
+		t.Fatalf("unexpected imported count: %+v", impResp.Data)
+	}
+
+	// 3. PATCH update MCP tool
+	toolUID := impResp.Data.Tools[0].UID
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPatch, "/api/v1/mcp/tools/"+toolUID, strings.NewReader(`{"description":"Updated order query"}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"Updated order query"`) {
+		t.Fatalf("patch mcp tool failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 4. Local SKILL.md import
+	skillDir := filepath.Join(t.TempDir(), "go-mysql-spec")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("mkdir skill dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Go MySQL Spec\nAlways use parameterized queries."), 0o644); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+	skPayload, _ := json.Marshal(map[string]string{"localPath": skillDir})
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/skills/import-local", bytes.NewReader(skPayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"go-mysql-spec"`) || !strings.Contains(w.Body.String(), `"LOCAL_IMPORT"`) {
+		t.Fatalf("import local skill failed: %d %s", w.Code, w.Body.String())
 	}
 }

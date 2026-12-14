@@ -8,6 +8,9 @@ dev-core:
 dev-server:
 	cd core && go run ./cmd/flowdeck-core --mode=server --addr=0.0.0.0:18421 --data-dir=$(HOME)/.flowdeck-server
 
+dev-server-mysql:
+	cd core && go run ./cmd/flowdeck-core --mode=server --addr=0.0.0.0:18421 --db-driver=mysql --db-dsn="$${FLOWDECK_DB_DSN:-root:devflow123@tcp(127.0.0.1:3306)/flowdeck?charset=utf8mb4&parseTime=True&loc=Asia%2FShanghai}"
+
 dev-runner:
 	cd core && go run ./cmd/flowdeck-core --mode=runner --server-url=$${FLOWDECK_SERVER_URL:-http://127.0.0.1:18421} --token=$${FLOWDECK_RUNNER_TOKEN} --runner-tags=$${FLOWDECK_RUNNER_TAGS:-local}
 
