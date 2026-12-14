@@ -142,6 +142,84 @@ func (m *Manager) Remove(ctx context.Context, repoRoot, worktreePath string) err
 	return os.RemoveAll(worktreePath)
 }
 
+// CommitAll stages and commits all current modifications inside a worktree.
+func (m *Manager) CommitAll(ctx context.Context, worktreePath, message string) (string, error) {
+	if strings.TrimSpace(worktreePath) == "" {
+		return "", fmt.Errorf("worktreePath is empty")
+	}
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		return "", fmt.Errorf("commit message is required")
+	}
+	if _, err := runGit(ctx, worktreePath, "add", "-A"); err != nil {
+		return "", fmt.Errorf("git add failed: %w", err)
+	}
+	if _, err := runGit(ctx, worktreePath, "commit", "-m", msg); err != nil {
+		return "", fmt.Errorf("git commit failed: %w", err)
+	}
+	sha, _ := runGit(ctx, worktreePath, "rev-parse", "--short", "HEAD")
+	return strings.TrimSpace(sha), nil
+}
+
+// DetectRepo validates a local Git directory and returns its root path, folder name, and current branch.
+func (m *Manager) DetectRepo(ctx context.Context, path string) (root, name, branch string, err error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", "", "", fmt.Errorf("repo path is empty")
+	}
+	rootOut, err := runGit(ctx, path, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", "", "", fmt.Errorf("not a valid git repository (%s): %w", path, err)
+	}
+	root = strings.TrimSpace(rootOut)
+	name = filepath.Base(root)
+	brOut, brErr := runGit(ctx, root, "rev-parse", "--abbrev-ref", "HEAD")
+	if brErr == nil {
+		branch = strings.TrimSpace(brOut)
+	}
+	if branch == "" || branch == "HEAD" {
+		branch = "main"
+	}
+	return root, name, branch, nil
+}
+
+// WriteContextOverlay writes merged Team+Local capabilities (.flowdeck/context.md & .flowdeck/mcp-gateway.json)
+// into a worktree and registers `.flowdeck/` in git's local exclude file so `git diff` stays clean.
+func (m *Manager) WriteContextOverlay(ctx context.Context, worktreePath, contextMD, mcpJSON string) error {
+	if strings.TrimSpace(worktreePath) == "" {
+		return nil
+	}
+	dir := filepath.Join(worktreePath, ".flowdeck")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if contextMD != "" {
+		_ = os.WriteFile(filepath.Join(dir, "context.md"), []byte(contextMD), 0o644)
+	}
+	if mcpJSON != "" {
+		_ = os.WriteFile(filepath.Join(dir, "mcp-gateway.json"), []byte(mcpJSON), 0o644)
+	}
+	// Exclude .flowdeck/ via git info/exclude so git status & diff remain completely clean.
+	gitDirOut, err := runGit(ctx, worktreePath, "rev-parse", "--git-common-dir")
+	if err == nil {
+		gitDir := strings.TrimSpace(gitDirOut)
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(worktreePath, gitDir)
+		}
+		excludePath := filepath.Join(gitDir, "info", "exclude")
+		_ = os.MkdirAll(filepath.Dir(excludePath), 0o755)
+		existing, _ := os.ReadFile(excludePath)
+		if !strings.Contains(string(existing), ".flowdeck/") {
+			f, openErr := os.OpenFile(excludePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+			if openErr == nil {
+				_, _ = f.WriteString("\n# FlowDeck runtime capability overlay\n.flowdeck/\n")
+				_ = f.Close()
+			}
+		}
+	}
+	return nil
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir

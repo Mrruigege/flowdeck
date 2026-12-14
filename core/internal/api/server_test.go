@@ -406,3 +406,56 @@ func TestDevFlowMigratedModulesAPI(t *testing.T) {
 		t.Fatalf("analytics overview failed: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestWorkspaceSessionLocalFirstAndTeamIntegration(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. Create a free-form local Worktree Session (NO Requirement ticket needed!)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(`{"title":"实验：重构 Diff 高亮","agentCommand":"shell"}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"FREE"`) {
+		t.Fatalf("create session failed: %d %s", w.Code, w.Body.String())
+	}
+	var sessResp struct {
+		Data struct {
+			UID          string `json:"uid"`
+			WorktreePath string `json:"worktreePath"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &sessResp)
+
+	// 2. Run agent inside Worktree (dryRun creates a real change) & verify live Diff excludes .flowdeck/
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sessResp.Data.UID+"/agent", strings.NewReader(`{"prompt":"实现优化补丁","dryRun":true}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("run session agent failed: %d %s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+sessResp.Data.UID, nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), ".flowdeck-demo") || strings.Contains(w.Body.String(), ".flowdeck/context.md") {
+		t.Fatalf("expected clean diff without .flowdeck/ overlay files, got: %s", w.Body.String())
+	}
+
+	// 3. Publish local session to Team Space for review
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sessResp.Data.UID+"/publish", strings.NewReader(`{"summary":"本地验证完成，提交团队审阅"}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"LOCAL_SESSION"`) {
+		t.Fatalf("publish session failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 4. Resolved Capabilities Overlay returns merged Team + Local context & MCP JSON
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/capabilities/resolved", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "flowdeck-local") {
+		t.Fatalf("resolved capabilities failed: %d %s", w.Code, w.Body.String())
+	}
+}

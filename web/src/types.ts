@@ -1,5 +1,65 @@
 export type Scope = 'PERSONAL' | 'TEAM';
 
+export interface WorkspaceSession {
+  uid: string;
+  title: string;
+  repoName: string;
+  repoPath: string;
+  worktreePath: string;
+  branchName: string;
+  baseCommit?: string;
+  mode: 'FREE' | 'TEAM_TASK' | 'PIPELINE' | string;
+  status: string;
+  agentCommand: string;
+  projectUid?: string;
+  requirementUid?: string;
+  requirementCode?: string;
+  teamRequirementUid?: string;
+  workflowRunUid?: string;
+  lastActiveAt?: string;
+  createdAt: string;
+}
+
+export interface LocalRepo {
+  uid: string;
+  name: string;
+  repoPath: string;
+  baseBranch: string;
+  projectUid?: string;
+}
+
+export interface DiffSnapshot {
+  unifiedDiff: string;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
+  files: Array<{ path: string; additions: number; deletions: number }>;
+}
+
+export interface SessionSnapshot {
+  session: WorkspaceSession;
+  diff: DiffSnapshot;
+  comments: DiffComment[];
+}
+
+export interface ResolvedCapabilities {
+  teamServerUrl?: string;
+  skills: SkillDefinition[];
+  mcpTools: MCPTool[];
+  memories: MemoryItem[];
+  generatedContextMd: string;
+  generatedMcpJson: string;
+}
+
+export interface TeamSyncResult {
+  serverUrl: string;
+  syncedSkills: number;
+  syncedMcpTools: number;
+  syncedMemories: number;
+  syncedProjects: number;
+  syncedAt: string;
+}
+
 export interface Space {
   uid: string;
   scope: Scope;
@@ -185,6 +245,7 @@ export interface MemoryItem {
   pinned: boolean;
   originUid?: string;
   promotedToUid?: string;
+  teamSynced?: boolean;
 }
 
 export interface LocalTool {
@@ -233,6 +294,7 @@ export interface SkillDefinition {
   contentMd: string;
   sourceType: string;
   builtin: boolean;
+  teamSynced?: boolean;
   enabled: boolean;
 }
 
@@ -247,6 +309,7 @@ export interface MCPTool {
   headersJson?: string;
   inputSchemaJson: string;
   bodyTemplate?: string;
+  teamSynced?: boolean;
   enabled: boolean;
 }
 

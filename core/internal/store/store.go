@@ -35,6 +35,8 @@ func OpenSQLite(dsn string) (*gorm.DB, error) {
 		db.Exec("PRAGMA busy_timeout=5000;")
 	}
 	if err := db.AutoMigrate(
+		&domain.WorkspaceSession{},
+		&domain.LocalRepo{},
 		&domain.Space{},
 		&domain.Requirement{},
 		&domain.BotAgent{},

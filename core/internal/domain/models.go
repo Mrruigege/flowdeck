@@ -18,6 +18,43 @@ const (
 	ExecutorRemoteRunner ExecutorKind = "remote_runner"
 )
 
+// WorkspaceSession is the first-class local Orca-style Worktree coding session.
+// Developers can open any local Git repo and spin up parallel Worktrees without creating a Requirement first,
+// or optionally bind a session to a Team Requirement / WorkflowRun.
+type WorkspaceSession struct {
+	ID                 uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID                string     `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	Title              string     `gorm:"size:200;not null" json:"title"`
+	RepoName           string     `gorm:"size:128;not null" json:"repoName"`
+	RepoPath           string     `gorm:"size:512;not null" json:"repoPath"`
+	WorktreePath       string     `gorm:"size:512;not null" json:"worktreePath"`
+	BranchName         string     `gorm:"size:128;not null" json:"branchName"`
+	BaseCommit         string     `gorm:"size:64" json:"baseCommit,omitempty"`
+	Mode               string     `gorm:"size:24;default:FREE;not null" json:"mode"` // FREE | TEAM_TASK | PIPELINE
+	Status             string     `gorm:"size:24;default:ACTIVE;not null" json:"status"` // ACTIVE | RUNNING | WAITING_REVIEW | PUBLISHED | ARCHIVED
+	AgentCommand       string     `gorm:"size:64;default:shell;not null" json:"agentCommand"` // shell | claude | codex | gemini
+	ProjectUID         string     `gorm:"size:64;index" json:"projectUid,omitempty"`
+	RequirementUID     string     `gorm:"size:64;index" json:"requirementUid,omitempty"`
+	RequirementCode    string     `gorm:"size:32" json:"requirementCode,omitempty"`
+	TeamRequirementUID string     `gorm:"size:64;index" json:"teamRequirementUid,omitempty"`
+	WorkflowRunUID     string     `gorm:"size:64;index" json:"workflowRunUid,omitempty"`
+	LastActiveAt       *time.Time `json:"lastActiveAt,omitempty"`
+	CreatedAt          time.Time  `json:"createdAt"`
+	UpdatedAt          time.Time  `json:"updatedAt"`
+}
+
+// LocalRepo tracks developer-registered local Git repositories in the Orca sidebar tree.
+type LocalRepo struct {
+	ID         uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID        string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	Name       string    `gorm:"size:128;not null" json:"name"`
+	RepoPath   string    `gorm:"size:512;uniqueIndex;not null" json:"repoPath"`
+	BaseBranch string    `gorm:"size:64;default:main;not null" json:"baseBranch"`
+	ProjectUID string    `gorm:"size:64;index" json:"projectUid,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
 // Space represents either a developer's private Personal Space or a shared Team Workspace.
 type Space struct {
 	ID          uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
@@ -190,6 +227,7 @@ type MemoryItem struct {
 	Pinned        bool      `gorm:"default:true;not null" json:"pinned"`
 	OriginUID     string    `gorm:"size:64;index" json:"originUid,omitempty"`
 	PromotedToUID string    `gorm:"size:64" json:"promotedToUid,omitempty"`
+	TeamSynced    bool      `gorm:"default:false;not null" json:"teamSynced"`
 	CreatedAt     time.Time `json:"createdAt"`
 	UpdatedAt     time.Time `json:"updatedAt"`
 }
@@ -207,6 +245,7 @@ type MCPTool struct {
 	HeadersJSON     string    `gorm:"type:text" json:"headersJson,omitempty"`
 	InputSchemaJSON string    `gorm:"type:text;not null" json:"inputSchemaJson"`
 	BodyTemplate    string    `gorm:"type:text" json:"bodyTemplate,omitempty"`
+	TeamSynced      bool      `gorm:"default:false;not null" json:"teamSynced"`
 	Enabled         bool      `gorm:"default:true;not null" json:"enabled"`
 	CreatedAt       time.Time `json:"createdAt"`
 	UpdatedAt       time.Time `json:"updatedAt"`
@@ -276,6 +315,7 @@ type SkillDefinition struct {
 	SourceType  string    `gorm:"size:32;default:INLINE;not null" json:"sourceType"`
 	SourcePath  string    `gorm:"size:512" json:"sourcePath,omitempty"`
 	Builtin     bool      `gorm:"default:false;not null" json:"builtin"`
+	TeamSynced  bool      `gorm:"default:false;not null" json:"teamSynced"`
 	Enabled     bool      `gorm:"default:true;not null" json:"enabled"`
 	CreatedAt   time.Time `json:"createdAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`

@@ -12,6 +12,7 @@ import (
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/executor"
 	"github.com/Mrruigege/flowdeck/core/internal/mcp"
+	"github.com/Mrruigege/flowdeck/core/internal/ptyterm"
 	"github.com/Mrruigege/flowdeck/core/internal/runner"
 	"github.com/Mrruigege/flowdeck/core/internal/service"
 	"github.com/google/uuid"
@@ -24,6 +25,8 @@ type Server struct {
 	authSvc    *auth.Service
 	hub        *runner.Hub
 	bridge     *runner.RemoteBridge
+	ptyMgr     *ptyterm.Manager
+	workspace  *service.WorkspaceService
 	workflow   *service.WorkflowService
 	chat       *service.ChatService
 	autopilot  *service.AutopilotService
@@ -43,6 +46,8 @@ func NewServer(cfg *config.Config, db *gorm.DB) *Server {
 		authSvc:    auth.NewService(db, cfg.Mode),
 		hub:        hub,
 		bridge:     runner.NewRemoteBridge(cfg.DataDir, reg),
+		ptyMgr:     ptyterm.NewManager(),
+		workspace:  service.NewWorkspaceService(db, cfg.DataDir, reg),
 		workflow:   wf,
 		chat:       service.NewChatService(db, reg),
 		autopilot:  service.NewAutopilotService(db, reg),
@@ -58,6 +63,9 @@ func (s *Server) AutopilotService() *service.AutopilotService {
 }
 
 func (s *Server) Close() {
+	if s.ptyMgr != nil {
+		s.ptyMgr.CloseAll()
+	}
 	if s.bridge != nil {
 		s.bridge.Disconnect()
 	}
@@ -177,6 +185,25 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/inbox/unread-count", s.requireRole(domain.RoleViewer, s.handleInboxUnreadCount))
 	s.mux.HandleFunc("POST /api/v1/inbox/{uid}/read", s.requireRole(domain.RoleMember, s.handleMarkInboxRead))
 	s.mux.HandleFunc("POST /api/v1/inbox/read-all", s.requireRole(domain.RoleMember, s.handleMarkAllInboxRead))
+
+	// First-Class Local Worktree Sessions, PTY Terminal, Capability Overlay & Team Sync
+	s.mux.HandleFunc("GET /api/v1/local-repos", s.requireRole(domain.RoleViewer, s.handleListLocalRepos))
+	s.mux.HandleFunc("POST /api/v1/local-repos", s.requireRole(domain.RoleMember, s.handleAddLocalRepo))
+	s.mux.HandleFunc("DELETE /api/v1/local-repos/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteLocalRepo))
+
+	s.mux.HandleFunc("GET /api/v1/sessions", s.requireRole(domain.RoleViewer, s.handleListWorkspaceSessions))
+	s.mux.HandleFunc("POST /api/v1/sessions", s.requireRole(domain.RoleMember, s.handleCreateWorkspaceSession))
+	s.mux.HandleFunc("GET /api/v1/sessions/{uid}", s.requireRole(domain.RoleViewer, s.handleGetSessionSnapshot))
+	s.mux.HandleFunc("DELETE /api/v1/sessions/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteWorkspaceSession))
+	s.mux.HandleFunc("GET /api/v1/sessions/{uid}/terminal/ws", s.requireRole(domain.RoleMember, s.handleSessionTerminalWS))
+	s.mux.HandleFunc("POST /api/v1/sessions/{uid}/commit", s.requireRole(domain.RoleMember, s.handleSessionCommit))
+	s.mux.HandleFunc("POST /api/v1/sessions/{uid}/comments", s.requireRole(domain.RoleMember, s.handleAddSessionComment))
+	s.mux.HandleFunc("POST /api/v1/sessions/{uid}/agent", s.requireRole(domain.RoleMember, s.handleRunSessionAgent))
+	s.mux.HandleFunc("POST /api/v1/sessions/{uid}/publish", s.requireRole(domain.RoleMember, s.handlePublishSessionToTeam))
+
+	s.mux.HandleFunc("GET /api/v1/capabilities/resolved", s.requireRole(domain.RoleViewer, s.handleResolvedCapabilities))
+	s.mux.HandleFunc("POST /api/v1/team/sync", s.requireRole(domain.RoleMember, s.handleSyncFromTeam))
+	s.mux.HandleFunc("POST /api/v1/team/checkout", s.requireRole(domain.RoleMember, s.handleCheckoutTeamTask))
 
 	s.mux.HandleFunc("GET /api/v1/analytics/overview", s.requireRole(domain.RoleViewer, s.handleAnalyticsOverview))
 }

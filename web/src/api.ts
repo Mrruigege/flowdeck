@@ -96,3 +96,12 @@ export function runStreamURL(runUid: string): string {
   }
   return base;
 }
+
+export function sessionTerminalWSURL(sessionUid: string, cmd = ''): string {
+  const origin =
+    LOCAL_API_BASE ||
+    (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18420');
+  const wsOrigin = origin.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:').replace(/\/+$/, '');
+  const q = cmd ? `?cmd=${encodeURIComponent(cmd)}` : '';
+  return `${wsOrigin}/api/v1/sessions/${encodeURIComponent(sessionUid)}/terminal/ws${q}`;
+}
