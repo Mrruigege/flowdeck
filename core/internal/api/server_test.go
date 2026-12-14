@@ -480,12 +480,20 @@ func TestOpenAPIImportMCPUpdateAndLocalSkillImport(t *testing.T) {
 		t.Fatalf("expected dbDriver in health: %s", w.Body.String())
 	}
 
-	// 2. OpenAPI JSON batch import -> converts {id} to {{id}}
-	spec := `{"openapi":"3.0.0","servers":[{"url":"https://api.example.com"}],"paths":{"/orders/{orderId}":{"get":{"operationId":"get_order","summary":"Query order","parameters":[{"name":"orderId","in":"path","required":true,"schema":{"type":"string"}},{"name":"detail","in":"query","required":false,"schema":{"type":"boolean"}}]}}}}`
-	impPayload, _ := json.Marshal(map[string]string{
-		"prefix":   "erp",
-		"specJson": spec,
+	// 2. OpenAPI JSON preview -> returns candidates without writing to DB
+	spec := `{"openapi":"3.0.0","info":{"title":"ERP API","version":"1.0"},"servers":[{"url":"https://api.example.com"}],"paths":{"/orders/{orderId}":{"get":{"operationId":"get_order","summary":"Query order","parameters":[{"name":"orderId","in":"path","required":true,"schema":{"type":"string"}},{"name":"detail","in":"query","required":false,"schema":{"type":"boolean"}}]}}}}`
+	impPayload, _ := json.Marshal(map[string]any{
+		"prefix":        "erp",
+		"specJson":      spec,
+		"selectedNames": []string{"erp_get_order"},
 	})
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/mcp/tools/import-openapi/preview", bytes.NewReader(impPayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"ERP API"`) || !strings.Contains(w.Body.String(), `"erp_get_order"`) {
+		t.Fatalf("openapi preview failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 2b. OpenAPI JSON selective batch import -> converts {id} to {{id}}
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/mcp/tools/import-openapi", bytes.NewReader(impPayload)))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"erp_get_order"`) || !strings.Contains(w.Body.String(), `{{orderId}}`) {

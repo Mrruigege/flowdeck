@@ -3,11 +3,15 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/notify"
@@ -203,69 +207,113 @@ func (s *Server) handleInvokeMCPTool(w http.ResponseWriter, r *http.Request) {
 
 var openAPIPathParamRe = regexp.MustCompile(`\{([a-zA-Z0-9_.-]+)\}`)
 
-// handleImportOpenAPITools parses an OpenAPI 3.0 / Swagger JSON spec and batch-registers HTTP->MCP tools.
-func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		BaseURL     string `json:"baseUrl"`
-		HeadersJSON string `json:"headersJson"`
-		Prefix      string `json:"prefix"`
-		SpecJSON    string `json:"specJson"`
+type openAPICandidate struct {
+	ToolName        string `json:"toolName"`
+	Description     string `json:"description"`
+	Method          string `json:"method"`
+	PathTemplate    string `json:"pathTemplate"`
+	URLTemplate     string `json:"urlTemplate"`
+	Tag             string `json:"tag,omitempty"`
+	InputSchemaJSON string `json:"inputSchemaJson"`
+}
+
+type openAPIParseResult struct {
+	SpecTitle        string             `json:"specTitle"`
+	SpecVersion      string             `json:"specVersion"`
+	SuggestedBaseURL string             `json:"suggestedBaseUrl"`
+	Tools            []openAPICandidate `json:"tools"`
+}
+
+func parseOpenAPISpec(specJSON, specURL, overrideBaseURL, prefix string) (*openAPIParseResult, error) {
+	rawSpec := strings.TrimSpace(specJSON)
+	if rawSpec == "" && strings.TrimSpace(specURL) != "" {
+		u, err := url.Parse(strings.TrimSpace(specURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("invalid specUrl: must start with http:// or https://")
+		}
+		client := &http.Client{Timeout: 15 * time.Second}
+		resp, err := client.Get(u.String())
+		if err != nil {
+			return nil, fmt.Errorf("fetch specUrl failed: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("fetch specUrl returned HTTP %d", resp.StatusCode)
+		}
+		bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+		if err != nil {
+			return nil, fmt.Errorf("read specUrl body failed: %w", err)
+		}
+		rawSpec = strings.TrimSpace(string(bodyBytes))
+		if overrideBaseURL == "" {
+			overrideBaseURL = u.Scheme + "://" + u.Host
+		}
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
-		return
+	if rawSpec == "" {
+		return nil, fmt.Errorf("specJson or specUrl is required")
 	}
-	if strings.TrimSpace(in.SpecJSON) == "" {
-		writeErr(w, http.StatusBadRequest, "specJson is required")
-		return
-	}
+
 	var doc struct {
-		Servers []struct {
+		Info struct {
+			Title   string `json:"title"`
+			Version string `json:"version"`
+		} `json:"info"`
+		Host     string   `json:"host"`
+		BasePath string   `json:"basePath"`
+		Schemes  []string `json:"schemes"`
+		Servers  []struct {
 			URL string `json:"url"`
 		} `json:"servers"`
 		Paths map[string]map[string]struct {
-			OperationID string `json:"operationId"`
-			Summary     string `json:"summary"`
-			Description string `json:"description"`
+			OperationID string   `json:"operationId"`
+			Summary     string   `json:"summary"`
+			Description string   `json:"description"`
+			Tags        []string `json:"tags"`
 			Parameters  []struct {
 				Name        string `json:"name"`
 				In          string `json:"in"`
 				Required    bool   `json:"required"`
 				Description string `json:"description"`
+				Type        string `json:"type"`
 				Schema      struct {
 					Type string `json:"type"`
 				} `json:"schema"`
 			} `json:"parameters"`
 		} `json:"paths"`
 	}
-	if err := json.Unmarshal([]byte(in.SpecJSON), &doc); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid OpenAPI JSON: "+err.Error())
-		return
+	if err := json.Unmarshal([]byte(rawSpec), &doc); err != nil {
+		return nil, fmt.Errorf("invalid OpenAPI JSON: %w", err)
 	}
-	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+
+	baseURL := strings.TrimRight(strings.TrimSpace(overrideBaseURL), "/")
 	if baseURL == "" && len(doc.Servers) > 0 {
 		baseURL = strings.TrimRight(strings.TrimSpace(doc.Servers[0].URL), "/")
 	}
-	if baseURL == "" {
-		writeErr(w, http.StatusBadRequest, "baseUrl is required (or provide servers[0].url in OpenAPI spec)")
-		return
+	if baseURL == "" && strings.TrimSpace(doc.Host) != "" {
+		scheme := "https"
+		if len(doc.Schemes) > 0 && strings.TrimSpace(doc.Schemes[0]) != "" {
+			scheme = strings.TrimSpace(doc.Schemes[0])
+		}
+		baseURL = strings.TrimRight(scheme+"://"+strings.TrimSpace(doc.Host)+strings.TrimSpace(doc.BasePath), "/")
 	}
 
-	imported := make([]domain.MCPTool, 0)
+	candidates := make([]openAPICandidate, 0)
 	for rawPath, methods := range doc.Paths {
 		for method, op := range methods {
 			mUpper := strings.ToUpper(strings.TrimSpace(method))
 			if mUpper != "GET" && mUpper != "POST" && mUpper != "PUT" && mUpper != "PATCH" && mUpper != "DELETE" {
 				continue
 			}
-			// Convert /orders/{id} -> /orders/{{id}}
 			tplPath := openAPIPathParamRe.ReplaceAllString(rawPath, `{{$1}}`)
 			props := map[string]any{}
 			required := make([]string, 0)
 			queryPairs := make([]string, 0)
 
 			for _, p := range op.Parameters {
-				pType := fallback(p.Schema.Type, "string")
+				if strings.EqualFold(p.In, "header") || strings.EqualFold(p.In, "cookie") {
+					continue
+				}
+				pType := fallback(strings.TrimSpace(p.Schema.Type), fallback(strings.TrimSpace(p.Type), "string"))
 				props[p.Name] = map[string]any{
 					"type":        pType,
 					"description": p.Description,
@@ -277,17 +325,18 @@ func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request
 					queryPairs = append(queryPairs, fmt.Sprintf("%s={{%s}}", p.Name, p.Name))
 				}
 			}
-			fullURL := baseURL + tplPath
+			pathWithQuery := tplPath
 			if len(queryPairs) > 0 {
-				fullURL += "?" + strings.Join(queryPairs, "&")
+				pathWithQuery += "?" + strings.Join(queryPairs, "&")
 			}
+			fullURL := baseURL + pathWithQuery
 
 			name := strings.TrimSpace(op.OperationID)
 			if name == "" {
 				cleanPath := strings.NewReplacer("/", "_", "{", "", "}", "", "-", "_").Replace(strings.Trim(rawPath, "/"))
 				name = strings.ToLower(mUpper + "_" + cleanPath)
 			}
-			if pref := strings.TrimSpace(in.Prefix); pref != "" {
+			if pref := strings.TrimSpace(prefix); pref != "" {
 				name = pref + "_" + name
 			}
 			schemaBytes, _ := json.Marshal(map[string]any{
@@ -296,38 +345,130 @@ func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request
 				"required":   required,
 			})
 			desc := fallback(strings.TrimSpace(op.Summary), fallback(strings.TrimSpace(op.Description), mUpper+" "+rawPath))
+			tag := ""
+			if len(op.Tags) > 0 {
+				tag = op.Tags[0]
+			}
+			candidates = append(candidates, openAPICandidate{
+				ToolName:        name,
+				Description:     desc,
+				Method:          mUpper,
+				PathTemplate:    pathWithQuery,
+				URLTemplate:     fullURL,
+				Tag:             tag,
+				InputSchemaJSON: string(schemaBytes),
+			})
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].PathTemplate != candidates[j].PathTemplate {
+			return candidates[i].PathTemplate < candidates[j].PathTemplate
+		}
+		return candidates[i].Method < candidates[j].Method
+	})
 
-			var existing domain.MCPTool
-			if s.db.Where("name = ?", name).First(&existing).Error == nil {
-				_ = s.db.Model(&existing).Updates(map[string]any{
-					"description":       desc,
-					"method":            mUpper,
-					"url_template":      fullURL,
-					"headers_json":      strings.TrimSpace(in.HeadersJSON),
-					"input_schema_json": string(schemaBytes),
-				}).Error
-				_ = s.db.Where("uid = ?", existing.UID).First(&existing).Error
-				imported = append(imported, existing)
-			} else {
-				rec := domain.MCPTool{
-					UID:             "mcp_" + uuid.NewString()[:8],
-					SpaceUID:        "spc_team_default",
-					Scope:           domain.ScopeTeam,
-					Name:            name,
-					Description:     desc,
-					Method:          mUpper,
-					URLTemplate:     fullURL,
-					HeadersJSON:     strings.TrimSpace(in.HeadersJSON),
-					InputSchemaJSON: string(schemaBytes),
-					Enabled:         true,
-				}
-				if err := s.db.Create(&rec).Error; err == nil {
-					imported = append(imported, rec)
-				}
+	return &openAPIParseResult{
+		SpecTitle:        fallback(strings.TrimSpace(doc.Info.Title), "OpenAPI Service"),
+		SpecVersion:      strings.TrimSpace(doc.Info.Version),
+		SuggestedBaseURL: baseURL,
+		Tools:            candidates,
+	}, nil
+}
+
+// handlePreviewOpenAPITools parses an OpenAPI 3.x / Swagger 2.0 spec (from JSON or URL) for preview before import.
+func (s *Server) handlePreviewOpenAPITools(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		BaseURL  string `json:"baseUrl"`
+		Prefix   string `json:"prefix"`
+		SpecJSON string `json:"specJson"`
+		SpecURL  string `json:"specUrl"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	res, err := parseOpenAPISpec(in.SpecJSON, in.SpecURL, in.BaseURL, in.Prefix)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, res)
+}
+
+// handleImportOpenAPITools parses an OpenAPI 3.0 / Swagger JSON spec (or URL) and batch-registers selected HTTP->MCP tools.
+func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		BaseURL           string   `json:"baseUrl"`
+		HeadersJSON       string   `json:"headersJson"`
+		Prefix            string   `json:"prefix"`
+		SpecJSON          string   `json:"specJson"`
+		SpecURL           string   `json:"specUrl"`
+		SelectedNames     []string `json:"selectedNames"`
+		OverwriteExisting *bool    `json:"overwriteExisting"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	parsed, err := parseOpenAPISpec(in.SpecJSON, in.SpecURL, in.BaseURL, in.Prefix)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(parsed.SuggestedBaseURL) == "" {
+		writeErr(w, http.StatusBadRequest, "baseUrl is required (or provide servers[0].url in OpenAPI spec)")
+		return
+	}
+
+	selectedSet := map[string]bool{}
+	for _, n := range in.SelectedNames {
+		selectedSet[n] = true
+	}
+	overwrite := true
+	if in.OverwriteExisting != nil {
+		overwrite = *in.OverwriteExisting
+	}
+
+	imported := make([]domain.MCPTool, 0)
+	skipped := 0
+	for _, cand := range parsed.Tools {
+		if len(selectedSet) > 0 && !selectedSet[cand.ToolName] {
+			continue
+		}
+		var existing domain.MCPTool
+		if s.db.Where("name = ?", cand.ToolName).First(&existing).Error == nil {
+			if !overwrite {
+				skipped++
+				continue
+			}
+			_ = s.db.Model(&existing).Updates(map[string]any{
+				"description":       cand.Description,
+				"method":            cand.Method,
+				"url_template":      cand.URLTemplate,
+				"headers_json":      strings.TrimSpace(in.HeadersJSON),
+				"input_schema_json": cand.InputSchemaJSON,
+			}).Error
+			_ = s.db.Where("uid = ?", existing.UID).First(&existing).Error
+			imported = append(imported, existing)
+		} else {
+			rec := domain.MCPTool{
+				UID:             "mcp_" + uuid.NewString()[:8],
+				SpaceUID:        "spc_team_default",
+				Scope:           domain.ScopeTeam,
+				Name:            cand.ToolName,
+				Description:     cand.Description,
+				Method:          cand.Method,
+				URLTemplate:     cand.URLTemplate,
+				HeadersJSON:     strings.TrimSpace(in.HeadersJSON),
+				InputSchemaJSON: cand.InputSchemaJSON,
+				Enabled:         true,
+			}
+			if err := s.db.Create(&rec).Error; err == nil {
+				imported = append(imported, rec)
 			}
 		}
 	}
-	writeOK(w, map[string]any{"importedCount": len(imported), "tools": imported})
+	writeOK(w, map[string]any{"importedCount": len(imported), "skippedCount": skipped, "tools": imported})
 }
 
 // handleImportLocalSkill imports a SKILL.md file from the local filesystem into the Skills Center.

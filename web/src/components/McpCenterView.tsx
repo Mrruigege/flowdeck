@@ -1,10 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
   Check,
+  Code2,
   Copy,
   FileCode2,
+  FileUp,
+  Globe,
   History,
   Pencil,
   Play,
@@ -12,6 +16,7 @@ import {
   Plus,
   Search,
   Share2,
+  Sparkles,
   Trash2,
   Upload,
   Wand2,
@@ -26,15 +31,37 @@ interface McpCenterViewProps {
 
 interface ParamRow {
   name: string;
-  type: 'string' | 'number' | 'boolean';
+  type: 'string' | 'integer' | 'number' | 'boolean' | 'object' | 'array';
   required: boolean;
   description: string;
+}
+
+interface KvRow {
+  key: string;
+  value: string;
 }
 
 interface InvokeResponse {
   statusCode: number;
   body: string;
   isError: boolean;
+}
+
+interface OpenApiCandidate {
+  toolName: string;
+  description: string;
+  method: string;
+  pathTemplate: string;
+  urlTemplate: string;
+  tag?: string;
+  inputSchemaJson: string;
+}
+
+interface OpenApiPreviewResult {
+  specTitle: string;
+  specVersion: string;
+  suggestedBaseUrl: string;
+  tools: OpenApiCandidate[];
 }
 
 function methodPillClass(method: string): string {
@@ -53,9 +80,52 @@ function methodPillClass(method: string): string {
   }
 }
 
+function splitUrlAndQuery(urlTemplate: string): { basePath: string; queries: KvRow[] } {
+  const idx = (urlTemplate || '').indexOf('?');
+  if (idx < 0) return { basePath: urlTemplate || '', queries: [] };
+  const basePath = urlTemplate.slice(0, idx);
+  const qs = urlTemplate.slice(idx + 1);
+  const queries: KvRow[] = [];
+  for (const part of qs.split('&')) {
+    if (!part.trim()) continue;
+    const eq = part.indexOf('=');
+    if (eq < 0) queries.push({ key: part, value: '' });
+    else queries.push({ key: part.slice(0, eq), value: part.slice(eq + 1) });
+  }
+  return { basePath, queries };
+}
+
+function composeUrlWithQuery(basePath: string, queries: KvRow[]): string {
+  const cleanBase = basePath.trim();
+  const valid = queries.filter((q) => q.key.trim());
+  if (valid.length === 0) return cleanBase;
+  const qs = valid.map((q) => `${q.key.trim()}=${q.value.trim()}`).join('&');
+  return `${cleanBase}${cleanBase.includes('?') ? '&' : '?'}${qs}`;
+}
+
+function parseHeadersToKv(headersJson?: string): KvRow[] {
+  if (!headersJson || !headersJson.trim()) return [];
+  try {
+    const obj = JSON.parse(headersJson) as Record<string, unknown>;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return [];
+    return Object.entries(obj).map(([key, v]) => ({ key, value: typeof v === 'string' ? v : JSON.stringify(v) }));
+  } catch {
+    return [];
+  }
+}
+
+function serializeKvToJson(rows: KvRow[]): string {
+  const valid = rows.filter((r) => r.key.trim());
+  if (valid.length === 0) return '';
+  const obj: Record<string, string> = {};
+  for (const r of valid) obj[r.key.trim()] = r.value;
+  return JSON.stringify(obj, null, 2);
+}
+
 function parseSchemaParams(schemaJson: string, urlTemplate: string): ParamRow[] {
   const rows: ParamRow[] = [];
   const seen = new Set<string>();
+  const allowed = new Set(['string', 'integer', 'number', 'boolean', 'object', 'array']);
   try {
     const parsed = JSON.parse(schemaJson || '{}') as {
       properties?: Record<string, { type?: string; description?: string }>;
@@ -64,7 +134,7 @@ function parseSchemaParams(schemaJson: string, urlTemplate: string): ParamRow[] 
     const reqSet = new Set(Array.isArray(parsed.required) ? parsed.required : []);
     if (parsed.properties && typeof parsed.properties === 'object') {
       for (const [k, v] of Object.entries(parsed.properties)) {
-        const t = v?.type === 'number' || v?.type === 'integer' ? 'number' : v?.type === 'boolean' ? 'boolean' : 'string';
+        const t = (v?.type && allowed.has(v.type) ? v.type : 'string') as ParamRow['type'];
         rows.push({
           name: k,
           type: t,
@@ -80,7 +150,7 @@ function parseSchemaParams(schemaJson: string, urlTemplate: string): ParamRow[] 
   const re = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(urlTemplate || '')) !== null) {
-    if (!seen.has(m[1])) {
+    if (!seen.has(m[1]) && !m[1].startsWith('secret.')) {
       rows.push({ name: m[1], type: 'string', required: true, description: 'URL 路径/查询参数' });
       seen.add(m[1]);
     }
@@ -107,9 +177,11 @@ function generateSampleArgs(tool: MCPTool): string {
   const params = parseSchemaParams(tool.inputSchemaJson, tool.urlTemplate);
   const sample: Record<string, unknown> = {};
   for (const p of params) {
-    if (p.type === 'number') sample[p.name] = 1;
+    if (p.type === 'number' || p.type === 'integer') sample[p.name] = 1;
     else if (p.type === 'boolean') sample[p.name] = true;
-    else sample[p.name] = `sample_${p.name}`;
+    else if (p.type === 'array') sample[p.name] = [];
+    else if (p.type === 'object') sample[p.name] = {};
+    else sample[p.name] = p.name === 'build_number' ? 'lastBuild' : `sample_${p.name}`;
   }
   return JSON.stringify(sample, null, 2);
 }
@@ -138,25 +210,37 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
   const [testResult, setTestResult] = useState<(InvokeResponse & { elapsedMs: number }) | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
 
-  // Create/Edit Tool Modal
+  // DevFlow-grade Two-Zone Create/Edit Tool Modal
   const formRef = useRef<HTMLDialogElement | null>(null);
   const [editing, setEditing] = useState<MCPTool | null>(null);
   const [fName, setFName] = useState('');
-  const [fMethod, setFMethod] = useState('GET');
-  const [fUrl, setFUrl] = useState('');
   const [fDesc, setFDesc] = useState('');
   const [fScope, setFScope] = useState<Scope>('TEAM');
-  const [fHeaders, setFHeaders] = useState('');
-  const [fBody, setFBody] = useState('');
+  const [paramMode, setParamMode] = useState<'visual' | 'json'>('visual');
   const [fParams, setFParams] = useState<ParamRow[]>([]);
+  const [fRawSchema, setFRawSchema] = useState('{\n  "type": "object",\n  "properties": {}\n}');
+  const [fMethod, setFMethod] = useState('GET');
+  const [fBasePath, setFBasePath] = useState('');
+  const [fQueryRows, setFQueryRows] = useState<KvRow[]>([]);
+  const [fHeaderRows, setFHeaderRows] = useState<KvRow[]>([]);
+  const [fBody, setFBody] = useState('');
+  const [downstreamTab, setDownstreamTab] = useState<'query' | 'body' | 'headers'>('query');
+  const [chipCopied, setChipCopied] = useState<string | null>(null);
 
-  // OpenAPI Batch Import Modal
+  // DevFlow-grade 2-step OpenAPI Import Modal (Paste JSON OR Fetch Spec URL -> Preview & Select -> Import)
   const openapiRef = useRef<HTMLDialogElement | null>(null);
+  const [oaMode, setOaMode] = useState<'json' | 'url'>('json');
+  const [oaSpec, setOaSpec] = useState('');
+  const [oaUrl, setOaUrl] = useState('');
   const [oaBaseUrl, setOaBaseUrl] = useState('');
   const [oaPrefix, setOaPrefix] = useState('');
   const [oaHeaders, setOaHeaders] = useState('');
-  const [oaSpec, setOaSpec] = useState('');
+  const [oaParsing, setOaParsing] = useState(false);
   const [oaImporting, setOaImporting] = useState(false);
+  const [oaPreview, setOaPreview] = useState<OpenApiPreviewResult | null>(null);
+  const [oaSelected, setOaSelected] = useState<Set<string>>(new Set());
+  const [oaKeyword, setOaKeyword] = useState('');
+  const [oaOverwrite, setOaOverwrite] = useState(true);
 
   // Share Snippets Modal
   const shareRef = useRef<HTMLDialogElement | null>(null);
@@ -218,50 +302,105 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
     [active, logs]
   );
 
+  const syncParams = (next: ParamRow[]) => {
+    setFParams(next);
+    setFRawSchema(buildSchemaFromParams(next));
+  };
+
+  const availableParamNames = useMemo(() => {
+    if (paramMode === 'visual') {
+      return fParams.map((r) => r.name.trim()).filter(Boolean);
+    }
+    try {
+      const obj = JSON.parse(fRawSchema) as { properties?: Record<string, unknown> };
+      return obj?.properties ? Object.keys(obj.properties) : [];
+    } catch {
+      return [];
+    }
+  }, [paramMode, fParams, fRawSchema]);
+
+  const resolvedPreviewUrl = useMemo(
+    () => composeUrlWithQuery(fBasePath || 'https://api.example.com/resource/{{id}}', fQueryRows),
+    [fBasePath, fQueryRows]
+  );
+
   const openCreate = () => {
     setEditing(null);
     setFName('');
-    setFMethod('GET');
-    setFUrl('');
     setFDesc('');
     setFScope('TEAM');
-    setFHeaders('');
+    const starter: ParamRow[] = [{ name: 'id', type: 'string', required: true, description: '业务主键或资源标识' }];
+    setParamMode('visual');
+    setFParams(starter);
+    setFRawSchema(buildSchemaFromParams(starter));
+    setFMethod('GET');
+    setFBasePath('https://api.example.com/v1/items/{{id}}');
+    setFQueryRows([]);
+    setFHeaderRows([]);
     setFBody('');
-    setFParams([]);
+    setDownstreamTab('query');
     formRef.current?.showModal();
   };
 
   const openEdit = (tool: MCPTool) => {
     setEditing(tool);
     setFName(tool.name);
-    setFMethod(tool.method || 'GET');
-    setFUrl(tool.urlTemplate);
     setFDesc(tool.description || '');
     setFScope(tool.scope);
-    setFHeaders(tool.headersJson || '');
+    const parsed = parseSchemaParams(tool.inputSchemaJson, tool.urlTemplate);
+    setParamMode('visual');
+    setFParams(parsed);
+    setFRawSchema(tool.inputSchemaJson || buildSchemaFromParams(parsed));
+    setFMethod(tool.method || 'GET');
+    const { basePath, queries } = splitUrlAndQuery(tool.urlTemplate);
+    setFBasePath(basePath);
+    setFQueryRows(queries);
+    setFHeaderRows(parseHeadersToKv(tool.headersJson));
     setFBody(tool.bodyTemplate || '');
-    setFParams(parseSchemaParams(tool.inputSchemaJson, tool.urlTemplate));
+    setDownstreamTab(tool.bodyTemplate?.trim() ? 'body' : queries.length > 0 ? 'query' : 'headers');
     formRef.current?.showModal();
   };
 
-  const extractParamsFromUrl = () => {
-    const merged = parseSchemaParams(buildSchemaFromParams(fParams), `${fUrl} ${fBody}`);
-    setFParams(merged);
+  const handleToggleParamMode = () => {
+    if (paramMode === 'visual') {
+      setFRawSchema(buildSchemaFromParams(fParams));
+      setParamMode('json');
+    } else {
+      try {
+        JSON.parse(fRawSchema);
+        setFParams(parseSchemaParams(fRawSchema, ''));
+        setParamMode('visual');
+      } catch {
+        setErr('JSON Schema 格式无效，修复后可切回可视化表格');
+      }
+    }
+  };
+
+  const generateBodyFromParams = () => {
+    const obj: Record<string, string> = {};
+    for (const p of availableParamNames) {
+      obj[p] = `{{${p}}}`;
+    }
+    setFBody(JSON.stringify(obj, null, 2));
+    setDownstreamTab('body');
   };
 
   const handleSaveTool = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fName.trim() || !fUrl.trim()) return;
+    if (!fName.trim() || !fBasePath.trim()) return;
     setErr(null);
-    if (fHeaders.trim()) {
-      try {
-        JSON.parse(fHeaders);
-      } catch {
-        setErr('Headers JSON 格式无效，请检查引号与逗号');
-        return;
-      }
+
+    const finalSchema = paramMode === 'visual' ? buildSchemaFromParams(fParams) : fRawSchema.trim();
+    try {
+      JSON.parse(finalSchema);
+    } catch {
+      setErr('入参 JSON Schema 格式无效，请检查');
+      return;
     }
-    const schemaJson = buildSchemaFromParams(fParams);
+
+    const fullUrl = composeUrlWithQuery(fBasePath, fQueryRows);
+    const headersJson = serializeKvToJson(fHeaderRows);
+
     try {
       if (editing) {
         const updated = await fetchAPI<MCPTool>(`/api/v1/mcp/tools/${editing.uid}`, {
@@ -269,11 +408,11 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
           body: JSON.stringify({
             name: fName.trim(),
             method: fMethod,
-            urlTemplate: fUrl.trim(),
+            urlTemplate: fullUrl,
             description: fDesc.trim(),
-            headersJson: fHeaders.trim(),
+            headersJson,
             bodyTemplate: fBody.trim(),
-            inputSchemaJson: schemaJson,
+            inputSchemaJson: finalSchema,
           }),
         });
         setTestArgs(generateSampleArgs(updated));
@@ -285,11 +424,11 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
             scope: fScope,
             name: fName.trim(),
             method: fMethod,
-            urlTemplate: fUrl.trim(),
+            urlTemplate: fullUrl,
             description: fDesc.trim() || fName.trim(),
-            headersJson: fHeaders.trim(),
+            headersJson,
             bodyTemplate: fBody.trim(),
-            inputSchemaJson: schemaJson,
+            inputSchemaJson: finalSchema,
           }),
         });
         openDetail(created);
@@ -341,26 +480,88 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
     }
   };
 
-  const handleImportOpenAPI = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!oaSpec.trim() || oaImporting) return;
-    setOaImporting(true);
+  // ==================== 2-Step OpenAPI Preview & Import ====================
+  const openOpenApiModal = () => {
+    setOaPreview(null);
+    setOaSelected(new Set());
+    setOaKeyword('');
+    setErr(null);
+    openapiRef.current?.showModal();
+  };
+
+  const handlePreviewOpenAPI = async () => {
+    if (oaParsing) return;
+    setOaParsing(true);
     setErr(null);
     try {
-      const res = await fetchAPI<{ importedCount: number; tools: MCPTool[] }>('/api/v1/mcp/tools/import-openapi', {
+      const res = await fetchAPI<OpenApiPreviewResult>('/api/v1/mcp/tools/import-openapi/preview', {
         method: 'POST',
         body: JSON.stringify({
           baseUrl: oaBaseUrl.trim(),
           prefix: oaPrefix.trim(),
+          specJson: oaMode === 'json' ? oaSpec.trim() : '',
+          specUrl: oaMode === 'url' ? oaUrl.trim() : '',
+        }),
+      });
+      setOaPreview(res);
+      if (!oaBaseUrl.trim() && res.suggestedBaseUrl) {
+        setOaBaseUrl(res.suggestedBaseUrl);
+      }
+      setOaSelected(new Set(res.tools.map((t) => t.toolName)));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '解析 OpenAPI 失败');
+    } finally {
+      setOaParsing(false);
+    }
+  };
+
+  const filteredOaCandidates = useMemo(() => {
+    if (!oaPreview) return [];
+    const kw = oaKeyword.trim().toLowerCase();
+    if (!kw) return oaPreview.tools;
+    return oaPreview.tools.filter(
+      (t) =>
+        t.toolName.toLowerCase().includes(kw) ||
+        t.pathTemplate.toLowerCase().includes(kw) ||
+        t.description.toLowerCase().includes(kw) ||
+        (t.tag || '').toLowerCase().includes(kw)
+    );
+  }, [oaPreview, oaKeyword]);
+
+  const toggleAllVisibleOa = () => {
+    const names = filteredOaCandidates.map((t) => t.toolName);
+    const allChecked = names.every((n) => oaSelected.has(n));
+    setOaSelected((prev) => {
+      const next = new Set(prev);
+      for (const n of names) {
+        if (allChecked) next.delete(n);
+        else next.add(n);
+      }
+      return next;
+    });
+  };
+
+  const handleApplyOpenAPI = async () => {
+    if (!oaPreview || oaSelected.size === 0 || oaImporting) return;
+    setOaImporting(true);
+    setErr(null);
+    try {
+      const res = await fetchAPI<{ importedCount: number; skippedCount: number }>('/api/v1/mcp/tools/import-openapi', {
+        method: 'POST',
+        body: JSON.stringify({
+          baseUrl: oaBaseUrl.trim() || oaPreview.suggestedBaseUrl,
+          prefix: oaPrefix.trim(),
           headersJson: oaHeaders.trim(),
-          specJson: oaSpec.trim(),
+          specJson: oaMode === 'json' ? oaSpec.trim() : '',
+          specUrl: oaMode === 'url' ? oaUrl.trim() : '',
+          selectedNames: Array.from(oaSelected),
+          overwriteExisting: oaOverwrite,
         }),
       });
       openapiRef.current?.close();
-      setOaSpec('');
       await load();
       onDataChanged();
-      flash(`OpenAPI 导入成功：共注册/更新 ${res.importedCount} 个 MCP 工具`);
+      flash(`OpenAPI 导入完成：成功 ${res.importedCount} 个${res.skippedCount ? `，跳过 ${res.skippedCount} 个` : ''}`);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'OpenAPI 导入失败');
     } finally {
@@ -385,18 +586,14 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
       mcpServers: {
         'flowdeck-gateway': {
           url: gatewayUrl,
-          headers: {
-            Authorization: 'Bearer <YOUR_FLOWDECK_TOKEN>',
-          },
+          headers: { Authorization: 'Bearer <YOUR_FLOWDECK_TOKEN>' },
         },
       },
     },
     null,
     2
   );
-
   const claudeCodeSnippet = `claude mcp add --transport http flowdeck-gateway ${gatewayUrl} \\\n  --header "Authorization: Bearer <YOUR_FLOWDECK_TOKEN>"`;
-
   const curlSnippet = `curl -X POST ${gatewayUrl} \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
 
   const copyText = (key: string, text: string) => {
@@ -440,18 +637,10 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
 
           <div className="ws-subbar">
             <div className="ws-pane-tabs">
-              <button
-                type="button"
-                className={`ws-tab ${detailTab === 'test' ? 'active' : ''}`}
-                onClick={() => setDetailTab('test')}
-              >
+              <button type="button" className={`ws-tab ${detailTab === 'test' ? 'active' : ''}`} onClick={() => setDetailTab('test')}>
                 <Play size={12} /> 在线试跑与接口配置 (Dry-Run)
               </button>
-              <button
-                type="button"
-                className={`ws-tab ${detailTab === 'logs' ? 'active' : ''}`}
-                onClick={() => setDetailTab('logs')}
-              >
+              <button type="button" className={`ws-tab ${detailTab === 'logs' ? 'active' : ''}`} onClick={() => setDetailTab('logs')}>
                 <History size={12} /> 调用审计日志 ({activeLogs.length})
               </button>
             </div>
@@ -463,7 +652,6 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
           <div className="page-scroll">
             {detailTab === 'test' ? (
               <div style={{ display: 'grid', gridTemplateColumns: 'minmax(300px, 1fr) minmax(340px, 1.25fr)', gap: 14, alignItems: 'start' }}>
-                {/* Left: Structured Endpoint Specification */}
                 <div className="panel-box">
                   <strong>接口定义与参数契约</strong>
                   <div className="muted">{active.description || '无描述'}</div>
@@ -476,7 +664,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                   <div>
                     <div className="muted" style={{ marginBottom: 6, fontWeight: 500 }}>入参 Schema（{activeParams.length} 个参数）</div>
                     {activeParams.length === 0 ? (
-                      <div className="muted" style={{ fontSize: 11.5 }}>该接口无必填参数，可直接空对象 `{}` 调用。</div>
+                      <div className="muted" style={{ fontSize: 11.5 }}>该接口为无参工具，可直接以空对象 `{}` 调用。</div>
                     ) : (
                       <table className="data-table">
                         <thead>
@@ -516,39 +704,23 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                   )}
                 </div>
 
-                {/* Right: Interactive Online Dry-Run Tester */}
                 <div className="panel-box">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <Play size={14} /> 在线试跑调试（实发 HTTP 请求并写入审计日志）
                     </strong>
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => setTestArgs(generateSampleArgs(active))}
-                    >
+                    <button type="button" className="btn btn-xs" onClick={() => setTestArgs(generateSampleArgs(active))}>
                       重置示例参数
                     </button>
                   </div>
 
                   <label className="field">
                     <span>调用参数（JSON Arguments）</span>
-                    <textarea
-                      className="textarea"
-                      rows={6}
-                      value={testArgs}
-                      onChange={(e) => setTestArgs(e.target.value)}
-                      placeholder='{"id": "123"}'
-                    />
+                    <textarea className="textarea" rows={6} value={testArgs} onChange={(e) => setTestArgs(e.target.value)} placeholder='{"id": "123"}' />
                   </label>
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="btn btn-ink"
-                      disabled={testing || !canWrite}
-                      onClick={handleDryRun}
-                    >
+                    <button type="button" className="btn btn-ink" disabled={testing || !canWrite} onClick={handleDryRun}>
                       <Play size={12} /> {testing ? '请求执行中...' : '发送试跑请求'}
                     </button>
                   </div>
@@ -558,9 +730,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                   {testResult && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span className={`pill mono ${testResult.isError ? 'is-red' : 'is-green'}`}>
-                          HTTP {testResult.statusCode}
-                        </span>
+                        <span className={`pill mono ${testResult.isError ? 'is-red' : 'is-green'}`}>HTTP {testResult.statusCode}</span>
                         <span className="pill mono">{testResult.elapsedMs} ms</span>
                         <span className="muted" style={{ fontSize: 11.5 }}>
                           {testResult.isError ? '目标接口返回非 2xx 错误' : '调用成功，Agent 可直接消费此结果'}
@@ -577,7 +747,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
               <div className="panel-box">
                 <strong>调用审计记录（{activeLogs.length} 条）</strong>
                 {activeLogs.length === 0 ? (
-                  <div className="muted">该工具尚无调用记录。点击「在线试跑」或由 Cursor / Claude Code 经 `/api/v1/mcp/rpc` 调用后自动记录。</div>
+                  <div className="muted">该工具尚无调用记录。</div>
                 ) : (
                   <table className="data-table">
                     <thead>
@@ -601,9 +771,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                             {lg.requestArgsJson || '{}'}
                           </td>
                           <td>
-                            <span className={`pill mono ${lg.success ? 'is-green' : 'is-red'}`}>
-                              {lg.statusCode || 'ERR'}
-                            </span>
+                            <span className={`pill mono ${lg.success ? 'is-green' : 'is-red'}`}>{lg.statusCode || 'ERR'}</span>
                           </td>
                           <td className="mono">{lg.elapsedMs}ms</td>
                           <td className="muted">{lg.errorMessage || '-'}</td>
@@ -618,12 +786,11 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
         </>
       ) : (
         <>
-          {/* MCP Catalog View */}
           <div className="ws-topbar">
             <div className="ws-topbar-left">
               <Plug size={15} />
               <h2 className="ws-title">MCP 能力中心（{tools.length}）</h2>
-              <span className="muted">零代码将内部 HTTP / OpenAPI 转为标准 MCP 工具，支持在线试跑与一键下发给 Cursor / Claude Code</span>
+              <span className="muted">两步式可视化封装业务 HTTP / OpenAPI 接口为标准 MCP 工具，支持在线试跑与下发 Cursor / Claude Code</span>
             </div>
             <div className="ws-topbar-right">
               <button type="button" className="btn" onClick={() => shareRef.current?.showModal()}>
@@ -631,11 +798,11 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
               </button>
               {canWrite && (
                 <>
-                  <button type="button" className="btn" onClick={() => openapiRef.current?.showModal()}>
-                    <FileCode2 size={13} /> OpenAPI 批量导入
+                  <button type="button" className="btn" onClick={openOpenApiModal}>
+                    <FileCode2 size={13} /> OpenAPI 预览导入
                   </button>
                   <button type="button" className="btn btn-ink" onClick={openCreate}>
-                    <Plus size={13} /> 注册 MCP 工具
+                    <Plus size={13} /> 新增 MCP 工具
                   </button>
                 </>
               )}
@@ -654,12 +821,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                 </div>
                 <div className="ws-pane-tabs">
                   {(['ALL', 'GET', 'POST', 'PUT', 'DELETE'] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      className={`ws-tab ${methodFilter === m ? 'active' : ''}`}
-                      onClick={() => setMethodFilter(m)}
-                    >
+                    <button key={m} type="button" className={`ws-tab ${methodFilter === m ? 'active' : ''}`} onClick={() => setMethodFilter(m)}>
                       {m === 'ALL' ? `全部 (${tools.length})` : m}
                     </button>
                   ))}
@@ -674,11 +836,11 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                 <span>没有匹配的 MCP 工具</span>
                 {canWrite && (
                   <div style={{ display: 'flex', gap: 8 }}>
-                    <button type="button" className="btn" onClick={() => openapiRef.current?.showModal()}>
-                      <FileCode2 size={12} /> OpenAPI 批量导入
+                    <button type="button" className="btn" onClick={openOpenApiModal}>
+                      <FileCode2 size={12} /> OpenAPI 预览导入
                     </button>
                     <button type="button" className="btn btn-ink" onClick={openCreate}>
-                      <Plus size={12} /> 注册首个 MCP 工具
+                      <Plus size={12} /> 新增首个 MCP 工具
                     </button>
                   </div>
                 )}
@@ -720,208 +882,488 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
         </>
       )}
 
-      {/* Create / Edit MCP Tool Dialog */}
+      {/* ==================== DevFlow-Grade Two-Zone Create / Edit MCP Tool Dialog ==================== */}
       <dialog
         ref={formRef}
         className="ide-dialog"
-        style={{ width: 'min(720px, calc(100vw - 24px))' }}
+        style={{ width: 'min(860px, calc(100vw - 24px))', maxHeight: '90vh' }}
         onClick={(e) => e.target === formRef.current && formRef.current?.close()}
       >
-        <form className="dialog-body" onSubmit={handleSaveTool}>
-          <h3>{editing ? `编辑 MCP 工具：${editing.name}` : '注册 HTTP → MCP 工具'}</h3>
-          <div className="field-row">
-            <label className="field" style={{ flex: 1.5 }}>
-              <span>工具名称（Agent 可见的函数名）</span>
-              <input
-                className="input mono"
-                value={fName}
-                onChange={(e) => setFName(e.target.value)}
-                placeholder="如：jira_get_issue 或 order_query"
-                required
-              />
-            </label>
-            <label className="field" style={{ maxWidth: 130 }}>
-              <span>HTTP 方法</span>
-              <select className="select" value={fMethod} onChange={(e) => setFMethod(e.target.value)}>
-                <option value="GET">GET</option>
-                <option value="POST">POST</option>
-                <option value="PUT">PUT</option>
-                <option value="PATCH">PATCH</option>
-                <option value="DELETE">DELETE</option>
-              </select>
-            </label>
-          </div>
+        <form className="dialog-body" style={{ overflowY: 'auto', maxHeight: '86vh' }} onSubmit={handleSaveTool}>
+          <h3 style={{ margin: 0 }}>{editing ? `编辑 MCP 工具：${editing.name}` : '新增 MCP 工具（HTTP 接口可视化封装）'}</h3>
 
-          <label className="field">
-            <span>URL 模板（用 `{'{{param}}'}` 声明动态路径或查询参数）</span>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <input
-                className="input mono"
-                style={{ flex: 1 }}
-                value={fUrl}
-                onChange={(e) => setFUrl(e.target.value)}
-                placeholder="https://api.company.com/v1/orders/{{orderId}}?env={{env}}"
-                required
-              />
-              <button type="button" className="btn btn-xs" onClick={extractParamsFromUrl} title="自动从 URL 与 Body 模板中提取 {{参数}}">
-                <Wand2 size={12} /> 提取参数
-              </button>
+          {/* ZONE 1: MCP Tool Definition */}
+          <section className="tool-zone-card">
+            <div className="tool-zone-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                <span className="tool-zone-step">1</span>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5, display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Sparkles size={14} style={{ color: 'var(--accent)' }} />
+                    MCP 工具定义（对外暴露给 AI / Cursor / Claude Code）
+                  </div>
+                  <div className="muted" style={{ fontSize: 11.5 }}>
+                    定义 AI 看到的工具英文标识、用途描述以及需要 AI 传入哪些参数
+                  </div>
+                </div>
+              </div>
             </div>
-          </label>
 
-          <label className="field">
-            <span>功能说明（帮助 AI 判断何时调用此工具）</span>
-            <input
-              className="input"
-              value={fDesc}
-              onChange={(e) => setFDesc(e.target.value)}
-              placeholder="例如：根据订单号查询订单详情、物流状态与退款记录"
-            />
-          </label>
-
-          {/* Visual Parameter Builder */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: 10, border: '1px solid var(--border)', borderRadius: 7, background: 'var(--surface-elevated)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>入参定义（可视化配置，自动生成 JSON Schema）</span>
-              <button
-                type="button"
-                className="btn btn-xs"
-                onClick={() => setFParams((prev) => [...prev, { name: '', type: 'string', required: true, description: '' }])}
-              >
-                <Plus size={11} /> 添加参数
-              </button>
+            <div className="field-row">
+              <label className="field">
+                <span>工具英文标识（Tool Name）</span>
+                <input
+                  className="input mono"
+                  value={fName}
+                  onChange={(e) => setFName(e.target.value)}
+                  placeholder="例如：jenkins_trigger_build"
+                  required
+                />
+              </label>
+              <label className="field" style={{ flex: 1.4 }}>
+                <span>工具用途描述（告诉 AI 何时调用它）</span>
+                <input
+                  className="input"
+                  value={fDesc}
+                  onChange={(e) => setFDesc(e.target.value)}
+                  placeholder="例如：指定分支触发 Jenkins Job 构建并返回队列信息"
+                  required
+                />
+              </label>
             </div>
-            {fParams.length === 0 ? (
-              <div className="muted" style={{ fontSize: 11.5 }}>暂无参数。点击「提取参数」或「添加参数」定义入参。</div>
-            ) : (
-              fParams.map((p, idx) => (
-                <div key={idx} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <input
-                    className="input mono"
-                    style={{ width: 130 }}
-                    value={p.name}
-                    onChange={(e) => setFParams((prev) => prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)))}
-                    placeholder="参数名"
-                  />
-                  <select
-                    className="select"
-                    style={{ width: 96 }}
-                    value={p.type}
-                    onChange={(e) => setFParams((prev) => prev.map((x, i) => (i === idx ? { ...x, type: e.target.value as ParamRow['type'] } : x)))}
-                  >
-                    <option value="string">string</option>
-                    <option value="number">number</option>
-                    <option value="boolean">boolean</option>
-                  </select>
-                  <input
-                    className="input"
-                    style={{ flex: 1 }}
-                    value={p.description}
-                    onChange={(e) => setFParams((prev) => prev.map((x, i) => (i === idx ? { ...x, description: e.target.value } : x)))}
-                    placeholder="参数说明"
-                  />
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, whiteSpace: 'nowrap' }}>
-                    <input
-                      type="checkbox"
-                      checked={p.required}
-                      onChange={(e) => setFParams((prev) => prev.map((x, i) => (i === idx ? { ...x, required: e.target.checked } : x)))}
-                    />
-                    必填
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={() => setFParams((prev) => prev.filter((_, i) => i !== idx))}
-                  >
-                    <Trash2 size={11} />
+
+            <div className="field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span>工具入参列表（AI 调用时传入的参数）</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {paramMode === 'visual' && (
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => syncParams([...fParams, { name: '', type: 'string', required: true, description: '' }])}
+                    >
+                      <Plus size={11} /> 添加入参
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-xs" onClick={handleToggleParamMode}>
+                    <Code2 size={11} /> {paramMode === 'visual' ? 'JSON Schema 源码' : '切换可视化表格'}
                   </button>
                 </div>
-              ))
-            )}
+              </div>
+
+              {paramMode === 'visual' ? (
+                fParams.length === 0 ? (
+                  <div style={{ padding: '10px 12px', border: '1px dashed var(--border-strong)', borderRadius: 7, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="muted" style={{ fontSize: 12 }}>当前为无参工具（AI 调用时无需传参）。</span>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => syncParams([{ name: '', type: 'string', required: true, description: '' }])}
+                    >
+                      <Plus size={11} /> 添加第一个入参
+                    </button>
+                  </div>
+                ) : (
+                  <div className="param-table-wrap">
+                    <div className="param-table-head">
+                      <span>参数名 (英文)</span>
+                      <span>参数类型</span>
+                      <span>必填</span>
+                      <span>参数说明 (给 AI 的提示)</span>
+                      <span />
+                    </div>
+                    {fParams.map((row, idx) => (
+                      <div key={idx} className="param-table-row">
+                        <input
+                          className="input mono"
+                          style={{ padding: '5px 7px', fontSize: 12 }}
+                          value={row.name}
+                          onChange={(e) => syncParams(fParams.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)))}
+                          placeholder="如 job_name"
+                        />
+                        <select
+                          className="select"
+                          style={{ padding: '5px 6px', fontSize: 12 }}
+                          value={row.type}
+                          onChange={(e) => syncParams(fParams.map((x, i) => (i === idx ? { ...x, type: e.target.value as ParamRow['type'] } : x)))}
+                        >
+                          <option value="string">文本 (string)</option>
+                          <option value="integer">整数 (integer)</option>
+                          <option value="number">数字 (number)</option>
+                          <option value="boolean">布尔 (boolean)</option>
+                          <option value="object">对象 (object)</option>
+                          <option value="array">数组 (array)</option>
+                        </select>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={row.required}
+                            onChange={(e) => syncParams(fParams.map((x, i) => (i === idx ? { ...x, required: e.target.checked } : x)))}
+                          />
+                          必填
+                        </label>
+                        <input
+                          className="input"
+                          style={{ padding: '5px 7px', fontSize: 12 }}
+                          value={row.description}
+                          onChange={(e) => syncParams(fParams.map((x, i) => (i === idx ? { ...x, description: e.target.value } : x)))}
+                          placeholder="如：Jenkins 任务名称"
+                        />
+                        <button type="button" className="btn btn-xs" onClick={() => syncParams(fParams.filter((_, i) => i !== idx))}>
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <textarea className="textarea" rows={6} value={fRawSchema} onChange={(e) => setFRawSchema(e.target.value)} required />
+              )}
+            </div>
+          </section>
+
+          {/* Visual Flow Connector Arrow */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 11.5 }} className="muted">
+            <ArrowDown size={13} style={{ color: 'var(--accent)' }} />
+            <span>平台收到上方 MCP 工具调用后，自动将入参填入下方模板并转发至下游接口</span>
           </div>
 
-          <div className="field-row">
-            <label className="field">
-              <span>自定义 Headers JSON（可选，支持 `${'{API_TOKEN}'}` 引用环境变量）</span>
-              <input
-                className="input mono"
-                value={fHeaders}
-                onChange={(e) => setFHeaders(e.target.value)}
-                placeholder='{"Authorization": "Bearer ${INTERNAL_API_TOKEN}"}'
-              />
-            </label>
-          </div>
+          {/* ZONE 2: Downstream HTTP Mapping */}
+          <section className="tool-zone-card">
+            <div className="tool-zone-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                <span className="tool-zone-step">2</span>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5, display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Globe size={14} style={{ color: 'var(--cyan)' }} />
+                    下游 HTTP 接口映射（Postman 风格配置）
+                  </div>
+                  <div className="muted" style={{ fontSize: 11.5 }}>
+                    配置目标接口的方法、URL、Query 参数、请求体 Body 与鉴权请求头
+                  </div>
+                </div>
+              </div>
+            </div>
 
-          {fMethod !== 'GET' && fMethod !== 'DELETE' && (
-            <label className="field">
-              <span>请求 Body 模板（可选，支持 `{'{{param}}'}` 占位符）</span>
-              <textarea
-                className="textarea"
-                rows={4}
-                value={fBody}
-                onChange={(e) => setFBody(e.target.value)}
-                placeholder='{"orderId": "{{orderId}}", "reason": "{{reason}}"}'
-              />
-            </label>
-          )}
+            {/* Clickable {{param}} Chips */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5 }} className="muted">
+              <span>可引用的入参占位符（点击复制）：</span>
+              {availableParamNames.length > 0 ? (
+                availableParamNames.map((pName) => {
+                  const token = `{{${pName}}}`;
+                  return (
+                    <button
+                      key={pName}
+                      type="button"
+                      className="btn btn-xs mono"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(token).catch(() => {});
+                        setChipCopied(token);
+                        setTimeout(() => setChipCopied((c) => (c === token ? null : c)), 1500);
+                      }}
+                    >
+                      {chipCopied === token ? <Check size={10} /> : <Copy size={10} />} {token}
+                    </button>
+                  );
+                })
+              ) : (
+                <span>（上方暂未定义入参）</span>
+              )}
+              <span>· 请求头支持 <code>{'${ENV_NAME}'}</code> 运行时读取环境变量密钥</span>
+            </div>
+
+            {/* Postman-style Method + URL Combo Bar */}
+            <div className="field">
+              <span>下游请求方式与目标 URL 模板</span>
+              <div className="url-combo-bar">
+                <select
+                  className="mono"
+                  value={fMethod}
+                  onChange={(e) => {
+                    const m = e.target.value;
+                    setFMethod(m);
+                    if (m !== 'GET' && downstreamTab === 'query' && fQueryRows.length === 0) {
+                      setDownstreamTab('body');
+                    }
+                  }}
+                >
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                  <option value="PUT">PUT</option>
+                  <option value="PATCH">PATCH</option>
+                  <option value="DELETE">DELETE</option>
+                </select>
+                <input
+                  className="mono"
+                  value={fBasePath}
+                  onChange={(e) => setFBasePath(e.target.value)}
+                  placeholder="http://42.193.21.128:8090/job/{{job_name}}/build"
+                  required
+                />
+              </div>
+              <div className="mono muted" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                实际转发请求预览：{fMethod} {resolvedPreviewUrl}
+              </div>
+            </div>
+
+            {/* Downstream Config Tabs: Query / Body / Headers */}
+            <div>
+              <div className="ws-pane-tabs" style={{ marginBottom: 10 }}>
+                <button type="button" className={`ws-tab ${downstreamTab === 'query' ? 'active' : ''}`} onClick={() => setDownstreamTab('query')}>
+                  Query URL 参数 {fQueryRows.filter((q) => q.key.trim()).length > 0 ? `(${fQueryRows.filter((q) => q.key.trim()).length})` : ''}
+                </button>
+                <button type="button" className={`ws-tab ${downstreamTab === 'body' ? 'active' : ''}`} onClick={() => setDownstreamTab('body')}>
+                  请求体 Body {fBody.trim() ? '●' : ''}
+                </button>
+                <button type="button" className={`ws-tab ${downstreamTab === 'headers' ? 'active' : ''}`} onClick={() => setDownstreamTab('headers')}>
+                  Headers 请求头 {fHeaderRows.filter((h) => h.key.trim()).length > 0 ? `(${fHeaderRows.filter((h) => h.key.trim()).length})` : ''}
+                </button>
+              </div>
+
+              {downstreamTab === 'query' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {fQueryRows.map((q, idx) => (
+                    <div key={idx} className="kv-table-row">
+                      <input
+                        className="input mono"
+                        style={{ padding: '5px 8px', fontSize: 12 }}
+                        value={q.key}
+                        onChange={(e) => setFQueryRows((prev) => prev.map((x, i) => (i === idx ? { ...x, key: e.target.value } : x)))}
+                        placeholder="参数键（如 BRANCH）"
+                      />
+                      <input
+                        className="input mono"
+                        style={{ padding: '5px 8px', fontSize: 12 }}
+                        value={q.value}
+                        onChange={(e) => setFQueryRows((prev) => prev.map((x, i) => (i === idx ? { ...x, value: e.target.value } : x)))}
+                        placeholder="参数值（如 {{branch}}）"
+                      />
+                      <button type="button" className="btn btn-xs" onClick={() => setFQueryRows((prev) => prev.filter((_, i) => i !== idx))}>
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  ))}
+                  <div>
+                    <button type="button" className="btn btn-xs" onClick={() => setFQueryRows((prev) => [...prev, { key: '', value: '' }])}>
+                      <Plus size={11} /> 添加 Query 参数
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {downstreamTab === 'body' && (
+                <div className="field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="muted" style={{ fontSize: 11.5 }}>适用于 POST / PUT / PATCH，支持 <code>{'{{param}}'}</code> 变量插值</span>
+                    {availableParamNames.length > 0 && (
+                      <button type="button" className="btn btn-xs" onClick={generateBodyFromParams}>
+                        <Wand2 size={11} /> 按上方入参生成 JSON Body
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    className="textarea"
+                    rows={5}
+                    value={fBody}
+                    onChange={(e) => setFBody(e.target.value)}
+                    placeholder='{"job": "{{job_name}}", "branch": "{{branch}}"}'
+                  />
+                </div>
+              )}
+
+              {downstreamTab === 'headers' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {fHeaderRows.map((h, idx) => (
+                    <div key={idx} className="kv-table-row">
+                      <input
+                        className="input mono"
+                        style={{ padding: '5px 8px', fontSize: 12 }}
+                        value={h.key}
+                        onChange={(e) => setFHeaderRows((prev) => prev.map((x, i) => (i === idx ? { ...x, key: e.target.value } : x)))}
+                        placeholder="Header 名（如 Authorization）"
+                      />
+                      <input
+                        className="input mono"
+                        style={{ padding: '5px 8px', fontSize: 12 }}
+                        value={h.value}
+                        onChange={(e) => setFHeaderRows((prev) => prev.map((x, i) => (i === idx ? { ...x, value: e.target.value } : x)))}
+                        placeholder="Header 值（如 Basic ${JENKINS_BASIC_AUTH}）"
+                      />
+                      <button type="button" className="btn btn-xs" onClick={() => setFHeaderRows((prev) => prev.filter((_, i) => i !== idx))}>
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  ))}
+                  <div>
+                    <button type="button" className="btn btn-xs" onClick={() => setFHeaderRows((prev) => [...prev, { key: 'Authorization', value: 'Bearer ${API_TOKEN}' }])}>
+                      <Plus size={11} /> 添加请求头
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
 
           <div className="dialog-foot">
             <button type="button" className="btn" onClick={() => formRef.current?.close()}>取消</button>
-            <button type="submit" className="btn btn-ink">{editing ? '保存修改' : '注册 MCP 工具'}</button>
+            <button type="submit" className="btn btn-ink">{editing ? '保存修改' : '保存并注册 MCP 工具'}</button>
           </div>
         </form>
       </dialog>
 
-      {/* OpenAPI 3.0 Batch Import Dialog */}
+      {/* ==================== DevFlow-Grade 2-Step OpenAPI Import Modal ==================== */}
       <dialog
         ref={openapiRef}
         className="ide-dialog"
-        style={{ width: 'min(700px, calc(100vw - 24px))' }}
+        style={{ width: 'min(780px, calc(100vw - 24px))', maxHeight: '90vh' }}
         onClick={(e) => e.target === openapiRef.current && openapiRef.current?.close()}
       >
-        <form className="dialog-body" onSubmit={handleImportOpenAPI}>
-          <h3>OpenAPI 3.0 / Swagger JSON 批量导入为 MCP 工具</h3>
-          <p className="muted" style={{ margin: 0 }}>
-            自动解析所有 paths 与 path/query 参数，将 <code>{'{id}'}</code> 转换为 <code>{'{{id}}'}</code> 并幂等注册为 MCP 工具。
-          </p>
+        <div className="dialog-body" style={{ overflowY: 'auto', maxHeight: '86vh' }}>
+          <h3 style={{ margin: 0 }}>从 OpenAPI / Swagger 一键预览并勾选导入</h3>
+
+          <div className="ws-pane-tabs">
+            <button type="button" className={`ws-tab ${oaMode === 'json' ? 'active' : ''}`} onClick={() => setOaMode('json')}>
+              粘贴 / 上传 OpenAPI JSON
+            </button>
+            <button type="button" className={`ws-tab ${oaMode === 'url' ? 'active' : ''}`} onClick={() => setOaMode('url')}>
+              通过 Spec URL 拉取（/v3/api-docs）
+            </button>
+          </div>
+
+          {oaMode === 'json' ? (
+            <label className="field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>OpenAPI 3.x / Swagger 2.0 JSON 内容</span>
+                <label className="btn btn-xs" style={{ cursor: 'pointer' }}>
+                  <Upload size={11} /> 选择本地 .json 文件
+                  <input type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={handleReadOpenAPIFile} />
+                </label>
+              </div>
+              <textarea
+                className="textarea"
+                rows={6}
+                value={oaSpec}
+                onChange={(e) => setOaSpec(e.target.value)}
+                placeholder='粘贴 /v3/api-docs 或 swagger.json 内容…'
+              />
+            </label>
+          ) : (
+            <label className="field">
+              <span>OpenAPI JSON 地址</span>
+              <input
+                className="input mono"
+                value={oaUrl}
+                onChange={(e) => setOaUrl(e.target.value)}
+                placeholder="例如：http://127.0.0.1:8081/v3/api-docs"
+              />
+            </label>
+          )}
+
           <div className="field-row">
             <label className="field" style={{ flex: 2 }}>
-              <span>Base URL（留空则自动读取 spec.servers[0].url）</span>
+              <span>目标服务 Base URL（留空自动取文档 servers[0] 或 Spec 域名）</span>
               <input className="input mono" value={oaBaseUrl} onChange={(e) => setOaBaseUrl(e.target.value)} placeholder="https://api.internal.company.com" />
             </label>
             <label className="field">
-              <span>工具名前缀（可选）</span>
+              <span>工具名前缀（选填）</span>
               <input className="input mono" value={oaPrefix} onChange={(e) => setOaPrefix(e.target.value)} placeholder="如：crm" />
             </label>
           </div>
-          <label className="field">
-            <span>公共认证 Headers JSON（可选，支持 `${'{ENV}'}`）</span>
-            <input className="input mono" value={oaHeaders} onChange={(e) => setOaHeaders(e.target.value)} placeholder='{"Authorization": "Bearer ${CRM_TOKEN}"}' />
-          </label>
-          <label className="field">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>OpenAPI JSON 内容</span>
-              <label className="btn btn-xs" style={{ cursor: 'pointer' }}>
-                <Upload size={11} /> 选择本地 .json 文件
-                <input type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={handleReadOpenAPIFile} />
-              </label>
-            </div>
-            <textarea
-              className="textarea"
-              rows={9}
-              value={oaSpec}
-              onChange={(e) => setOaSpec(e.target.value)}
-              placeholder='{"openapi":"3.0.0","servers":[{"url":"https://api.example.com"}],"paths":{"/users/{id}":{"get":{"operationId":"get_user","summary":"查询用户"}}}}'
-              required
-            />
-          </label>
-          <div className="dialog-foot">
-            <button type="button" className="btn" onClick={() => openapiRef.current?.close()}>取消</button>
-            <button type="submit" className="btn btn-ink" disabled={oaImporting || !oaSpec.trim()}>
-              {oaImporting ? '正在解析导入...' : '立即批量导入'}
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <button type="button" className="btn btn-ink" disabled={oaParsing} onClick={handlePreviewOpenAPI}>
+              <FileUp size={12} /> {oaParsing ? '解析中…' : '解析并预览接口列表'}
             </button>
           </div>
-        </form>
+
+          {oaPreview && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <strong>{oaPreview.specTitle}</strong>
+                  {oaPreview.specVersion && <span className="pill mono">v{oaPreview.specVersion}</span>}
+                  <span className="pill is-blue">已选 {oaSelected.size} / {oaPreview.tools.length}</span>
+                </div>
+                <button type="button" className="btn btn-xs" onClick={toggleAllVisibleOa}>
+                  全选 / 反选当前列表
+                </button>
+              </div>
+
+              <div className="sidebar-search">
+                <Search size={13} />
+                <input value={oaKeyword} onChange={(e) => setOaKeyword(e.target.value)} placeholder="按工具名、路径、标签或描述筛选…" />
+              </div>
+
+              <div style={{ maxHeight: 250, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {filteredOaCandidates.map((t) => {
+                  const checked = oaSelected.has(t.toolName);
+                  return (
+                    <label
+                      key={t.toolName}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: 9,
+                        padding: '8px 10px',
+                        borderRadius: 7,
+                        border: `1px solid ${checked ? 'var(--accent)' : 'var(--border)'}`,
+                        background: checked ? 'var(--accent-soft)' : 'var(--surface-elevated)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setOaSelected((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(t.toolName)) next.delete(t.toolName);
+                            else next.add(t.toolName);
+                            return next;
+                          })
+                        }
+                        style={{ marginTop: 3 }}
+                      />
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className={`pill mono ${methodPillClass(t.method)}`}>{t.method}</span>
+                          <strong className="mono" style={{ fontSize: 12.5 }}>{t.toolName}</strong>
+                          <code className="mono muted" style={{ fontSize: 11 }}>{t.pathTemplate}</code>
+                          {t.tag && <span className="pill">{t.tag}</span>}
+                        </div>
+                        <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>{t.description}</div>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+
+              <label className="field">
+                <span>公共鉴权 Headers JSON（选填，支持 `${'{ENV}'}`）</span>
+                <input className="input mono" value={oaHeaders} onChange={(e) => setOaHeaders(e.target.value)} placeholder='{"Authorization": "Bearer ${SERVICE_TOKEN}"}' />
+              </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, cursor: 'pointer' }}>
+                <input type="checkbox" checked={oaOverwrite} onChange={(e) => setOaOverwrite(e.target.checked)} />
+                <span>若存在同名 MCP 工具则覆盖更新</span>
+              </label>
+            </div>
+          )}
+
+          <div className="dialog-foot">
+            <button type="button" className="btn" onClick={() => openapiRef.current?.close()}>取消</button>
+            {oaPreview && (
+              <button
+                type="button"
+                className="btn btn-ink"
+                disabled={oaImporting || oaSelected.size === 0}
+                onClick={handleApplyOpenAPI}
+              >
+                {oaImporting ? '导入中…' : `一键导入 (${oaSelected.size})`}
+              </button>
+            )}
+          </div>
+        </div>
       </dialog>
 
       {/* Share / Client Integration Snippets Dialog */}

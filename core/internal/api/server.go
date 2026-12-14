@@ -143,6 +143,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/mcp/tools", s.requireRole(domain.RoleViewer, s.handleListMCPTools))
 	s.mux.HandleFunc("POST /api/v1/mcp/tools", s.requireRole(domain.RoleMember, s.handleCreateMCPTool))
 	s.mux.HandleFunc("PATCH /api/v1/mcp/tools/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateMCPTool))
+	s.mux.HandleFunc("POST /api/v1/mcp/tools/import-openapi/preview", s.requireRole(domain.RoleMember, s.handlePreviewOpenAPITools))
 	s.mux.HandleFunc("POST /api/v1/mcp/tools/import-openapi", s.requireRole(domain.RoleMember, s.handleImportOpenAPITools))
 	s.mux.HandleFunc("DELETE /api/v1/mcp/tools/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteMCPTool))
 	s.mux.HandleFunc("POST /api/v1/mcp/tools/{uid}/invoke", s.requireRole(domain.RoleMember, s.handleInvokeMCPTool))

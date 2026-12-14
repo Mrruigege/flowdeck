@@ -1376,6 +1376,99 @@ html, body, #root {
   border-color: var(--ink-bg);
 }
 
+/* DevFlow-grade Two-Zone MCP Tool Editor */
+.tool-zone-card {
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-elevated);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tool-zone-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tool-zone-step {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--ink-bg);
+  color: var(--ink-text);
+  font-size: 12px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.url-combo-bar {
+  display: flex;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.url-combo-bar select {
+  border: 0;
+  border-right: 1px solid var(--border-strong);
+  border-radius: 0;
+  background: var(--surface-elevated);
+  padding: 7px 10px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.url-combo-bar input {
+  flex: 1;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 7px 10px;
+  color: var(--text);
+}
+
+.param-table-wrap {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.param-table-head,
+.param-table-row {
+  display: grid;
+  grid-template-columns: 140px 128px 56px minmax(0, 1fr) 32px;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 8px;
+}
+
+.param-table-head {
+  background: var(--sidebar-bg);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.param-table-row + .param-table-row {
+  border-top: 1px solid var(--border);
+}
+
+.kv-table-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.85fr) minmax(0, 1.4fr) 32px;
+  gap: 6px;
+  align-items: center;
+}
+
 @media (max-width: 960px) {
   .builder-split {
     grid-template-columns: 1fr;
