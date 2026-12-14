@@ -103,12 +103,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/capabilities/local", s.requireRole(domain.RoleViewer, s.handleLocalCapabilities))
 	s.mux.HandleFunc("GET /api/v1/spaces", s.requireRole(domain.RoleViewer, s.handleListSpaces))
 
-	// Requirements
+	// Requirements & Group Chat Orchestration
 	s.mux.HandleFunc("GET /api/v1/requirements", s.requireRole(domain.RoleViewer, s.handleListRequirements))
 	s.mux.HandleFunc("POST /api/v1/requirements", s.requireRole(domain.RoleMember, s.handleCreateRequirement))
+	s.mux.HandleFunc("POST /api/v1/requirements/launch-group", s.requireRole(domain.RoleMember, s.handleLaunchRequirementGroup))
 	s.mux.HandleFunc("PATCH /api/v1/requirements/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateRequirement))
 	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/promote", s.requireRole(domain.RoleMember, s.handlePromoteRequirement))
 	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/runs", s.requireRole(domain.RoleMember, s.handleStartRun))
+	s.mux.HandleFunc("GET /api/v1/requirements/{uid}/messages", s.requireRole(domain.RoleViewer, s.handleListRequirementMessages))
+	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/messages", s.requireRole(domain.RoleMember, s.handlePostRequirementMessage))
 
 	// Bots, Templates, Memories, Artifacts
 	s.mux.HandleFunc("GET /api/v1/bots", s.requireRole(domain.RoleViewer, s.handleListBots))
@@ -828,17 +831,19 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	reqUID := r.PathValue("uid")
 	var in struct {
-		TemplateUID string `json:"templateUid"`
-		RepoPath    string `json:"repoPath"`
-		DryRun      bool   `json:"dryRun"`
+		TemplateUID      string            `json:"templateUid"`
+		RepoPath         string            `json:"repoPath"`
+		DryRun           bool              `json:"dryRun"`
+		NodeBotOverrides map[string]string `json:"nodeBotOverrides"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&in)
 
 	run, err := s.workflow.StartRun(r.Context(), service.StartRunInput{
-		RequirementUID: reqUID,
-		TemplateUID:    in.TemplateUID,
-		RepoPath:       in.RepoPath,
-		DryRun:         in.DryRun,
+		RequirementUID:   reqUID,
+		TemplateUID:      in.TemplateUID,
+		RepoPath:         in.RepoPath,
+		DryRun:           in.DryRun,
+		NodeBotOverrides: in.NodeBotOverrides,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

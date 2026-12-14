@@ -135,6 +135,22 @@ export interface BotAgent {
   enabled: boolean;
 }
 
+export interface GraphNode {
+  key: string;
+  name: string;
+  type: 'ai' | 'auto_gate' | 'human_gate' | 'parallel';
+  role?: string;
+  botUid?: string;
+  artifactKind?: string;
+  captureDiff?: boolean;
+  cmd?: string;
+  maxRetries?: number;
+  retryTarget?: string;
+  diffReview?: boolean;
+  rejectTarget?: string;
+  branches?: GraphNode[];
+}
+
 export interface WorkflowTemplate {
   uid: string;
   spaceUid: string;
@@ -156,10 +172,29 @@ export interface WorkflowRun {
   worktreePath?: string;
   branchName?: string;
   baseCommit?: string;
+  nodeBotOverridesJson?: string;
   dryRun: boolean;
   errorMsg?: string;
   startedAt: string;
   finishedAt?: string;
+}
+
+export interface RequirementMessage {
+  id: number;
+  uid: string;
+  requirementUid: string;
+  runUid?: string;
+  stageUid?: string;
+  nodeKey?: string;
+  msgKind: 'text' | 'stage_event' | 'gate_card' | 'system' | string;
+  senderType: 'user' | 'agent' | 'system' | string;
+  senderName: string;
+  roleKey?: string;
+  botUid?: string;
+  executorKind?: string;
+  content: string;
+  metaJson?: string;
+  createdAt: string;
 }
 
 export interface StageExecution {

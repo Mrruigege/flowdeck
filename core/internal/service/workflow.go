@@ -24,6 +24,7 @@ type GraphNode struct {
 	Name         string      `json:"name"`
 	Type         string      `json:"type"` // ai | auto_gate | human_gate | parallel
 	Role         string      `json:"role,omitempty"`
+	BotUID       string      `json:"botUid,omitempty"`
 	ArtifactKind string      `json:"artifactKind,omitempty"`
 	CaptureDiff  bool        `json:"captureDiff,omitempty"`
 	Cmd          string      `json:"cmd,omitempty"`
@@ -39,10 +40,11 @@ type GraphSpec struct {
 }
 
 type StartRunInput struct {
-	RequirementUID string `json:"requirementUid"`
-	TemplateUID    string `json:"templateUid"`
-	RepoPath       string `json:"repoPath"`
-	DryRun         bool   `json:"dryRun"`
+	RequirementUID   string            `json:"requirementUid"`
+	TemplateUID      string            `json:"templateUid"`
+	RepoPath         string            `json:"repoPath"`
+	DryRun           bool              `json:"dryRun"`
+	NodeBotOverrides map[string]string `json:"nodeBotOverrides,omitempty"`
 }
 
 type RunDetail struct {
@@ -163,21 +165,29 @@ func (s *WorkflowService) StartRun(ctx context.Context, in StartRunInput) (*doma
 		}
 	}
 
+	overridesJSON := ""
+	if len(in.NodeBotOverrides) > 0 {
+		if b, mErr := json.Marshal(in.NodeBotOverrides); mErr == nil {
+			overridesJSON = string(b)
+		}
+	}
+
 	now := time.Now().UTC()
 	run := domain.WorkflowRun{
-		UID:            runUID,
-		RequirementUID: req.UID,
-		TemplateUID:    tpl.UID,
-		SpaceUID:       req.SpaceUID,
-		Scope:          req.Scope,
-		Status:         "RUNNING",
-		CurrentNodeKey: graph.Nodes[0].Key,
-		RepoPath:       repoPath,
-		WorktreePath:   wtPath,
-		BranchName:     branchName,
-		BaseCommit:     baseCommit,
-		DryRun:         in.DryRun,
-		StartedAt:      now,
+		UID:                  runUID,
+		RequirementUID:       req.UID,
+		TemplateUID:          tpl.UID,
+		SpaceUID:             req.SpaceUID,
+		Scope:                req.Scope,
+		Status:               "RUNNING",
+		CurrentNodeKey:       graph.Nodes[0].Key,
+		RepoPath:             repoPath,
+		WorktreePath:         wtPath,
+		BranchName:           branchName,
+		BaseCommit:           baseCommit,
+		NodeBotOverridesJSON: overridesJSON,
+		DryRun:               in.DryRun,
+		StartedAt:            now,
 	}
 	if err := s.db.Create(&run).Error; err != nil {
 		return nil, err
@@ -186,6 +196,27 @@ func (s *WorkflowService) StartRun(ctx context.Context, in StartRunInput) (*doma
 		"status":    "RUNNING",
 		"repo_path": repoPath,
 	}).Error
+
+	_, _ = s.AppendGroupMessage(GroupMessageInput{
+		RequirementUID: req.UID,
+		RunUID:         run.UID,
+		NodeKey:        run.CurrentNodeKey,
+		MsgKind:        "stage_event",
+		SenderType:     "system",
+		SenderName:     "流程引擎",
+		Content:        fmt.Sprintf("已启动流程「%s」（共 %d 个节点%s）", tpl.Name, len(graph.Nodes), func() string {
+			if run.BranchName != "" {
+				return " · 分支 " + run.BranchName
+			}
+			return ""
+		}()),
+		Meta: map[string]any{
+			"templateUid":  tpl.UID,
+			"templateName": tpl.Name,
+			"branchName":   run.BranchName,
+			"dryRun":       run.DryRun,
+		},
+	})
 
 	s.broker.Publish(run.UID, RunEvent{
 		Type:    "stage_status",
@@ -249,8 +280,9 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 				OutputSummary: "等待人工审阅 Git Diff 与行内批注审批",
 				StartedAt:     &now,
 			}
+			var diffArt *domain.Artifact
 			if run.WorktreePath != "" {
-				_, _ = s.captureAndStoreDiff(ctx, &run, stage.UID)
+				diffArt, _ = s.captureAndStoreDiff(ctx, &run, stage.UID)
 			}
 			_ = s.db.Create(&stage).Error
 
@@ -259,6 +291,31 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 				"current_node_key": node.Key,
 			}).Error
 			_ = s.db.Model(&req).Update("status", "WAITING_REVIEW").Error
+
+			gateMeta := map[string]any{
+				"stageUid":     stage.UID,
+				"stageName":    nodeName,
+				"nodeKey":      node.Key,
+				"attempt":      attempt,
+				"branchName":   run.BranchName,
+				"rejectTarget": fallback(node.RejectTarget, "implement"),
+				"gateStatus":   "WAITING_APPROVAL",
+			}
+			if diffArt != nil {
+				gateMeta["diffTitle"] = diffArt.Title
+				gateMeta["artifactUid"] = diffArt.UID
+			}
+			_, _ = s.AppendGroupMessage(GroupMessageInput{
+				RequirementUID: req.UID,
+				RunUID:         run.UID,
+				StageUID:       stage.UID,
+				NodeKey:        node.Key,
+				MsgKind:        "gate_card",
+				SenderType:     "system",
+				SenderName:     "人工审批卡点",
+				Content:        fmt.Sprintf("阶段「%s」已就绪，请审阅产物与 Git Diff 后决定通过进入下一阶段，或打回修改。", nodeName),
+				Meta:           gateMeta,
+			})
 
 			s.broker.Publish(run.UID, RunEvent{
 				StageUID: stage.UID,
@@ -383,6 +440,15 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 		"finished_at": &finished,
 	}).Error
 	_ = s.db.Model(&req).Update("status", "DONE").Error
+	_, _ = s.AppendGroupMessage(GroupMessageInput{
+		RequirementUID: req.UID,
+		RunUID:         run.UID,
+		MsgKind:        "stage_event",
+		SenderType:     "system",
+		SenderName:     "流程引擎",
+		Content:        "🎉 流水线全部阶段已顺利完成！你可以随时在群里 @任意机器人 继续追问或验证。",
+		Meta:           map[string]any{"runStatus": "APPROVED"},
+	})
 	s.broker.Publish(run.UID, RunEvent{
 		Type:    "done",
 		Content: "流水线全部阶段已完成",
@@ -464,6 +530,17 @@ func (s *WorkflowService) executeSingleNode(
 				target := fallback(node.RetryTarget, "implement")
 				reason := fmt.Sprintf("【自动门禁失败 — Attempt #%d/%d，请根据报错日志修复】\n命令: %s\n错误: %v\n输出:\n%s",
 					attempt, maxRetries+1, node.Cmd, runErr, strings.TrimSpace(out))
+				_, _ = s.AppendGroupMessage(GroupMessageInput{
+					RequirementUID: req.UID,
+					RunUID:         run.UID,
+					StageUID:       stage.UID,
+					NodeKey:        node.Key,
+					MsgKind:        "stage_event",
+					SenderType:     "system",
+					SenderName:     "自动门禁",
+					Content:        fmt.Sprintf("⚠️ 自动门禁「%s」第 %d 次检测未通过（`%s`），已自动携带错误日志打回阶段「%s」修复重跑。", nodeName, attempt, node.Cmd, target),
+					Meta:           map[string]any{"autoRetry": true, "retryTarget": target, "cmd": node.Cmd},
+				})
 				return stageOutcome{
 					err:         runErr,
 					retryTarget: target,
@@ -491,6 +568,17 @@ func (s *WorkflowService) executeSingleNode(
 			Title:          fmt.Sprintf("%s（Attempt #%d）", nodeName, attempt),
 			Content:        fallback(strings.TrimSpace(out), "PASS (no output)"),
 		}).Error
+		_, _ = s.AppendGroupMessage(GroupMessageInput{
+			RequirementUID: req.UID,
+			RunUID:         run.UID,
+			StageUID:       stage.UID,
+			NodeKey:        node.Key,
+			MsgKind:        "stage_event",
+			SenderType:     "system",
+			SenderName:     "自动门禁",
+			Content:        fmt.Sprintf("✅ 自动门禁「%s」检测通过（耗时 %dms · `%s`）", nodeName, durMs, node.Cmd),
+			Meta:           map[string]any{"durationMs": durMs, "cmd": node.Cmd},
+		})
 		s.broker.Publish(run.UID, RunEvent{
 			StageUID: stage.UID,
 			NodeKey:  node.Key,
@@ -501,8 +589,8 @@ func (s *WorkflowService) executeSingleNode(
 		return stageOutcome{}
 	}
 
-	// Default: "ai" stage
-	bot := s.resolveBotForRole(node.Role, run.SpaceUID)
+	// Default: "ai" stage — resolve explicitly overridden bot > template-bound bot > role fallback
+	bot := s.resolveBotForNode(run, node)
 	if bot != nil {
 		stage.BotUID = bot.UID
 		stage.BotName = bot.Name
@@ -637,8 +725,10 @@ func (s *WorkflowService) executeSingleNode(
 		Content:        outputText,
 	}).Error
 
+	var capturedDiffTitle string
 	if node.CaptureDiff && run.WorktreePath != "" {
 		if diffArt, diffErr := s.captureAndStoreDiff(ctx, run, stage.UID); diffErr == nil && diffArt != nil {
+			capturedDiffTitle = diffArt.Title
 			s.broker.Publish(run.UID, RunEvent{
 				StageUID: stage.UID,
 				NodeKey:  node.Key,
@@ -648,6 +738,36 @@ func (s *WorkflowService) executeSingleNode(
 			})
 		}
 	}
+
+	_, _ = s.AppendGroupMessage(GroupMessageInput{
+		RequirementUID: req.UID,
+		RunUID:         run.UID,
+		StageUID:       stage.UID,
+		NodeKey:        node.Key,
+		MsgKind:        "text",
+		SenderType:     "agent",
+		SenderName:     fallback(stage.BotName, fallback(node.Role, "AI 机器人")),
+		RoleKey:        fallback(node.Role, func() string {
+			if bot != nil {
+				return bot.RoleKey
+			}
+			return ""
+		}()),
+		BotUID:       stage.BotUID,
+		ExecutorKind: string(stage.ExecutorKind),
+		Content:      fallback(outputText, fmt.Sprintf("已完成阶段「%s」", nodeName)),
+		Meta: map[string]any{
+			"stageName":        nodeName,
+			"attempt":          attempt,
+			"durationMs":       durMs,
+			"promptTokens":     promptTokens,
+			"completionTokens": completionTokens,
+			"model":            stage.Model,
+			"provider":         stage.Provider,
+			"artifactKind":     artKind,
+			"diffTitle":        capturedDiffTitle,
+		},
+	})
 
 	s.broker.Publish(run.UID, RunEvent{
 		StageUID: stage.UID,
@@ -704,6 +824,17 @@ func (s *WorkflowService) DecideHumanGate(ctx context.Context, runUID, decision,
 				"finished_at":    &now,
 			}).Error
 		}
+		_, _ = s.AppendGroupMessage(GroupMessageInput{
+			RequirementUID: req.UID,
+			RunUID:         run.UID,
+			StageUID:       gateStage.UID,
+			NodeKey:        run.CurrentNodeKey,
+			MsgKind:        "stage_event",
+			SenderType:     "user",
+			SenderName:     author,
+			Content:        "✅ " + summary,
+			Meta:           map[string]any{"decision": "APPROVE"},
+		})
 		gateIdx := findNodeIndex(graph.Nodes, run.CurrentNodeKey)
 		if gateIdx >= 0 && gateIdx+1 < len(graph.Nodes) {
 			_ = s.db.Model(&run).Update("status", "RUNNING").Error
@@ -776,6 +907,18 @@ func (s *WorkflowService) DecideHumanGate(ctx context.Context, runUID, decision,
 		"current_node_key": graph.Nodes[targetIdx].Key,
 	}).Error
 	_ = s.db.Model(&req).Update("status", "RUNNING").Error
+
+	_, _ = s.AppendGroupMessage(GroupMessageInput{
+		RequirementUID: req.UID,
+		RunUID:         run.UID,
+		StageUID:       gateStage.UID,
+		NodeKey:        graph.Nodes[targetIdx].Key,
+		MsgKind:        "stage_event",
+		SenderType:     "user",
+		SenderName:     author,
+		Content:        fmt.Sprintf("↩️ 审批打回（携带 %d 条行内批注），已回流至阶段「%s」修复：%s", len(comments), fallback(graph.Nodes[targetIdx].Name, graph.Nodes[targetIdx].Key), fallback(strings.TrimSpace(comment), "请按批注修改")),
+		Meta:           map[string]any{"decision": "REJECT", "commentsCount": len(comments), "targetKey": graph.Nodes[targetIdx].Key},
+	})
 
 	s.broker.Publish(run.UID, RunEvent{
 		StageUID: gateStage.UID,
@@ -1051,6 +1194,34 @@ func (s *WorkflowService) captureAndStoreDiff(ctx context.Context, run *domain.W
 	return &art, nil
 }
 
+func (s *WorkflowService) resolveBotForNode(run *domain.WorkflowRun, node GraphNode) *domain.BotAgent {
+	// Priority 1: per-run override selected by the developer when launching this requirement group.
+	if run != nil && strings.TrimSpace(run.NodeBotOverridesJSON) != "" {
+		var overrides map[string]string
+		if json.Unmarshal([]byte(run.NodeBotOverridesJSON), &overrides) == nil {
+			if uid := strings.TrimSpace(overrides[node.Key]); uid != "" {
+				var bot domain.BotAgent
+				if s.db.Where("uid = ?", uid).First(&bot).Error == nil {
+					return &bot
+				}
+			}
+		}
+	}
+	// Priority 2: explicit BotUID mounted on the pipeline template node.
+	if uid := strings.TrimSpace(node.BotUID); uid != "" {
+		var bot domain.BotAgent
+		if s.db.Where("uid = ?", uid).First(&bot).Error == nil {
+			return &bot
+		}
+	}
+	// Priority 3: fallback by role key.
+	spaceUID := ""
+	if run != nil {
+		spaceUID = run.SpaceUID
+	}
+	return s.resolveBotForRole(node.Role, spaceUID)
+}
+
 func (s *WorkflowService) resolveBotForRole(roleKey, spaceUID string) *domain.BotAgent {
 	roleKey = strings.TrimSpace(roleKey)
 	var bot domain.BotAgent
@@ -1129,6 +1300,16 @@ func (s *WorkflowService) failRun(run *domain.WorkflowRun, req *domain.Requireme
 	}).Error
 	if req != nil && req.ID != 0 {
 		_ = s.db.Model(req).Update("status", "FAILED").Error
+		_, _ = s.AppendGroupMessage(GroupMessageInput{
+			RequirementUID: req.UID,
+			RunUID:         run.UID,
+			NodeKey:        run.CurrentNodeKey,
+			MsgKind:        "stage_event",
+			SenderType:     "system",
+			SenderName:     "流程引擎",
+			Content:        "❌ 流水线执行异常中断：" + msg,
+			Meta:           map[string]any{"runStatus": "FAILED"},
+		})
 	}
 	s.broker.Publish(run.UID, RunEvent{
 		NodeKey: run.CurrentNodeKey,

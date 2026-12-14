@@ -140,9 +140,10 @@ type WorkflowRun struct {
 	CurrentNodeKey string     `gorm:"size:64" json:"currentNodeKey"`
 	RepoPath       string     `gorm:"size:512" json:"repoPath,omitempty"`
 	WorktreePath   string     `gorm:"size:512" json:"worktreePath,omitempty"`
-	BranchName     string     `gorm:"size:128" json:"branchName,omitempty"`
-	BaseCommit     string     `gorm:"size:64" json:"baseCommit,omitempty"`
-	DryRun         bool       `gorm:"default:false;not null" json:"dryRun"`
+	BranchName           string     `gorm:"size:128" json:"branchName,omitempty"`
+	BaseCommit           string     `gorm:"size:64" json:"baseCommit,omitempty"`
+	NodeBotOverridesJSON string     `gorm:"type:text" json:"nodeBotOverridesJson,omitempty"`
+	DryRun               bool       `gorm:"default:false;not null" json:"dryRun"`
 	ErrorMsg       string     `gorm:"type:text" json:"errorMsg,omitempty"`
 	StartedAt      time.Time  `json:"startedAt"`
 	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
@@ -195,6 +196,26 @@ type Artifact struct {
 	OriginUID      string    `gorm:"size:64;index" json:"originUid,omitempty"`
 	CreatedAt      time.Time `json:"createdAt"`
 	UpdatedAt      time.Time `json:"updatedAt"`
+}
+
+// RequirementMessage stores the persistent multi-agent group chat stream for a Requirement.
+// Covers user messages, @Bot replies, pipeline stage handoffs, auto-gate retries, and human-gate approval cards.
+type RequirementMessage struct {
+	ID             uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID            string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	RequirementUID string    `gorm:"size:64;not null;index" json:"requirementUid"`
+	RunUID         string    `gorm:"size:64;index" json:"runUid,omitempty"`
+	StageUID       string    `gorm:"size:64;index" json:"stageUid,omitempty"`
+	NodeKey        string    `gorm:"size:64" json:"nodeKey,omitempty"`
+	MsgKind        string    `gorm:"size:24;default:text;not null" json:"msgKind"` // text | stage_event | gate_card | system
+	SenderType     string    `gorm:"size:16;not null" json:"senderType"`           // user | agent | system
+	SenderName     string    `gorm:"size:128;not null" json:"senderName"`
+	RoleKey        string    `gorm:"size:64" json:"roleKey,omitempty"`
+	BotUID         string    `gorm:"size:64" json:"botUid,omitempty"`
+	ExecutorKind   string    `gorm:"size:32" json:"executorKind,omitempty"`
+	Content        string    `gorm:"type:longtext;not null" json:"content"`
+	MetaJSON       string    `gorm:"type:text" json:"metaJson,omitempty"`
+	CreatedAt      time.Time `json:"createdAt"`
 }
 
 // DiffComment stores an inline code review annotation on a GIT_DIFF artifact.

@@ -124,6 +124,7 @@ func migrateAndSeed(db *gorm.DB) error {
 		&domain.WorkflowRun{},
 		&domain.StageExecution{},
 		&domain.Artifact{},
+		&domain.RequirementMessage{},
 		&domain.DiffComment{},
 		&domain.MemoryItem{},
 		&domain.User{},

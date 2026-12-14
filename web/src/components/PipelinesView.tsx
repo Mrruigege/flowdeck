@@ -17,28 +17,14 @@ import {
   Workflow,
 } from 'lucide-react';
 import { fetchAPI } from '../api';
-import type { BotAgent, WorkflowTemplate } from '../types';
+import type { BotAgent, GraphNode, WorkflowTemplate } from '../types';
+import { executorMeta, resolveBotForNode } from '../utils/workflow';
 
 interface PipelinesViewProps {
   templates: WorkflowTemplate[];
   bots: BotAgent[];
   canWrite: boolean;
   onChanged: () => void;
-}
-
-interface GraphNode {
-  key: string;
-  name: string;
-  type: 'ai' | 'auto_gate' | 'human_gate' | 'parallel';
-  role?: string;
-  artifactKind?: string;
-  captureDiff?: boolean;
-  cmd?: string;
-  maxRetries?: number;
-  retryTarget?: string;
-  diffReview?: boolean;
-  rejectTarget?: string;
-  branches?: GraphNode[];
 }
 
 interface Selection {
@@ -575,13 +561,19 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
 
                   {/* Summary Metadata Chips */}
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 11.5 }}>
-                    {node.type === 'ai' && (
-                      <>
-                        <span className="pill">{botNameForRole(node.role)}</span>
-                        {node.artifactKind && <span className="pill mono">{node.artifactKind}</span>}
-                        {node.captureDiff && <span className="pill is-cyan">自动捕获 Git Diff</span>}
-                      </>
-                    )}
+                    {node.type === 'ai' && (() => {
+                      const mounted = resolveBotForNode(node, bots);
+                      const em = mounted ? executorMeta(mounted.executorKind) : null;
+                      return (
+                        <>
+                          <span className="pill">{mounted ? mounted.name : botNameForRole(node.role)}</span>
+                          {em && <span className={`pill ${em.cls}`}>{em.label}</span>}
+                          {node.botUid && <span className="pill">已指定机器人</span>}
+                          {node.artifactKind && <span className="pill mono">{node.artifactKind}</span>}
+                          {node.captureDiff && <span className="pill is-cyan">自动捕获 Git Diff</span>}
+                        </>
+                      );
+                    })()}
                     {node.type === 'auto_gate' && (
                       <>
                         <span className="pill mono">$ {node.cmd || '(未设置命令)'}</span>
@@ -634,7 +626,14 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
                               </span>
                             </div>
                             <span className="muted mono" style={{ fontSize: 11 }}>
-                              {br.type === 'auto_gate' ? `$ ${br.cmd || ''}` : botNameForRole(br.role)}
+                              {br.type === 'auto_gate'
+                                ? `$ ${br.cmd || ''}`
+                                : (() => {
+                                    const bBot = resolveBotForNode(br, bots);
+                                    return bBot
+                                      ? `${bBot.name} [${executorMeta(bBot.executorKind).short}]`
+                                      : botNameForRole(br.role);
+                                  })()}
                             </span>
                           </div>
                         );
@@ -731,7 +730,38 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
                   {selectedNode.type === 'ai' && (
                     <>
                       <label className="field">
-                        <span>执行角色机器人</span>
+                        <span>挂载具体机器人（云端 / 本地自由选择）</span>
+                        <select
+                          className="select"
+                          disabled={!canWrite}
+                          value={selectedNode.botUid || ''}
+                          onChange={(e) => {
+                            const uid = e.target.value;
+                            const picked = bots.find((b) => b.uid === uid);
+                            if (picked) {
+                              updateSelectedNode({ botUid: picked.uid, role: picked.roleKey });
+                            } else {
+                              updateSelectedNode({ botUid: undefined });
+                            }
+                          }}
+                        >
+                          <option value="">按角色自动匹配（跟随下方角色 Key）</option>
+                          {bots.map((b) => {
+                            const em = executorMeta(b.executorKind);
+                            return (
+                              <option key={b.uid} value={b.uid}>
+                                {b.name} [{em.label} · {b.provider || b.roleKey}]
+                              </option>
+                            );
+                          })}
+                        </select>
+                        <span className="muted" style={{ fontSize: 11 }}>
+                          模板下发/拉群发起需求时，开发者仍可针对单次任务灵活替换该节点的机器人。
+                        </span>
+                      </label>
+
+                      <label className="field">
+                        <span>默认角色标识 (roleKey)</span>
                         <select
                           className="select"
                           disabled={!canWrite}
@@ -743,7 +773,7 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
                           )}
                           {bots.map((b) => (
                             <option key={b.uid} value={b.roleKey}>
-                              {b.name} — {b.roleKey} ({b.executorKind})
+                              {b.roleKey} — {b.name} ({executorMeta(b.executorKind).label})
                             </option>
                           ))}
                         </select>

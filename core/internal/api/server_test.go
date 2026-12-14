@@ -535,3 +535,99 @@ func TestOpenAPIImportMCPUpdateAndLocalSkillImport(t *testing.T) {
 		t.Fatalf("import local skill failed: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestRequirementGroupChatAndNodeBotOverride(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// Find an existing bot to override onto the "design" node
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/bots", nil))
+	var botsResp struct {
+		Data []struct {
+			UID  string `json:"uid"`
+			Name string `json:"name"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &botsResp)
+	if len(botsResp.Data) < 2 {
+		t.Fatalf("expected at least 2 seeded bots, got %d", len(botsResp.Data))
+	}
+	overrideBot := botsResp.Data[len(botsResp.Data)-1]
+
+	// 1. Launch group with per-node bot override (dryRun=true)
+	launchBody, _ := json.Marshal(map[string]any{
+		"title":       "订单接口增加 Redis 限流",
+		"description": "按用户维度 100 QPS 限流并返回标准 429",
+		"templateUid": "wft_mvp_3stage",
+		"dryRun":      true,
+		"nodeBotOverrides": map[string]string{
+			"analyze": overrideBot.UID,
+		},
+	})
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/requirements/launch-group", bytes.NewReader(launchBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("launch-group failed: %d %s", w.Code, w.Body.String())
+	}
+	var launchResp struct {
+		Data struct {
+			Requirement struct {
+				UID string `json:"uid"`
+			} `json:"requirement"`
+			Run struct {
+				UID string `json:"uid"`
+			} `json:"run"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &launchResp)
+	reqUID := launchResp.Data.Requirement.UID
+	runUID := launchResp.Data.Run.UID
+	if reqUID == "" || runUID == "" {
+		t.Fatalf("missing reqUID/runUID in launch-group response: %s", w.Body.String())
+	}
+
+	// Wait until pipeline pauses at human_gate
+	srv.workflow.WaitIdle()
+
+	// 2. Verify group messages contain opening user msg, overridden bot output, and gate_card
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/requirements/"+reqUID+"/messages", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list group messages failed: %d %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `"msgKind":"gate_card"`) {
+		t.Fatalf("expected gate_card in group messages, got: %s", body)
+	}
+	if !strings.Contains(body, overrideBot.UID) {
+		t.Fatalf("expected overridden bot %s in group messages, got: %s", overrideBot.UID, body)
+	}
+
+	// 3. Post @mention message in the group chat and verify immediate agent reply
+	msgBody, _ := json.Marshal(map[string]any{
+		"content":       "请补充一下限流触发时的告警指标",
+		"mentionBotUid": overrideBot.UID,
+		"dryRun":        true,
+	})
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/requirements/"+reqUID+"/messages", bytes.NewReader(msgBody)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"agentMessage"`) {
+		t.Fatalf("post group @mention failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 4. Approve human gate from the group room -> completes pipeline & posts approval event
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/runs/"+runUID+"/decision", strings.NewReader(`{"decision":"APPROVE","comment":"LGTM"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("approve gate failed: %d %s", w.Code, w.Body.String())
+	}
+	srv.workflow.WaitIdle()
+}
