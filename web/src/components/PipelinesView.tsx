@@ -457,14 +457,14 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
 
   return (
     <div className="page-shell">
-      <div className="ws-topbar">
-        <div className="ws-topbar-left" style={{ flex: 1, minWidth: 0 }}>
-          <button type="button" className="btn btn-xs" onClick={() => setView('list')}>
-            <ArrowLeft size={12} /> 返回模板列表
+      <div className="ws-topbar" style={{ flexWrap: 'nowrap' }}>
+        <div className="ws-topbar-left" style={{ flex: 1, minWidth: 0, flexWrap: 'nowrap' }}>
+          <button type="button" className="btn" onClick={() => setView('list')}>
+            <ArrowLeft size={13} /> 返回
           </button>
           <input
             className="input"
-            style={{ width: 220, fontWeight: 600, padding: '4px 9px' }}
+            style={{ width: 220, height: 32, fontWeight: 600 }}
             value={name}
             disabled={!canWrite}
             onChange={(e) => setName(e.target.value)}
@@ -472,7 +472,7 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
           />
           <input
             className="input"
-            style={{ flex: 1, minWidth: 160, padding: '4px 9px' }}
+            style={{ flex: 1, minWidth: 140, height: 32 }}
             value={description}
             disabled={!canWrite}
             onChange={(e) => setDescription(e.target.value)}
@@ -480,18 +480,18 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
           />
         </div>
 
-        <div className="ws-topbar-right">
+        <div className="ws-topbar-right" style={{ flexWrap: 'nowrap', flexShrink: 0 }}>
           {canWrite && (
             <>
               <select
                 className="select"
-                style={{ padding: '4px 8px', fontSize: 11.5 }}
+                style={{ height: 32, width: 175, fontSize: 12 }}
                 value=""
                 onChange={(e) => {
                   if (e.target.value) applyPreset(e.target.value);
                 }}
               >
-                <option value="">一键套用预设模板...</option>
+                <option value="">套用预设模板...</option>
                 {PRESETS.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.label}
@@ -499,12 +499,12 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
                 ))}
               </select>
               {editingUid && templates.length > 1 && (
-                <button type="button" className="btn btn-danger btn-xs" onClick={() => handleDeleteTemplate(editingUid)}>
-                  <Trash2 size={12} /> 删除
+                <button type="button" className="btn btn-danger" onClick={() => handleDeleteTemplate(editingUid)}>
+                  <Trash2 size={13} /> 删除
                 </button>
               )}
-              <button type="button" className="btn btn-ink btn-xs" disabled={saving} onClick={handleSave}>
-                <Save size={12} /> {saving ? '保存中...' : '保存模板'}
+              <button type="button" className="btn btn-ink" disabled={saving} onClick={handleSave}>
+                <Save size={13} /> {saving ? '保存中...' : '保存模板'}
               </button>
             </>
           )}
@@ -668,12 +668,12 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
         <aside className="builder-inspector">
           {selectedNode && selection ? (
             <>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div className="inspector-head">
                 <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                  <Sparkles size={13} />
+                  <Sparkles size={13} style={{ color: 'var(--accent)' }} />
                   {isBranchSelected ? '并行子分支属性' : `阶段 #${selection.nodeIndex + 1} 属性配置`}
                 </strong>
-                {isBranchSelected && canWrite && (
+                {isBranchSelected && canWrite ? (
                   <button
                     type="button"
                     className="btn btn-danger btn-xs"
@@ -681,210 +681,220 @@ export function PipelinesView({ templates, bots, canWrite, onChanged }: Pipeline
                   >
                     <Trash2 size={11} /> 移除分支
                   </button>
+                ) : (
+                  <span className={`pill ${nodeTypePill(selectedNode.type)}`}>{nodeTypeLabel(selectedNode.type)}</span>
                 )}
               </div>
 
-              <label className="field">
-                <span>节点显示名称</span>
-                <input
-                  className="input"
-                  disabled={!canWrite}
-                  value={selectedNode.name}
-                  onChange={(e) => updateSelectedNode({ name: e.target.value })}
-                />
-              </label>
-
-              <label className="field">
-                <span>节点标识 (key)</span>
-                <input
-                  className="input mono"
-                  disabled={!canWrite}
-                  value={selectedNode.key}
-                  onChange={(e) => updateSelectedNode({ key: e.target.value })}
-                />
-              </label>
-
-              <label className="field">
-                <span>节点类型</span>
-                <select
-                  className="select"
-                  disabled={!canWrite}
-                  value={selectedNode.type}
-                  onChange={(e) => updateSelectedNode({ type: e.target.value as GraphNode['type'] })}
-                >
-                  <option value="ai">AI 角色阶段（调用机器人执行）</option>
-                  <option value="auto_gate">自动门禁（在 Worktree 执行测试/构建命令）</option>
-                  {!isBranchSelected && <option value="human_gate">人工审批门禁（Diff 审阅与驳回回流）</option>}
-                  {!isBranchSelected && <option value="parallel">并行分支容器（Fan-out / Fan-in）</option>}
-                </select>
-              </label>
-
-              {/* Type-specific Visual Controls */}
-              {selectedNode.type === 'ai' && (
-                <>
+              <div className="inspector-body">
+                <div className="inspector-section">
+                  <span className="inspector-section-title">基础定义</span>
                   <label className="field">
-                    <span>执行角色机器人</span>
-                    <select
-                      className="select"
-                      disabled={!canWrite}
-                      value={selectedNode.role || ''}
-                      onChange={(e) => updateSelectedNode({ role: e.target.value })}
-                    >
-                      {!bots.some((b) => b.roleKey === selectedNode.role) && selectedNode.role && (
-                        <option value={selectedNode.role}>{selectedNode.role}（自定义角色）</option>
-                      )}
-                      {bots.map((b) => (
-                        <option key={b.uid} value={b.roleKey}>
-                          {b.name} — {b.roleKey} ({b.executorKind})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className="field">
-                    <span>主产物类型</span>
-                    <select
-                      className="select"
-                      disabled={!canWrite}
-                      value={selectedNode.artifactKind || 'SUMMARY'}
-                      onChange={(e) => updateSelectedNode({ artifactKind: e.target.value })}
-                    >
-                      <option value="TECH_PLAN">TECH_PLAN（技术设计方案）</option>
-                      <option value="PRD">PRD（需求规格文档）</option>
-                      <option value="SUMMARY">SUMMARY（编码 / 审查总结）</option>
-                      <option value="TEST_REPORT">TEST_REPORT（测试报告）</option>
-                    </select>
-                  </label>
-
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                    <span>节点显示名称</span>
                     <input
-                      type="checkbox"
+                      className="input"
                       disabled={!canWrite}
-                      checked={Boolean(selectedNode.captureDiff)}
-                      onChange={(e) => updateSelectedNode({ captureDiff: e.target.checked })}
+                      value={selectedNode.name}
+                      onChange={(e) => updateSelectedNode({ name: e.target.value })}
                     />
-                    <span>执行后自动捕获 Worktree Git Diff 产物</span>
                   </label>
-                </>
-              )}
 
-              {selectedNode.type === 'auto_gate' && (
-                <>
                   <label className="field">
-                    <span>自动门禁命令（在 Worktree 目录运行）</span>
+                    <span>节点标识 (key)</span>
                     <input
                       className="input mono"
                       disabled={!canWrite}
-                      value={selectedNode.cmd || ''}
-                      onChange={(e) => updateSelectedNode({ cmd: e.target.value })}
-                      placeholder="例如：go test ./... 或 npm run build"
+                      value={selectedNode.key}
+                      onChange={(e) => updateSelectedNode({ key: e.target.value })}
                     />
-                  </label>
-
-                  <div className="field-row">
-                    <label className="field">
-                      <span>失败打回重试次数</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={5}
-                        className="input mono"
-                        disabled={!canWrite}
-                        value={selectedNode.maxRetries ?? 1}
-                        onChange={(e) => updateSelectedNode({ maxRetries: Number(e.target.value) })}
-                      />
-                    </label>
-                    <label className="field">
-                      <span>打回重写目标阶段</span>
-                      <select
-                        className="select"
-                        disabled={!canWrite}
-                        value={selectedNode.retryTarget || ''}
-                        onChange={(e) => updateSelectedNode({ retryTarget: e.target.value })}
-                      >
-                        <option value="">不自动打回</option>
-                        {earlierNodes.map((en) => (
-                          <option key={en.key} value={en.key}>
-                            {en.name} ({en.key})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                </>
-              )}
-
-              {selectedNode.type === 'human_gate' && (
-                <>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      disabled={!canWrite}
-                      checked={selectedNode.diffReview !== false}
-                      onChange={(e) => updateSelectedNode({ diffReview: e.target.checked })}
-                    />
-                    <span>启用 Git Diff 行级批注审阅视图</span>
                   </label>
 
                   <label className="field">
-                    <span>审批驳回时回退到的阶段</span>
+                    <span>节点类型</span>
                     <select
                       className="select"
                       disabled={!canWrite}
-                      value={selectedNode.rejectTarget || ''}
-                      onChange={(e) => updateSelectedNode({ rejectTarget: e.target.value })}
+                      value={selectedNode.type}
+                      onChange={(e) => updateSelectedNode({ type: e.target.value as GraphNode['type'] })}
                     >
-                      <option value="">直接终止流程</option>
-                      {earlierNodes.map((en) => (
-                        <option key={en.key} value={en.key}>
-                          {en.name} ({en.key})
-                        </option>
-                      ))}
+                      <option value="ai">AI 角色阶段（调用机器人执行）</option>
+                      <option value="auto_gate">自动门禁（Worktree 命令校验）</option>
+                      {!isBranchSelected && <option value="human_gate">人工审批门禁（Diff 审阅与回退）</option>}
+                      {!isBranchSelected && <option value="parallel">并行分支容器（Fan-out / Fan-in）</option>}
                     </select>
                   </label>
-                </>
-              )}
+                </div>
 
-              {selectedNode.type === 'parallel' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div className="muted" style={{ fontSize: 11.5 }}>
-                    并行容器内的所有子分支会同时在 Worktree 中执行，全部通过后汇合进入下一阶段。点击左侧画布中的子分支卡片即可编辑其配置。
-                  </div>
-                  {canWrite && (
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-xs"
-                        style={{ flex: 1 }}
-                        onClick={() => addParallelBranch(selection.nodeIndex, 'ai')}
-                      >
-                        <Plus size={11} /> 添加 AI 分支
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-xs"
-                        style={{ flex: 1 }}
-                        onClick={() => addParallelBranch(selection.nodeIndex, 'auto_gate')}
-                      >
-                        <Plus size={11} /> 添加自动门禁
-                      </button>
+                {/* Type-specific Visual Controls */}
+                <div className="inspector-section">
+                  <span className="inspector-section-title">执行与流转策略</span>
+                  {selectedNode.type === 'ai' && (
+                    <>
+                      <label className="field">
+                        <span>执行角色机器人</span>
+                        <select
+                          className="select"
+                          disabled={!canWrite}
+                          value={selectedNode.role || ''}
+                          onChange={(e) => updateSelectedNode({ role: e.target.value })}
+                        >
+                          {!bots.some((b) => b.roleKey === selectedNode.role) && selectedNode.role && (
+                            <option value={selectedNode.role}>{selectedNode.role}（自定义角色）</option>
+                          )}
+                          {bots.map((b) => (
+                            <option key={b.uid} value={b.roleKey}>
+                              {b.name} — {b.roleKey} ({b.executorKind})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="field">
+                        <span>主产物类型</span>
+                        <select
+                          className="select"
+                          disabled={!canWrite}
+                          value={selectedNode.artifactKind || 'SUMMARY'}
+                          onChange={(e) => updateSelectedNode({ artifactKind: e.target.value })}
+                        >
+                          <option value="TECH_PLAN">TECH_PLAN（技术设计方案）</option>
+                          <option value="PRD">PRD（需求规格文档）</option>
+                          <option value="SUMMARY">SUMMARY（编码 / 审查总结）</option>
+                          <option value="TEST_REPORT">TEST_REPORT（测试报告）</option>
+                        </select>
+                      </label>
+
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', paddingTop: 2 }}>
+                        <input
+                          type="checkbox"
+                          disabled={!canWrite}
+                          checked={Boolean(selectedNode.captureDiff)}
+                          onChange={(e) => updateSelectedNode({ captureDiff: e.target.checked })}
+                        />
+                        <span>执行后自动捕获 Worktree Git Diff 产物</span>
+                      </label>
+                    </>
+                  )}
+
+                  {selectedNode.type === 'auto_gate' && (
+                    <>
+                      <label className="field">
+                        <span>自动门禁命令（在 Worktree 目录运行）</span>
+                        <input
+                          className="input mono"
+                          disabled={!canWrite}
+                          value={selectedNode.cmd || ''}
+                          onChange={(e) => updateSelectedNode({ cmd: e.target.value })}
+                          placeholder="例如：go test ./... 或 npm run build"
+                        />
+                      </label>
+
+                      <div className="field-row">
+                        <label className="field">
+                          <span>失败重试次数</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={5}
+                            className="input mono"
+                            disabled={!canWrite}
+                            value={selectedNode.maxRetries ?? 1}
+                            onChange={(e) => updateSelectedNode({ maxRetries: Number(e.target.value) })}
+                          />
+                        </label>
+                        <label className="field">
+                          <span>打回目标阶段</span>
+                          <select
+                            className="select"
+                            disabled={!canWrite}
+                            value={selectedNode.retryTarget || ''}
+                            onChange={(e) => updateSelectedNode({ retryTarget: e.target.value })}
+                          >
+                            <option value="">不自动打回</option>
+                            {earlierNodes.map((en) => (
+                              <option key={en.key} value={en.key}>
+                                {en.name} ({en.key})
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                    </>
+                  )}
+
+                  {selectedNode.type === 'human_gate' && (
+                    <>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          disabled={!canWrite}
+                          checked={selectedNode.diffReview !== false}
+                          onChange={(e) => updateSelectedNode({ diffReview: e.target.checked })}
+                        />
+                        <span>启用 Git Diff 行级批注审阅视图</span>
+                      </label>
+
+                      <label className="field">
+                        <span>审批驳回时回退到的阶段</span>
+                        <select
+                          className="select"
+                          disabled={!canWrite}
+                          value={selectedNode.rejectTarget || ''}
+                          onChange={(e) => updateSelectedNode({ rejectTarget: e.target.value })}
+                        >
+                          <option value="">直接终止流程</option>
+                          {earlierNodes.map((en) => (
+                            <option key={en.key} value={en.key}>
+                              {en.name} ({en.key})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
+
+                  {selectedNode.type === 'parallel' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.55 }}>
+                        并行容器内的所有子分支会同时在 Worktree 中执行，全部通过后汇合进入下一阶段。点击左侧画布中的子分支卡片即可编辑其配置。
+                      </div>
+                      {canWrite && (
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            style={{ flex: 1 }}
+                            onClick={() => addParallelBranch(selection.nodeIndex, 'ai')}
+                          >
+                            <Plus size={11} /> 添加 AI 分支
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            style={{ flex: 1 }}
+                            onClick={() => addParallelBranch(selection.nodeIndex, 'auto_gate')}
+                          >
+                            <Plus size={11} /> 添加自动门禁
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
-              )}
 
-              {/* Optional Collapsed JSON Preview (never forced on user) */}
-              <details style={{ marginTop: 'auto', paddingTop: 10, borderTop: '1px solid var(--border)' }}>
-                <summary className="muted" style={{ fontSize: 11.5, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <Code2 size={12} /> 高级：查看实时生成的 Graph JSON
-                </summary>
-                <pre className="artifact-pre" style={{ marginTop: 8, maxHeight: 200, fontSize: 10.5 }}>
-                  {serializedGraph}
-                </pre>
-              </details>
+                {/* Optional Collapsed JSON Preview directly below sections (no awkward hollow gap) */}
+                <details className="inspector-section" style={{ padding: '9px 12px' }}>
+                  <summary className="muted" style={{ fontSize: 11.5, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, listStyle: 'none' }}>
+                    <Code2 size={12} /> 高级：查看实时生成的 Graph JSON
+                  </summary>
+                  <pre className="artifact-pre" style={{ marginTop: 8, maxHeight: 220, fontSize: 10.5 }}>
+                    {serializedGraph}
+                  </pre>
+                </details>
+              </div>
             </>
           ) : (
-            <div className="empty-state">
+            <div className="empty-state" style={{ flex: 1 }}>
               <Workflow size={22} />
               <span>点击左侧画布任意节点进行可视化配置</span>
             </div>

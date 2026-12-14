@@ -410,25 +410,18 @@ export function TeamConsole({
             )}
             {tab === 'members_analytics' && (
               <div className="page-shell">
+                <div className="ws-topbar">
+                  <div className="ws-topbar-left">
+                    <Activity size={15} />
+                    <h2 className="ws-title">成员 RBAC 权限 · 存储引擎 · 交付效能监控</h2>
+                  </div>
+                  <span className={`pill mono ${dbDriver === 'mysql' ? 'is-green' : 'is-cyan'}`}>
+                    <Database size={11} /> {dbDriver} · {coreMode}
+                  </span>
+                </div>
                 <div className="page-scroll">
                   <div className="panel-box">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                      <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        <Database size={14} /> 团队服务端存储引擎
-                      </strong>
-                      <span className={`pill mono ${dbDriver === 'mysql' ? 'is-green' : 'is-cyan'}`}>
-                        driver: {dbDriver} · mode: {coreMode}
-                      </span>
-                    </div>
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      {dbDriver === 'mysql'
-                        ? '当前已接入 MySQL 8 团队存储后端，支持多人并发读写、高可用部署与团队数据持久沉淀。'
-                        : '当前运行于零依赖 SQLite 模式。部署团队服务端时可通过 FLOWDECK_DB_DRIVER=mysql 与 FLOWDECK_DB_DSN 一键切换至 MySQL 8（参考 make dev-server-mysql）。'}
-                    </div>
-                  </div>
-
-                  <div className="panel-box">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                         <Users size={14} /> 团队成员与 RBAC 权限管理（{users.length}）
                       </strong>
@@ -455,7 +448,7 @@ export function TeamConsole({
                               {isAdmin ? (
                                 <select
                                   className="select"
-                                  style={{ padding: '3px 7px', fontSize: 11.5 }}
+                                  style={{ height: 28, padding: '0 26px 0 8px', fontSize: 11.5 }}
                                   value={u.role}
                                   onChange={(e) => handleChangeRole(u.uid, e.target.value)}
                                 >
@@ -473,7 +466,7 @@ export function TeamConsole({
                       </tbody>
                     </table>
                   </div>
-                  <AnalyticsView runners={runners} tools={tools} />
+                  <AnalyticsView runners={runners} tools={tools} embedded />
                 </div>
               </div>
             )}

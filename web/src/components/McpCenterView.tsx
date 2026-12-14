@@ -886,10 +886,10 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
       <dialog
         ref={formRef}
         className="ide-dialog"
-        style={{ width: 'min(860px, calc(100vw - 24px))', maxHeight: '90vh' }}
+        style={{ width: 'min(860px, calc(100vw - 24px))' }}
         onClick={(e) => e.target === formRef.current && formRef.current?.close()}
       >
-        <form className="dialog-body" style={{ overflowY: 'auto', maxHeight: '86vh' }} onSubmit={handleSaveTool}>
+        <form className="dialog-body" onSubmit={handleSaveTool}>
           <h3 style={{ margin: 0 }}>{editing ? `编辑 MCP 工具：${editing.name}` : '新增 MCP 工具（HTTP 接口可视化封装）'}</h3>
 
           {/* ZONE 1: MCP Tool Definition */}
@@ -976,14 +976,14 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                       <div key={idx} className="param-table-row">
                         <input
                           className="input mono"
-                          style={{ padding: '5px 7px', fontSize: 12 }}
+                          style={{ height: 30, padding: '0 8px', fontSize: 12 }}
                           value={row.name}
                           onChange={(e) => syncParams(fParams.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)))}
                           placeholder="如 job_name"
                         />
                         <select
                           className="select"
-                          style={{ padding: '5px 6px', fontSize: 12 }}
+                          style={{ height: 30, padding: '0 26px 0 8px', fontSize: 12 }}
                           value={row.type}
                           onChange={(e) => syncParams(fParams.map((x, i) => (i === idx ? { ...x, type: e.target.value as ParamRow['type'] } : x)))}
                         >
@@ -1004,7 +1004,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                         </label>
                         <input
                           className="input"
-                          style={{ padding: '5px 7px', fontSize: 12 }}
+                          style={{ height: 30, padding: '0 8px', fontSize: 12 }}
                           value={row.description}
                           onChange={(e) => syncParams(fParams.map((x, i) => (i === idx ? { ...x, description: e.target.value } : x)))}
                           placeholder="如：Jenkins 任务名称"

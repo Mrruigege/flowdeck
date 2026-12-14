@@ -6,9 +6,10 @@ import type { AnalyticsOverview, LocalTool, RunnerNode } from '../types';
 interface AnalyticsViewProps {
   runners: RunnerNode[];
   tools: LocalTool[];
+  embedded?: boolean;
 }
 
-export function AnalyticsView({ runners, tools }: AnalyticsViewProps) {
+export function AnalyticsView({ runners, tools, embedded = false }: AnalyticsViewProps) {
   const [data, setData] = useState<AnalyticsOverview | null>(null);
 
   const load = async () => {
@@ -24,21 +25,10 @@ export function AnalyticsView({ runners, tools }: AnalyticsViewProps) {
     load();
   }, []);
 
-  return (
-    <div className="page-shell">
-      <div className="ws-topbar">
-        <div className="ws-topbar-left">
-          <Activity size={15} />
-          <h2 className="ws-title">交付效能 · AI 成本分析 · Runner 运行监控</h2>
-        </div>
-        <button type="button" className="btn btn-xs" onClick={load}>
-          <RefreshCw size={11} /> 刷新指标
-        </button>
-      </div>
-
-      <div className="page-scroll">
-        {data && (
-          <>
+  const content = (
+    <>
+      {data && (
+        <>
             <div className="kpi-grid">
               <div className="kpi-card">
                 <span className="kpi-label">需求完成率</span>
@@ -189,7 +179,25 @@ export function AnalyticsView({ runners, tools }: AnalyticsViewProps) {
             ))}
           </div>
         </div>
+      </>
+  );
+
+  if (embedded) {
+    return content;
+  }
+
+  return (
+    <div className="page-shell">
+      <div className="ws-topbar">
+        <div className="ws-topbar-left">
+          <Activity size={15} />
+          <h2 className="ws-title">交付效能 · AI 成本分析 · Runner 运行监控</h2>
+        </div>
+        <button type="button" className="btn btn-xs" onClick={load}>
+          <RefreshCw size={11} /> 刷新指标
+        </button>
       </div>
+      <div className="page-scroll">{content}</div>
     </div>
   );
 }
