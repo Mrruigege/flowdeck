@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for FlowDeck desktop window and Go core sidecar",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "binaries/flowdeck-core",
+          "sidecar": true,
+          "args": true
+        }
+      ]
+    }
+  ]
+}

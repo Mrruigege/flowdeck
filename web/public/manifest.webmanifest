@@ -1,0 +1,17 @@
+{
+  "name": "FlowDeck — 混合多 AI Agent 研发工作台",
+  "short_name": "FlowDeck",
+  "description": "本地优先、团队可收敛的混合多 AI Agent 研发协同工作台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0c0d10",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,331 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Mrruigege/flowdeck/core/internal/config"
+	"github.com/Mrruigege/flowdeck/core/internal/store"
+)
+
+func TestDualSpaceRequirementConvergence(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	h := srv.Handler()
+
+	// 1. Health endpoint
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("health status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 2. Create a Personal requirement
+	payload, _ := json.Marshal(map[string]any{
+		"spaceUid":      "spc_personal_default",
+		"title":         "验证本机 Codex 自动补齐单测",
+		"executionMode": "LOCAL",
+	})
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/requirements", bytes.NewReader(payload)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("create req status=%d body=%s", w.Code, w.Body.String())
+	}
+	var createResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			UID   string `json:"uid"`
+			Scope string `json:"scope"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &createResp)
+	if !createResp.OK || createResp.Data.Scope != "PERSONAL" {
+		t.Fatalf("unexpected create response: %+v", createResp)
+	}
+
+	// 3. Promote Personal requirement into Team Workspace
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/requirements/"+createResp.Data.UID+"/promote", bytes.NewReader([]byte(`{}`))))
+	if w.Code != http.StatusOK {
+		t.Fatalf("promote status=%d body=%s", w.Code, w.Body.String())
+	}
+	var promoteResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			UID       string `json:"uid"`
+			Scope     string `json:"scope"`
+			OriginUID string `json:"originUid"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &promoteResp)
+	if !promoteResp.OK || promoteResp.Data.Scope != "TEAM" || promoteResp.Data.OriginUID != createResp.Data.UID {
+		t.Fatalf("unexpected promote response: %+v", promoteResp)
+	}
+}
+
+func TestWorkflowRunSSEAndDiffReviewAPI(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	h := srv.Handler()
+
+	// 1. Fetch seeded requirements
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/requirements", nil))
+	var reqList struct {
+		OK   bool `json:"ok"`
+		Data []struct {
+			UID string `json:"uid"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &reqList)
+	if !reqList.OK || len(reqList.Data) == 0 {
+		t.Fatalf("expected seeded requirements")
+	}
+	reqUID := reqList.Data[0].UID
+
+	// 2. Start workflow run in dryRun mode
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/requirements/"+reqUID+"/runs", bytes.NewReader([]byte(`{"templateUid":"wft_mvp_3stage","dryRun":true}`))))
+	if w.Code != http.StatusOK {
+		t.Fatalf("start run failed: status=%d body=%s", w.Code, w.Body.String())
+	}
+	var runResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			UID string `json:"uid"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &runResp)
+	runUID := runResp.Data.UID
+
+	srv.WorkflowService().WaitIdle()
+
+	// 3. Verify SSE history replay endpoint works
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+runUID+"/stream?once=1", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("SSE stream failed: status=%d ct=%s", w.Code, w.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(w.Body.String(), "event: gate_waiting") {
+		t.Fatalf("expected gate_waiting SSE event in replay:\n%s", w.Body.String())
+	}
+
+	// 4. Add inline diff comment via API
+	commentBody := `{"filePath":".flowdeck-demo/run.md","lineNumber":5,"side":"NEW","author":"reviewer","body":"请明确异常处理路径"}`
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/runs/"+runUID+"/comments", bytes.NewReader([]byte(commentBody))))
+	if w.Code != http.StatusOK {
+		t.Fatalf("add comment failed: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 5. Approve via API
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/runs/"+runUID+"/decision", bytes.NewReader([]byte(`{"decision":"APPROVE","comment":"通过","author":"lead"}`))))
+	if w.Code != http.StatusOK {
+		t.Fatalf("approve failed: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"APPROVED"`) {
+		t.Fatalf("expected APPROVED status in response: %s", w.Body.String())
+	}
+}
+
+func TestServerModeRBACEnforcement(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.Mode = config.ModeServer
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	h := srv.Handler()
+
+	// 1. Unauthenticated request in server mode must fail with 401
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/requirements", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 in server mode without token, got %d", w.Code)
+	}
+
+	login := func(username, password string) string {
+		t.Helper()
+		b, _ := json.Marshal(map[string]string{"username": username, "password": password})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(b)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login %s failed: %d %s", username, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Data struct {
+				Token string `json:"token"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.Data.Token
+	}
+
+	viewerTok := login("viewer", "flowdeck-viewer")
+	devTok := login("developer", "flowdeck-dev")
+	adminTok := login("admin", "flowdeck-admin")
+
+	// 2. VIEWER can read requirements, but gets 403 on POST
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/requirements", nil)
+	req.Header.Set("Authorization", "Bearer "+viewerTok)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("viewer GET should succeed, got %d", w.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/requirements", bytes.NewReader([]byte(`{"title":"blocked"}`)))
+	req.Header.Set("Authorization", "Bearer "+viewerTok)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("viewer POST should return 403, got %d", w.Code)
+	}
+
+	// 3. MEMBER (developer) can create requirement, but gets 403 on ADMIN role change
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/requirements", bytes.NewReader([]byte(`{"title":"allowed for member"}`)))
+	req.Header.Set("Authorization", "Bearer "+devTok)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("developer POST should succeed, got %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPatch, "/api/v1/users/usr_viewer_default/role", bytes.NewReader([]byte(`{"role":"MEMBER"}`)))
+	req.Header.Set("Authorization", "Bearer "+devTok)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("developer PATCH role should return 403, got %d", w.Code)
+	}
+
+	// 4. ADMIN can update role
+	req = httptest.NewRequest(http.MethodPatch, "/api/v1/users/usr_viewer_default/role", bytes.NewReader([]byte(`{"role":"MEMBER"}`)))
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin PATCH role should succeed, got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestWebhookIntakeGitHubGiteeAndDedup(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	h := srv.Handler()
+
+	// 1. GitHub Issue webhook
+	ghPayload := `{"action":"opened","repository":{"full_name":"acme/flowdeck"},"issue":{"number":42,"title":"修复并发 SQLite 锁超时","body":"详见日志","html_url":"https://github.com/acme/flowdeck/issues/42","user":{"login":"octocat"},"labels":[{"name":"P0-high"}]}}`
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/intake/webhooks/github", strings.NewReader(ghPayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"GITHUB_ISSUE"`) || !strings.Contains(w.Body.String(), `"HIGH"`) {
+		t.Fatalf("github webhook failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 2. Re-delivering same GitHub Issue should deduplicate cleanly
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/intake/webhooks/github", strings.NewReader(ghPayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"deduplicated":true`) {
+		t.Fatalf("expected deduplicated=true, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. Gitee Issue webhook
+	giteePayload := `{"action":"open","project":{"path_with_namespace":"team/core"},"issue":{"number":"I9XYZ","title":"接入 Gitee Webhook 自动收口","body":"同步任务","html_url":"https://gitee.com/team/core/issues/I9XYZ","user":{"login":"dev_cn"}}}`
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/intake/webhooks/gitee", strings.NewReader(giteePayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"GITEE_ISSUE"`) {
+		t.Fatalf("gitee webhook failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestM3WorkflowPackMCPAndChannelsAPI(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	h := srv.Handler()
+
+	// 1. Create a custom MCP tool and a Feishu channel
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/mcp/tools", strings.NewReader(`{
+		"name":"jira_get_issue",
+		"description":"Read Jira ticket by key",
+		"method":"GET",
+		"urlTemplate":"https://jira.example.com/rest/api/3/issue/{{key}}",
+		"inputSchemaJson":"{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}}}"
+	}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"jira_get_issue"`) {
+		t.Fatalf("create mcp tool failed: %d %s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/channels", strings.NewReader(`{
+		"name":"研发审批飞书群",
+		"provider":"feishu",
+		"webhookUrl":"https://open.feishu.cn/open-apis/bot/v2/hook/demo",
+		"eventsCsv":"gate_waiting,done"
+	}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"feishu"`) {
+		t.Fatalf("create channel failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 2. Verify MCP JSON-RPC tools/list exposes both seeded and newly created tools
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/mcp/rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "jira_get_issue") || !strings.Contains(w.Body.String(), "github_repo_info") {
+		t.Fatalf("mcp tools/list failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. Export Workflow Pack
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/packs/export?scope=ALL&name=CoreDeliveryPack", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "flowdeck.pack/v1") {
+		t.Fatalf("export pack failed: %d %s", w.Code, w.Body.String())
+	}
+	var exportResp struct {
+		OK   bool            `json:"ok"`
+		Data json.RawMessage `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &exportResp)
+
+	// 4. Import Workflow Pack into a brand-new server DB
+	db2, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := config.Default()
+	cfg2.DataDir = t.TempDir()
+	h2 := NewServer(cfg2, db2).Handler()
+
+	importBody := `{"targetScope":"TEAM","pack":` + string(exportResp.Data) + `}`
+	w = httptest.NewRecorder()
+	h2.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/packs/import", strings.NewReader(importBody)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"importedMcpTools":2`) {
+		t.Fatalf("import pack failed: %d %s", w.Code, w.Body.String())
+	}
+}

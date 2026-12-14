@@ -1,0 +1,342 @@
+package store
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/Mrruigege/flowdeck/core/internal/auth"
+	"github.com/Mrruigege/flowdeck/core/internal/domain"
+	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func OpenSQLite(dsn string) (*gorm.DB, error) {
+	if dsn != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dsn), 0o755); err != nil {
+			return nil, fmt.Errorf("mkdir db dir: %w", err)
+		}
+	}
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		// SQLite supports a single writer at a time; pinning MaxOpenConns(1) prevents
+		// SQLITE_BUSY under concurrent goroutines and keeps :memory: databases shared.
+		sqlDB.SetMaxOpenConns(1)
+	}
+	if dsn != ":memory:" {
+		db.Exec("PRAGMA journal_mode=WAL;")
+		db.Exec("PRAGMA busy_timeout=5000;")
+	}
+	if err := db.AutoMigrate(
+		&domain.Space{},
+		&domain.Requirement{},
+		&domain.BotAgent{},
+		&domain.WorkflowTemplate{},
+		&domain.WorkflowRun{},
+		&domain.StageExecution{},
+		&domain.Artifact{},
+		&domain.DiffComment{},
+		&domain.MemoryItem{},
+		&domain.User{},
+		&domain.AuthToken{},
+		&domain.RunnerNode{},
+		&domain.MCPTool{},
+		&domain.NotificationChannel{},
+	); err != nil {
+		return nil, err
+	}
+	if err := seedDefaults(db); err != nil {
+		return nil, err
+	}
+	return db, nil
+}
+
+func seedDefaults(db *gorm.DB) error {
+	var count int64
+	db.Model(&domain.Space{}).Count(&count)
+	if count > 0 {
+		return ensureMVPDefaults(db)
+	}
+
+	personalSpace := domain.Space{
+		UID:         "spc_personal_default",
+		Scope:       domain.ScopePersonal,
+		Name:        "个人实验空间",
+		Slug:        "personal",
+		Description: "本机私有空间：零阻力跑本地机器人、技术原型与私人草稿，成熟后可一键发布到团队空间。",
+	}
+	teamSpace := domain.Space{
+		UID:         "spc_team_default",
+		Scope:       domain.ScopeTeam,
+		Name:        "核心研发团队",
+		Slug:        "team-core",
+		Description: "团队共享空间：统一收敛需求看板、状态机流水线、产物 Diff、共享记忆与远程机器人。",
+	}
+	if err := db.Create(&personalSpace).Error; err != nil {
+		return err
+	}
+	if err := db.Create(&teamSpace).Error; err != nil {
+		return err
+	}
+
+	bots := []domain.BotAgent{
+		{
+			UID:          "bot_" + uuid.NewString()[:8],
+			SpaceUID:     teamSpace.UID,
+			Scope:        domain.ScopeTeam,
+			RoleKey:      "architect",
+			Name:         "云端架构评审助手",
+			Description:  "团队内置 API 轻机器人：无需安装本地 CLI，负责需求澄清、方案设计与跨模型代码审查。",
+			ExecutorKind: domain.ExecutorBuiltinAPI,
+			Provider:     "anthropic",
+			Model:        "claude-sonnet-4-6",
+			APIKeyEnv:    "ANTHROPIC_API_KEY",
+			SystemPrompt: "你是资深研发架构师。请针对输入需求输出简洁、可执行的技术分析与实施方案（包含核心改动点、边界条件和验证步骤）。",
+			Enabled:      true,
+		},
+		{
+			UID:          "bot_" + uuid.NewString()[:8],
+			SpaceUID:     personalSpace.UID,
+			Scope:        domain.ScopePersonal,
+			RoleKey:      "local-coder",
+			Name:         "本机 Claude Code 工程师",
+			Description:  "运行在开发者本机 Worktree，复用个人订阅与本地依赖，支持实时流与 Diff 回传团队。",
+			ExecutorKind: domain.ExecutorLocalCLI,
+			Provider:     "claude",
+			Model:        "",
+			SystemPrompt: "你是本地编码工程师。请在隔离的 Git Worktree 中按技术方案完成最小可行改动并补充必要测试。",
+			RunnerTag:    "local",
+			Enabled:      true,
+		},
+		{
+			UID:          "bot_" + uuid.NewString()[:8],
+			SpaceUID:     personalSpace.UID,
+			Scope:        domain.ScopePersonal,
+			RoleKey:      "local-codex",
+			Name:         "本机 Codex 独立审查员",
+			Description:  "使用本机 Codex CLI 做跨模型独立 Code Review 与单测补齐。",
+			ExecutorKind: domain.ExecutorLocalCLI,
+			Provider:     "codex",
+			Model:        "",
+			RunnerTag:    "local",
+			Enabled:      true,
+		},
+		{
+			UID:          "bot_" + uuid.NewString()[:8],
+			SpaceUID:     personalSpace.UID,
+			Scope:        domain.ScopePersonal,
+			RoleKey:      "local-ollama",
+			Name:         "本机 Ollama 轻量总结助手",
+			Description:  "连接本机 Ollama 服务执行隐私敏感的日志脱敏与快速摘要，零云端数据外传。",
+			ExecutorKind: domain.ExecutorLocalOllama,
+			Provider:     "ollama",
+			Model:        "qwen2.5-coder:7b",
+			BaseURL:      "http://127.0.0.1:11434",
+			RunnerTag:    "local",
+			Enabled:      true,
+		},
+		{
+			UID:          "bot_" + uuid.NewString()[:8],
+			SpaceUID:     teamSpace.UID,
+			Scope:        domain.ScopeTeam,
+			RoleKey:      "remote-ci",
+			Name:         "远程 Linux 构建与巡检节点",
+			Description:  "注册在团队控制面的远程 Runner，承接重型构建与 24h 无人值守巡检。",
+			ExecutorKind: domain.ExecutorRemoteRunner,
+			Provider:     "claude",
+			RunnerTag:    "linux-build",
+			Enabled:      true,
+		},
+	}
+	for i := range bots {
+		if err := db.Create(&bots[i]).Error; err != nil {
+			return err
+		}
+	}
+
+	templates := []domain.WorkflowTemplate{
+		{
+			UID:         "wft_mvp_3stage",
+			SpaceUID:    teamSpace.UID,
+			Scope:       domain.ScopeTeam,
+			Name:        "标准三阶段交付流（需求分析 → 编码实现 → Diff 审阅审批）",
+			Description: "M1 默认状态机：云端/内置助手做需求分析与方案拆解，本机 Runner 在独立 Worktree 编码并回传 Diff，最后进入行内批注与人工审批门禁（打回自动重做）。",
+			GraphJSON:   `{"nodes":[{"key":"analyze","name":"需求分析与方案拆解","type":"ai","role":"architect","artifactKind":"TECH_PLAN"},{"key":"implement","name":"本机 Worktree 编码实现","type":"ai","role":"local-coder","artifactKind":"SUMMARY","captureDiff":true},{"key":"approve","name":"Git Diff 审阅与人工审批","type":"human_gate","diffReview":true,"rejectTarget":"implement"}]}`,
+		},
+		{
+			UID:         "wft_hybrid_delivery",
+			SpaceUID:    teamSpace.UID,
+			Scope:       domain.ScopeTeam,
+			Name:        "混合研发交付流（云端方案 → 本机编码 → 并行校验[自动门禁重试+跨模型审查] → 人工 Diff 审批）",
+			Description: "示范并行 Fan-out/Fan-in 与自动门禁失败自动打回 AI 修复的完整混合编排能力。",
+			GraphJSON:   `{"nodes":[{"key":"analyze","name":"架构方案设计","type":"ai","role":"architect","artifactKind":"TECH_PLAN"},{"key":"implement","name":"本机 Worktree 编码","type":"ai","role":"local-coder","artifactKind":"SUMMARY","captureDiff":true},{"key":"verify","name":"并行验证（自动门禁 + 跨模型审查）","type":"parallel","branches":[{"key":"auto_check","name":"本地自动化门禁","type":"auto_gate","cmd":"git status --short","maxRetries":1,"retryTarget":"implement"},{"key":"peer_review","name":"跨模型独立审查","type":"ai","role":"local-codex","artifactKind":"SUMMARY"}]},{"key":"approve","name":"人工 Diff 审批门禁","type":"human_gate","diffReview":true,"rejectTarget":"implement"}]}`,
+		},
+	}
+	for i := range templates {
+		if err := db.Create(&templates[i]).Error; err != nil {
+			return err
+		}
+	}
+
+	memories := []domain.MemoryItem{
+		{
+			UID:      "mem_" + uuid.NewString()[:8],
+			SpaceUID: teamSpace.UID,
+			Scope:    domain.ScopeTeam,
+			Layer:    "TEAM_GLOBAL",
+			Category: "GUIDELINE",
+			Title:    "团队全局工程规范（TEAM_GLOBAL）",
+			Content:  "所有代码改动需在独立 Git Worktree 分支完成，保留清晰 Diff，优先补充单元测试并确保无敏感密钥写入仓库。",
+			Pinned:   true,
+		},
+		{
+			UID:      "mem_" + uuid.NewString()[:8],
+			SpaceUID: teamSpace.UID,
+			Scope:    domain.ScopeTeam,
+			Layer:    "TEAM_PROJECT",
+			Category: "ARCHITECTURE",
+			Title:    "FlowDeck 项目约束（TEAM_PROJECT）",
+			Content:  "Go 后端坚持 stdlib 优先与 race-free 并发安全，React 前端保持亮暗双主题与移动端适配。",
+			Pinned:   true,
+		},
+		{
+			UID:      "mem_" + uuid.NewString()[:8],
+			SpaceUID: personalSpace.UID,
+			Scope:    domain.ScopePersonal,
+			Layer:    "PERSONAL",
+			Category: "PREFERENCE",
+			Title:    "个人输出偏好（PERSONAL）",
+			Content:  "技术方案和代码审查摘要优先使用中文要点列表，明确列出涉及的文件路径与回滚方式。",
+			Pinned:   true,
+		},
+	}
+	for i := range memories {
+		if err := db.Create(&memories[i]).Error; err != nil {
+			return err
+		}
+	}
+
+	reqs := []domain.Requirement{
+		{
+			UID:           "req_" + uuid.NewString()[:8],
+			Code:          "FD-101",
+			SpaceUID:      teamSpace.UID,
+			Scope:         domain.ScopeTeam,
+			Title:         "实现 Git Worktree 可视化 Diff 审阅与行内批注回流",
+			Description:   "团队需求示例：编码阶段由开发者本机 Runner 执行，Diff 与摘要自动收敛回团队工作区；审批不通过时携带行内批注自动打回重做。",
+			Status:        "BACKLOG",
+			Priority:      "HIGH",
+			SourceType:    "MANUAL",
+			Assignee:      "developer",
+			ExecutionMode: "HYBRID",
+		},
+		{
+			UID:           "req_" + uuid.NewString()[:8],
+			Code:          "FD-102",
+			SpaceUID:      personalSpace.UID,
+			Scope:         domain.ScopePersonal,
+			Title:         "本地原型：测试 Ollama 本地模型做日志脱敏总结",
+			Description:   "个人实验示例：先在本地零审批跑通，验证有效后可一键 Promote 到团队空间共享。",
+			Status:        "BACKLOG",
+			Priority:      "MEDIUM",
+			SourceType:    "CLI",
+			Assignee:      "me",
+			ExecutionMode: "LOCAL",
+		},
+	}
+	for i := range reqs {
+		if err := db.Create(&reqs[i]).Error; err != nil {
+			return err
+		}
+	}
+	return ensureMVPDefaults(db)
+}
+
+// ensureMVPDefaults backfills M1/M2 defaults on existing SQLite databases.
+func ensureMVPDefaults(db *gorm.DB) error {
+	var cnt int64
+	db.Model(&domain.WorkflowTemplate{}).Where("uid = ?", "wft_mvp_3stage").Count(&cnt)
+	if cnt == 0 {
+		tpl := domain.WorkflowTemplate{
+			UID:         "wft_mvp_3stage",
+			SpaceUID:    "spc_team_default",
+			Scope:       domain.ScopeTeam,
+			Name:        "标准三阶段交付流（需求分析 → 编码实现 → Diff 审阅审批）",
+			Description: "M1 默认状态机：云端/内置助手做需求分析与方案拆解，本机 Runner 在独立 Worktree 编码并回传 Diff，最后进入行内批注与人工审批门禁。",
+			GraphJSON:   `{"nodes":[{"key":"analyze","name":"需求分析与方案拆解","type":"ai","role":"architect","artifactKind":"TECH_PLAN"},{"key":"implement","name":"本机 Worktree 编码实现","type":"ai","role":"local-coder","artifactKind":"SUMMARY","captureDiff":true},{"key":"approve","name":"Git Diff 审阅与人工审批","type":"human_gate","diffReview":true,"rejectTarget":"implement"}]}`,
+		}
+		if err := db.Create(&tpl).Error; err != nil {
+			return err
+		}
+	}
+
+	var userCnt int64
+	db.Model(&domain.User{}).Count(&userCnt)
+	if userCnt == 0 {
+		adminPwd := os.Getenv("FLOWDECK_ADMIN_PASSWORD")
+		if adminPwd == "" {
+			adminPwd = "flowdeck-admin"
+		}
+		users := []domain.User{
+			{
+				UID:          "usr_admin_default",
+				Username:     "admin",
+				DisplayName:  "Team Admin",
+				Email:        "admin@flowdeck.local",
+				PasswordHash: auth.HashPassword(adminPwd),
+				Role:         domain.RoleAdmin,
+				Active:       true,
+			},
+			{
+				UID:          "usr_dev_default",
+				Username:     "developer",
+				DisplayName:  "Core Developer",
+				Email:        "dev@flowdeck.local",
+				PasswordHash: auth.HashPassword("flowdeck-dev"),
+				Role:         domain.RoleMember,
+				Active:       true,
+			},
+			{
+				UID:          "usr_viewer_default",
+				Username:     "viewer",
+				DisplayName:  "Stakeholder Viewer",
+				Email:        "viewer@flowdeck.local",
+				PasswordHash: auth.HashPassword("flowdeck-viewer"),
+				Role:         domain.RoleViewer,
+				Active:       true,
+			},
+		}
+		for i := range users {
+			if err := db.Create(&users[i]).Error; err != nil {
+				return err
+			}
+		}
+	}
+	var mcpCnt int64
+	db.Model(&domain.MCPTool{}).Count(&mcpCnt)
+	if mcpCnt == 0 {
+		seedTool := domain.MCPTool{
+			UID:             "mcp_github_repo_info",
+			SpaceUID:        "spc_team_default",
+			Scope:           domain.ScopeTeam,
+			Name:            "github_repo_info",
+			Description:     "通过 GitHub REST API 查询指定仓库的元信息（示范零代码 HTTP→MCP 映射）",
+			Method:          "GET",
+			URLTemplate:     "https://api.github.com/repos/{{owner}}/{{repo}}",
+			HeadersJSON:     `{"Accept":"application/vnd.github+json","User-Agent":"FlowDeck-MCP"}`,
+			InputSchemaJSON: `{"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"}},"required":["owner","repo"]}`,
+			Enabled:         true,
+		}
+		if err := db.Create(&seedTool).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}

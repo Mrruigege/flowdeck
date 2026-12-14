@@ -1,0 +1,29 @@
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+
+# Go & Build
+dist/
+*.exe
+*.test
+*.out
+
+# Local Data & Secrets
+.env
+.env.local
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Node & Frontend
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+desktop/node_modules/
+
+# Tauri & Rust
+desktop/src-tauri/target/
+desktop/src-tauri/binaries/flowdeck-core-*
+!desktop/src-tauri/binaries/.gitkeep
