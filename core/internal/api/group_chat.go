@@ -67,6 +67,7 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 	var in struct {
 		ProjectUID       string            `json:"projectUid"`
 		SpaceUID         string            `json:"spaceUid"`
+		Scope            domain.Scope      `json:"scope"`
 		Title            string            `json:"title"`
 		Description      string            `json:"description"`
 		Priority         string            `json:"priority"`
@@ -105,6 +106,9 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 	}
 	if space.ID == 0 && strings.TrimSpace(in.SpaceUID) != "" {
 		_ = s.db.Where("uid = ?", in.SpaceUID).First(&space).Error
+	}
+	if space.ID == 0 && (in.Scope == domain.ScopePersonal || in.Scope == domain.ScopeTeam) {
+		_ = s.db.Where("scope = ?", in.Scope).First(&space).Error
 	}
 	if space.ID == 0 {
 		if err := s.db.Where("scope = ?", domain.ScopeTeam).First(&space).Error; err != nil {

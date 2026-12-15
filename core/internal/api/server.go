@@ -211,6 +211,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/capabilities/resolved", s.requireRole(domain.RoleViewer, s.handleResolvedCapabilities))
 	s.mux.HandleFunc("POST /api/v1/team/sync", s.requireRole(domain.RoleMember, s.handleSyncFromTeam))
 	s.mux.HandleFunc("POST /api/v1/team/checkout", s.requireRole(domain.RoleMember, s.handleCheckoutTeamTask))
+	s.mux.HandleFunc("POST /api/v1/local/import-from-team/template", s.requireRole(domain.RoleMember, s.handleImportTeamTemplateToLocal))
+	s.mux.HandleFunc("POST /api/v1/local/import-from-team/bot", s.requireRole(domain.RoleMember, s.handleImportTeamBotToLocal))
+	s.mux.HandleFunc("POST /api/v1/local/import-from-team/skill", s.requireRole(domain.RoleMember, s.handleImportTeamSkillToLocal))
+	s.mux.HandleFunc("POST /api/v1/local/import-from-team/mcp", s.requireRole(domain.RoleMember, s.handleImportTeamMCPToLocal))
 
 	s.mux.HandleFunc("GET /api/v1/analytics/overview", s.requireRole(domain.RoleViewer, s.handleAnalyticsOverview))
 }

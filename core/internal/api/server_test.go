@@ -631,3 +631,46 @@ func TestRequirementGroupChatAndNodeBotOverride(t *testing.T) {
 	}
 	srv.workflow.WaitIdle()
 }
+
+func TestImportTeamAssetsToLocalSpace(t *testing.T) {
+	db, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	srv := NewServer(cfg, db)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. Download Team WorkflowTemplate into local PERSONAL space
+	tplPayload := `{"originUid":"wft_team_std","name":"标准全流程研发","description":"PMO→Dev→QA","graphJson":"{\"nodes\":[{\"key\":\"dev\",\"name\":\"编码\",\"type\":\"ai\",\"role\":\"developer\"}]}"}`
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/local/import-from-team/template", strings.NewReader(tplPayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"scope":"PERSONAL"`) || !strings.Contains(w.Body.String(), `"originUid":"wft_team_std"`) {
+		t.Fatalf("import template failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 2. Download Team Bot config and rebind to local Codex CLI
+	botPayload := `{"originUid":"bot_team_dev","name":"后端研发专家","roleKey":"developer","executorKind":"builtin_api","provider":"anthropic","systemPrompt":"You are a Go expert.","bindLocalCli":"codex"}`
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/local/import-from-team/bot", strings.NewReader(botPayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"executorKind":"local_cli"`) || !strings.Contains(w.Body.String(), `"provider":"codex"`) || !strings.Contains(w.Body.String(), `"scope":"PERSONAL"`) {
+		t.Fatalf("import bot to codex failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. Download Team Skill & MCP into local PERSONAL space
+	skPayload := `{"code":"jenkins-cicd","name":"Jenkins CI/CD 规范","description":"构建部署标准","contentMd":"# Jenkins Spec"}`
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/local/import-from-team/skill", strings.NewReader(skPayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"scope":"PERSONAL"`) {
+		t.Fatalf("import skill failed: %d %s", w.Code, w.Body.String())
+	}
+
+	mcpPayload := `{"name":"jenkins_trigger_build","description":"触发 Jenkins 构建","method":"POST","urlTemplate":"http://jenkins/job/{{job}}/build"}`
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/local/import-from-team/mcp", strings.NewReader(mcpPayload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"scope":"PERSONAL"`) {
+		t.Fatalf("import mcp failed: %d %s", w.Code, w.Body.String())
+	}
+}

@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, BookOpen, Bot, Plug, Sparkles, Workflow } from 'lucide-react';
+import { ArrowRight, BookOpen, Bot, Download, Plug, Sparkles, Workflow } from 'lucide-react';
 import type { BotAgent, MemoryItem } from '../types';
 import { MarketplaceView } from './MarketplaceView';
 import { McpCenterView } from './McpCenterView';
@@ -8,6 +8,7 @@ import { SkillsCenterView } from './SkillsCenterView';
 export type CapabilitySubTab = 'bots' | 'skills' | 'mcp' | 'memories';
 
 interface AiCapabilitiesHubProps {
+  activeScope: 'PERSONAL' | 'TEAM';
   activeTab: CapabilitySubTab;
   onChangeTab: (t: CapabilitySubTab) => void;
   bots: BotAgent[];
@@ -15,9 +16,11 @@ interface AiCapabilitiesHubProps {
   canWrite: boolean;
   onDataChanged: () => void;
   onGoPipelines: () => void;
+  onPullFromTeam?: (tab: 'bots' | 'skills' | 'mcp') => void;
 }
 
 export function AiCapabilitiesHub({
+  activeScope,
   activeTab,
   onChangeTab,
   bots,
@@ -25,6 +28,7 @@ export function AiCapabilitiesHub({
   canWrite,
   onDataChanged,
   onGoPipelines,
+  onPullFromTeam,
 }: AiCapabilitiesHubProps) {
   return (
     <div className="hub-shell">
@@ -71,6 +75,15 @@ export function AiCapabilitiesHub({
           <span className="muted">+</span>
           <span className="pill">记忆</span>
           <ArrowRight size={12} className="muted" />
+          {onPullFromTeam && (
+            <button
+              type="button"
+              className="btn btn-ink btn-xs"
+              onClick={() => onPullFromTeam(activeTab === 'memories' ? 'bots' : activeTab)}
+            >
+              <Download size={11} /> {activeScope === 'PERSONAL' ? '从团队下载到本地' : '下载资产到本地'}
+            </button>
+          )}
           <button type="button" className="btn btn-xs" onClick={onGoPipelines}>
             <Workflow size={11} /> 去流程模板挂载
           </button>
@@ -80,7 +93,7 @@ export function AiCapabilitiesHub({
       {/* Embedded active sub-module without nested scrollbars */}
       <div className="hub-body">
         {activeTab === 'bots' && (
-          <MarketplaceView section="bots" bots={bots} memories={memories} canWrite={canWrite} onDataChanged={onDataChanged} />
+          <MarketplaceView section="bots" activeScope={activeScope} bots={bots} memories={memories} canWrite={canWrite} onDataChanged={onDataChanged} />
         )}
         {activeTab === 'skills' && (
           <SkillsCenterView bots={bots} canWrite={canWrite} onDataChanged={onDataChanged} />
@@ -89,7 +102,7 @@ export function AiCapabilitiesHub({
           <McpCenterView canWrite={canWrite} onDataChanged={onDataChanged} />
         )}
         {activeTab === 'memories' && (
-          <MarketplaceView section="memories" bots={bots} memories={memories} canWrite={canWrite} onDataChanged={onDataChanged} />
+          <MarketplaceView section="memories" activeScope={activeScope} bots={bots} memories={memories} canWrite={canWrite} onDataChanged={onDataChanged} />
         )}
       </div>
     </div>

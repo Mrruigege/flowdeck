@@ -23,13 +23,14 @@ import type {
 
 interface MarketplaceViewProps {
   section: 'bots' | 'memories' | 'packs_channels';
+  activeScope?: 'PERSONAL' | 'TEAM';
   bots: BotAgent[];
   memories: MemoryItem[];
   canWrite: boolean;
   onDataChanged: () => void;
 }
 
-export function MarketplaceView({ section, bots, memories, canWrite, onDataChanged }: MarketplaceViewProps) {
+export function MarketplaceView({ section, activeScope = 'TEAM', bots, memories, canWrite, onDataChanged }: MarketplaceViewProps) {
   const [skills, setSkills] = useState<SkillDefinition[]>([]);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
@@ -39,8 +40,10 @@ export function MarketplaceView({ section, bots, memories, canWrite, onDataChang
   const botModalRef = useRef<HTMLDialogElement | null>(null);
   const [botName, setBotName] = useState('');
   const [botRoleKey, setBotRoleKey] = useState('local-coder');
-  const [botKind, setBotKind] = useState<BotAgent['executorKind']>('builtin_api');
-  const [botProvider, setBotProvider] = useState('openai');
+  const [botKind, setBotKind] = useState<BotAgent['executorKind']>(
+    activeScope === 'PERSONAL' ? 'local_cli' : 'builtin_api',
+  );
+  const [botProvider, setBotProvider] = useState(activeScope === 'PERSONAL' ? 'claude' : 'openai');
   const [botModel, setBotModel] = useState('gpt-4o-mini');
   const [botApiKeyEnv, setBotApiKeyEnv] = useState('OPENAI_API_KEY');
   const [botDesc, setBotDesc] = useState('');
@@ -91,7 +94,7 @@ export function MarketplaceView({ section, bots, memories, canWrite, onDataChang
       await fetchAPI('/api/v1/bots', {
         method: 'POST',
         body: JSON.stringify({
-          scope: 'TEAM',
+          scope: activeScope,
           name: botName.trim(),
           roleKey: botRoleKey.trim(),
           description: botDesc.trim(),

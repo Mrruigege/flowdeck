@@ -6,6 +6,7 @@ import { executorMeta, flattenAINodes, parseTemplateGraph, resolveBotForNode } f
 
 interface LaunchGroupModalProps {
   open: boolean;
+  activeScope?: 'PERSONAL' | 'TEAM';
   defaultProjectUid?: string;
   projects: Project[];
   templates: WorkflowTemplate[];
@@ -16,6 +17,7 @@ interface LaunchGroupModalProps {
 
 export function LaunchGroupModal({
   open,
+  activeScope = 'TEAM',
   defaultProjectUid,
   projects,
   templates,
@@ -101,6 +103,7 @@ export function LaunchGroupModal({
         {
           method: 'POST',
           body: JSON.stringify({
+            scope: activeScope,
             projectUid,
             title: title.trim(),
             description: description.trim(),

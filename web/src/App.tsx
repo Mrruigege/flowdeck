@@ -41,6 +41,7 @@ import { LaunchGroupModal } from './components/LaunchGroupModal';
 import { LocalWorkbench } from './components/LocalWorkbench';
 import { PipelinesView } from './components/PipelinesView';
 import { ProjectsManageModal } from './components/ProjectsManageModal';
+import { PullFromTeamModal, type PullTab } from './components/PullFromTeamModal';
 import { RequirementGroupRoom } from './components/RequirementGroupRoom';
 import { WorkspaceSettingsView } from './components/WorkspaceSettingsView';
 import type {
@@ -147,6 +148,8 @@ export function App() {
   const [launchModalOpen, setLaunchModalOpen] = useState(false);
   const [launchDefaultProjUid, setLaunchDefaultProjUid] = useState<string | undefined>(undefined);
   const [projectsModalOpen, setProjectsModalOpen] = useState(false);
+  const [pullModalOpen, setPullModalOpen] = useState(false);
+  const [pullInitialTab, setPullInitialTab] = useState<PullTab>('templates');
 
   // Team Connect / Login Dialog
   const teamDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -154,7 +157,6 @@ export function App() {
   const [teamUrl, setTeamUrl] = useState(() => remoteProfile?.serverUrl || 'http://127.0.0.1:18421');
   const [teamUsername, setTeamUsername] = useState(() => remoteProfile?.username || 'admin');
   const [teamPassword, setTeamPassword] = useState('flowdeck-admin');
-  const [autoRegisterRunner, setAutoRegisterRunner] = useState(true);
   const [connecting, setConnecting] = useState(false);
 
   useEffect(() => {
@@ -328,22 +330,9 @@ export function App() {
       saveRemoteProfile(prof);
       setRemoteProfile(prof);
 
-      if (coreMode !== 'server') {
-        fetchLocalAPI('/api/v1/team/sync', {
-          method: 'POST',
-          body: JSON.stringify({ serverUrl: prof.serverUrl, token: prof.token }),
-        }).catch(() => {});
-
-        if (autoRegisterRunner) {
-          fetchLocalAPI<RemoteBridgeStatus>('/api/v1/remote/connect', {
-            method: 'POST',
-            body: JSON.stringify({ serverUrl: prof.serverUrl, token: prof.token, tags: ['local', 'desktop'] }),
-          })
-            .then((st) => setBridgeStatus(st))
-            .catch(() => {});
-        }
-      }
-
+      // Personal Local Space and Team Cloud Space stay strictly decoupled:
+      // we do NOT auto-merge team data into local SQLite. Users explicitly download
+      // desired templates, bots, skills, or MCP tools via PullFromTeamModal.
       teamDialogRef.current?.close();
       setWorkspaceMode('team');
       setActiveView('home');
@@ -423,6 +412,14 @@ export function App() {
     setLaunchDefaultProjUid(projUid || scopedProjects[0]?.uid);
     setLaunchModalOpen(true);
   };
+
+  const openPullFromTeam = (initial: PullTab = 'templates') => {
+    setPullInitialTab(initial);
+    setPullModalOpen(true);
+  };
+
+  const activeScope: 'PERSONAL' | 'TEAM' = isTeam ? 'TEAM' : 'PERSONAL';
+  const canPullToLocal = coreMode !== 'server';
 
   // Dedicated Login Gate when browsing a remote --mode=server directly without token
   if (authRequired) {
@@ -830,6 +827,7 @@ export function App() {
               }}
               onManageProjects={() => setProjectsModalOpen(true)}
               onConnectTeam={() => teamDialogRef.current?.showModal()}
+              onPullFromTeam={canPullToLocal ? () => openPullFromTeam('templates') : undefined}
             />
           )}
 
@@ -888,11 +886,34 @@ export function App() {
           )}
 
           {activeView === 'pipelines' && (
-            <PipelinesView templates={templates} bots={bots} canWrite={isMaintainer} onChanged={() => loadAll()} />
+            <PipelinesView
+              activeScope={activeScope}
+              templates={templates}
+              bots={bots}
+              canWrite={isMaintainer}
+              onChanged={() => loadAll()}
+              onPullFromTeam={!isTeam && canPullToLocal ? () => openPullFromTeam('templates') : undefined}
+              onDownloadToLocal={
+                isTeam && canPullToLocal
+                  ? async (tpl) => {
+                      await fetchLocalAPI('/api/v1/local/import-from-team/template', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          originUid: tpl.uid,
+                          name: tpl.name,
+                          description: tpl.description,
+                          graphJson: tpl.graphJson,
+                        }),
+                      });
+                    }
+                  : undefined
+              }
+            />
           )}
 
           {activeView === 'capabilities' && (
             <AiCapabilitiesHub
+              activeScope={activeScope}
               activeTab={capSubTab}
               onChangeTab={setCapSubTab}
               bots={bots}
@@ -900,6 +921,7 @@ export function App() {
               canWrite={isMaintainer}
               onDataChanged={() => loadAll()}
               onGoPipelines={() => setActiveView('pipelines')}
+              onPullFromTeam={canPullToLocal ? (t) => openPullFromTeam(t) : undefined}
             />
           )}
 
@@ -962,6 +984,7 @@ export function App() {
       {/* Launch Requirement Group Modal */}
       <LaunchGroupModal
         open={launchModalOpen}
+        activeScope={activeScope}
         defaultProjectUid={launchDefaultProjUid}
         projects={scopedProjects}
         templates={templates}
@@ -971,6 +994,23 @@ export function App() {
           setSelectedReqUid(req.uid);
           setActiveView('group_room');
           loadAll();
+        }}
+      />
+
+      {/* Download Team Templates / Bots (bind to Claude or Codex) / Skills / MCP into Local Space */}
+      <PullFromTeamModal
+        open={pullModalOpen}
+        initialTab={pullInitialTab}
+        remoteProfile={remoteProfile}
+        onClose={() => setPullModalOpen(false)}
+        onConnectTeam={() => teamDialogRef.current?.showModal()}
+        onImported={() => {
+          if (!isTeam) loadAll('personal', remoteProfile);
+        }}
+        onOpenLocalPipelines={() => {
+          setWorkspaceMode('personal');
+          setActiveView('pipelines');
+          loadAll('personal', remoteProfile);
         }}
       />
 
@@ -993,7 +1033,7 @@ export function App() {
         <form className="dialog-body" onSubmit={handleConnectTeam}>
           <h3>连接团队空间（MySQL 团队服务端）</h3>
           <p className="muted" style={{ margin: 0 }}>
-            登录成功后将自动切入「团队空间」，查看团队 MySQL 中的项目、需求群聊与共享 AI 资产；随时可在左上角切回「个人本地空间」。
+            团队空间与个人本地空间完全独立：你可以在团队空间直接用云端资源创建并运行团队需求，也可以随时把团队的流程模板、Bot 配置（可绑定到本机 Claude / Codex）、Skills 和 MCP 下载到本地独立开发。
           </p>
           <p className="muted mono" style={{ margin: 0, fontSize: 11 }}>
             测试账号：admin / flowdeck-admin · developer / flowdeck-dev · viewer / flowdeck-viewer
@@ -1014,12 +1054,6 @@ export function App() {
               <input className="input" type="password" value={teamPassword} onChange={(e) => setTeamPassword(e.target.value)} required />
             </label>
           </div>
-          {coreMode !== 'server' && (
-            <label className="checkbox-inline">
-              <input type="checkbox" checked={autoRegisterRunner} onChange={(e) => setAutoRegisterRunner(e.target.checked)} />
-              <span>同时将本机注册为个人 Local Runner（供流程节点挂载本地机器人时执行）</span>
-            </label>
-          )}
           <div className="dialog-foot">
             <button type="button" className="btn" onClick={() => teamDialogRef.current?.close()}>取消</button>
             <button type="submit" className="btn btn-ink" disabled={connecting}>

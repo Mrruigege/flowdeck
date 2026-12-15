@@ -7,6 +7,7 @@ import {
   Clock,
   Cloud,
   Database,
+  Download,
   FolderGit2,
   GitBranch,
   Laptop,
@@ -39,6 +40,7 @@ interface HomeOverviewProps {
   onOpenCapabilities: (subTab?: 'bots' | 'skills' | 'mcp' | 'memories') => void;
   onManageProjects: () => void;
   onConnectTeam: () => void;
+  onPullFromTeam?: () => void;
 }
 
 export function HomeOverview({
@@ -59,6 +61,7 @@ export function HomeOverview({
   onOpenCapabilities,
   onManageProjects,
   onConnectTeam,
+  onPullFromTeam,
 }: HomeOverviewProps) {
   const [guideDismissed, setGuideDismissed] = useState<boolean>(() => {
     try {
@@ -126,6 +129,11 @@ export function HomeOverview({
           )}
         </div>
         <div className="ws-topbar-right">
+          {!isTeam && onPullFromTeam && (
+            <button type="button" className="btn btn-xs" onClick={onPullFromTeam}>
+              <Download size={12} /> 从团队下载模板 / Bot / MCP
+            </button>
+          )}
           {!isTeam && coreMode !== 'server' && (
             <button type="button" className="btn btn-xs" onClick={onOpenLocalWorktree}>
               <Laptop size={12} /> 打开本地 Worktree
