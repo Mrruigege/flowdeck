@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -97,10 +98,25 @@ func (s *WorkflowService) ListGroupMessages(reqUID string) ([]domain.Requirement
 	return list, nil
 }
 
-// PostGroupMessage persists a user message in the requirement group chat and, when a bot is @mentioned
-// (either via MentionBotUID or `@roleKey` / `@botName` in the text), synchronously invokes that bot
-// with full Project rules, Requirement context, and recent group conversation history.
+// PostGroupMessage persists a user message in the requirement group chat and, when a bot is @mentioned,
+// invokes that bot synchronously (kept for non-streaming callers/tests).
 func (s *WorkflowService) PostGroupMessage(ctx context.Context, in PostGroupMessageInput) (*PostGroupMessageResult, error) {
+	return s.PostGroupMessageStream(ctx, in, nil)
+}
+
+// PostGroupMessageStream persists a user message and streams real-time agent status, thinking,
+// tool/MCP invocations, and text deltas through onEvent before persisting the structured Agent card.
+func (s *WorkflowService) PostGroupMessageStream(
+	ctx context.Context,
+	in PostGroupMessageInput,
+	onEvent func(eventType string, payload any),
+) (*PostGroupMessageResult, error) {
+	emit := func(eventType string, payload any) {
+		if onEvent != nil {
+			onEvent(eventType, payload)
+		}
+	}
+
 	content := strings.TrimSpace(in.Content)
 	if content == "" {
 		return nil, fmt.Errorf("message content is required")
@@ -132,18 +148,26 @@ func (s *WorkflowService) PostGroupMessage(ctx context.Context, in PostGroupMess
 	if err != nil {
 		return nil, err
 	}
+	emit("user_message", userMsg)
 
 	res := &PostGroupMessageResult{UserMessage: *userMsg}
 	if targetBot == nil {
+		emit("done", res)
 		return res, nil
 	}
+
+	emit("agent_start", map[string]any{
+		"botUid":       targetBot.UID,
+		"botName":      targetBot.Name,
+		"roleKey":      targetBot.RoleKey,
+		"executorKind": string(targetBot.ExecutorKind),
+		"provider":     targetBot.Provider,
+		"model":        targetBot.Model,
+	})
 
 	// Build rich group-aware prompt for the mentioned BotAgent.
 	prompt := s.buildGroupMentionPrompt(&req, &latestRun, targetBot, content)
 	useDryRun := in.DryRun
-	if !in.DryRun && latestRun.ID != 0 {
-		useDryRun = latestRun.DryRun
-	}
 	execImpl, resolveErr := s.registry.Resolve(targetBot.ExecutorKind, useDryRun)
 	if resolveErr != nil {
 		agentMsg, _ := s.AppendGroupMessage(GroupMessageInput{
@@ -159,6 +183,7 @@ func (s *WorkflowService) PostGroupMessage(ctx context.Context, in PostGroupMess
 			Meta:           map[string]any{"status": "FAILED"},
 		})
 		res.AgentMessage = agentMsg
+		emit("done", res)
 		return res, nil
 	}
 
@@ -169,29 +194,63 @@ func (s *WorkflowService) PostGroupMessage(ctx context.Context, in PostGroupMess
 		env["FLOWDECK_TARGET_RUNNER_TAG"] = targetBot.RunnerTag
 	}
 	workDir := fallback(latestRun.WorktreePath, fallback(latestRun.RepoPath, req.RepoPath))
+
+	mcpConfigPath := s.writeBotMCPConfig(targetBot)
+	if mcpConfigPath != "" {
+		defer os.Remove(mcpConfigPath)
+	}
+
 	execReq := executor.ExecutionRequest{
-		RunUID:       latestRun.UID,
-		NodeKey:      "group_mention",
-		NodeName:     "群聊 @对话 — " + targetBot.Name,
-		Prompt:       prompt,
-		SystemPrompt: composeBotSystemPrompt(s.db, targetBot),
-		WorkDir:      workDir,
-		Provider:     targetBot.Provider,
-		Model:        targetBot.Model,
-		BaseURL:      targetBot.BaseURL,
-		APIKeyEnv:    targetBot.APIKeyEnv,
-		DryRun:       useDryRun,
-		Attempt:      1,
-		Env:          env,
+		RunUID:        latestRun.UID,
+		NodeKey:       "group_mention",
+		NodeName:      "群聊 @对话 — " + targetBot.Name,
+		Prompt:        prompt,
+		SystemPrompt:  composeBotSystemPrompt(s.db, targetBot),
+		WorkDir:       workDir,
+		Provider:      targetBot.Provider,
+		Model:         targetBot.Model,
+		BaseURL:       targetBot.BaseURL,
+		APIKeyEnv:     targetBot.APIKeyEnv,
+		MCPConfigPath: mcpConfigPath,
+		DryRun:        useDryRun,
+		Attempt:       1,
+		Env:           env,
 	}
 
 	var textBuf strings.Builder
 	var promptTokens, completionTokens int
+	trace := NewTraceCollector()
 	start := time.Now()
 	execErr := execImpl.Execute(ctx, execReq, func(ev executor.StreamEvent) {
+		trace.Observe(ev)
 		switch ev.Type {
 		case "text":
 			textBuf.WriteString(ev.Content)
+			emit("text", map[string]any{"delta": ev.Content})
+		case "thinking":
+			if !strings.HasPrefix(ev.Content, "[stderr]") {
+				emit("thinking", map[string]any{"delta": ev.Content})
+			}
+		case "tool_call":
+			if internal, ok := ev.Meta["internal"].(bool); ok && internal {
+				return
+			}
+			emit("tool_call", map[string]any{
+				"id":      ev.Meta["id"],
+				"kind":    ev.Meta["kind"],
+				"server":  ev.Meta["server"],
+				"name":    ev.Meta["tool"],
+				"summary": ev.Meta["summary"],
+				"status":  ev.Meta["status"],
+				"content": ev.Content,
+			})
+		case "tool_result":
+			emit("tool_result", map[string]any{
+				"id":      ev.Meta["id"],
+				"status":  ev.Meta["status"],
+				"isError": ev.Meta["isError"],
+				"output":  ev.Content,
+			})
 		case "usage":
 			if pt, ok := ev.Meta["promptTokens"].(int); ok {
 				promptTokens = pt
@@ -199,9 +258,14 @@ func (s *WorkflowService) PostGroupMessage(ctx context.Context, in PostGroupMess
 			if ct, ok := ev.Meta["completionTokens"].(int); ok {
 				completionTokens = ct
 			}
+			emit("usage", map[string]any{
+				"promptTokens":     promptTokens,
+				"completionTokens": completionTokens,
+			})
 		}
 	})
 	durMs := time.Since(start).Milliseconds()
+	toolSteps, thinkingText := trace.Finalize(execErr != nil)
 
 	replyText := strings.TrimSpace(textBuf.String())
 	status := "DONE"
@@ -234,12 +298,15 @@ func (s *WorkflowService) PostGroupMessage(ctx context.Context, in PostGroupMess
 			"completionTokens": completionTokens,
 			"model":            targetBot.Model,
 			"provider":         targetBot.Provider,
+			"toolSteps":        toolSteps,
+			"thinking":         thinkingText,
 		},
 	})
 	if err != nil {
 		return res, err
 	}
 	res.AgentMessage = agentMsg
+	emit("done", res)
 	return res, nil
 }
 

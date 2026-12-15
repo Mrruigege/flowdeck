@@ -1445,40 +1445,136 @@ html, body, #root {
 }
 
 .vnode-conn {
-  height: 32px;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   position: relative;
+  padding: 0;
+  flex-shrink: 0;
 }
 
-.vnode-conn::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
+.vnode-conn-stem {
   width: 1.5px;
+  height: 14px;
   background: var(--border-strong);
+}
+
+.vnode-conn-arrow {
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-top: 6px solid var(--text-muted);
+  margin-top: -1px;
+}
+
+.vnode-insert-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .vnode-insert-btn {
   position: relative;
-  z-index: 1;
-  width: 22px;
-  height: 22px;
+  z-index: 2;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   border: 1px solid var(--border-strong);
   background: var(--surface);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   display: grid;
   place-items: center;
   cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, transform 120ms ease;
 }
 
-.vnode-insert-btn:hover {
+.vnode-insert-btn:hover,
+.vnode-insert-btn.active {
   background: var(--ink-bg);
   color: var(--ink-text);
   border-color: var(--ink-bg);
+  transform: scale(1.06);
+}
+
+.vnode-insert-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 268px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  z-index: 40;
+}
+
+.vnode-insert-popover-head {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 3px;
+}
+
+.vnode-insert-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vnode-insert-opt:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+
+.vnode-insert-opt svg {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.vnode-insert-opt div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.vnode-insert-opt strong {
+  font-size: 12px;
+}
+
+.vnode-insert-opt span {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.gate-sticky-bar {
+  padding: 9px 16px;
+  border-bottom: 1px solid color-mix(in srgb, var(--amber) 42%, var(--border));
+  background: color-mix(in srgb, var(--amber-soft) 90%, var(--surface));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 /* DevFlow-grade Two-Zone MCP Tool Editor */
@@ -2008,6 +2104,7 @@ html, body, #root {
    ============================================================ */
 
 .group-room-shell {
+  position: relative;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -2383,12 +2480,13 @@ html, body, #root {
 
 /* Bottom Group Composer */
 .group-composer {
+  position: relative;
   border-top: 1px solid var(--border);
   background: var(--surface);
-  padding: 8px 16px 10px;
+  padding: 10px 18px 12px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -3237,13 +3335,25 @@ html, body, #root {
 }
 
 .project-left-pane {
-  width: 256px;
+  width: 224px;
   flex-shrink: 0;
   border-right: 1px solid var(--border);
   background: var(--sidebar-bg);
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+
+.project-left-mini {
+  width: 44px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border);
+  background: var(--sidebar-bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 10px 0;
+  gap: 6px;
 }
 
 .project-pane-head {
@@ -3354,4 +3464,1028 @@ html, body, #root {
   .project-left-pane {
     width: 210px;
   }
+}
+
+/* ============================================================
+   Card Header/Footer Fix, Filter Bars, MCP Servers & Bot Chat
+   ============================================================ */
+
+.catalog-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.catalog-card-foot {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.catalog-card.is-dimmed {
+  opacity: 0.62;
+}
+
+.catalog-card.is-dimmed:hover {
+  opacity: 0.92;
+}
+
+/* Left-aligned Filter Bar (fixes space-between stretching on Memories / MCP) */
+.ws-filterbar {
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.ws-filterbar-left {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ws-filterbar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+/* Bot Card Polish */
+.bot-card {
+  gap: 11px;
+}
+
+.bot-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Bot Real-time Multi-turn Test Chat */
+.bot-test-thread {
+  flex: 1;
+  min-height: 220px;
+  max-height: 400px;
+  overflow-y: auto;
+  padding: 14px 18px;
+  background: var(--code-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bot-test-bubble {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 92%;
+}
+
+.bot-test-bubble.is-user {
+  align-self: flex-end;
+  background: var(--surface-active);
+  border-color: var(--border-strong);
+}
+
+.bot-test-bubble.is-bot {
+  align-self: flex-start;
+  width: min(92%, 640px);
+}
+
+.bot-test-bubble.is-error {
+  align-self: flex-start;
+  width: min(92%, 640px);
+  border-color: color-mix(in srgb, var(--red) 50%, var(--border));
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.bot-test-bubble-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+}
+
+.bot-test-composer {
+  padding: 12px 18px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Memories Structured Grid & Cards */
+.memory-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+
+.memory-card {
+  gap: 9px;
+  padding: 14px 16px;
+}
+
+.memory-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Standard MCP Servers Panel */
+.code-preview-line {
+  display: block;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-server-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(250px, 0.9fr) minmax(340px, 1.45fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.mcp-tool-list-item {
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.mcp-tool-list-item:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.mcp-tool-list-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+@media (max-width: 900px) {
+  .mcp-server-detail-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ============================================================
+   Clean Group Room Header, Overlay Drawer, @ Mention & Launch Modal
+   ============================================================ */
+
+.group-room-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.progress-summary-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.progress-summary-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* Floating slide-over drawer so opening Progress / Diff / Terminal NEVER crushes chat */
+.group-drawer-overlay {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(440px, 78%);
+  z-index: 25;
+  border-left: 1px solid var(--border-strong);
+  background: var(--sidebar-bg);
+  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.34);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  transition: width 160ms ease;
+}
+
+.group-drawer-overlay.is-wide {
+  width: min(820px, 86%);
+}
+
+.gmsg-user-mention-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-bottom: 3px;
+}
+
+.mention-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.mention-popup {
+  position: absolute;
+  left: 18px;
+  bottom: calc(100% + 6px);
+  width: 280px;
+  max-height: 240px;
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 30;
+}
+
+.mention-popup-head {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+
+.mention-popup-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mention-popup-item:hover,
+.mention-popup-item.active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* Simplified Launch Requirement Modal */
+.launch-repo-badge {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.launch-template-card {
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.launch-flow-preview {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.launch-flow-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.launch-flow-step.is-human_gate {
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--border));
+}
+
+.launch-step-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--surface-active);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.launch-step-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.launch-step-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* ============================================================
+   cc-connect / Feishu-style Streaming Agent Card & Markdown
+   ============================================================ */
+
+.cc-card {
+  width: 100%;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.cc-card.is-live {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.cc-card.is-error {
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+}
+
+.cc-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 13px;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.cc-card.is-compact .cc-card-head {
+  padding: 7px 11px;
+}
+
+.cc-card-head-left,
+.cc-card-head-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cc-card-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cc-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-secondary);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-status-pill.is-green {
+  color: var(--green);
+  background: var(--green-soft);
+  border-color: color-mix(in srgb, var(--green) 35%, transparent);
+}
+
+.cc-status-pill.is-cyan {
+  color: var(--cyan);
+  background: var(--cyan-soft);
+  border-color: color-mix(in srgb, var(--cyan) 35%, transparent);
+}
+
+.cc-status-pill.is-violet {
+  color: var(--violet);
+  background: var(--violet-soft);
+  border-color: color-mix(in srgb, var(--violet) 38%, transparent);
+}
+
+.cc-status-pill.is-amber {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 38%, transparent);
+}
+
+.cc-status-pill.is-red {
+  color: var(--red);
+  background: var(--red-soft);
+  border-color: color-mix(in srgb, var(--red) 40%, transparent);
+}
+
+/* Collapsible Execution Trace Panel (MCP / Tools / Thinking) */
+.cc-trace-box {
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--code-bg) 85%, var(--surface));
+}
+
+.cc-trace-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 13px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.cc-trace-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.cc-trace-label {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cc-mini-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.cc-mini-tag.is-mcp {
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+
+.cc-mini-tag.is-tool {
+  background: var(--cyan-soft);
+  color: var(--cyan);
+}
+
+.cc-trace-body {
+  padding: 0 13px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cc-trace-thinking {
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.cc-trace-thinking-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cc-trace-thinking-text {
+  padding: 6px 9px 8px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+.cc-group-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.cc-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+}
+
+.cc-group-chip.is-mcp {
+  border-color: color-mix(in srgb, var(--violet) 38%, var(--border));
+  color: var(--violet);
+  background: var(--violet-soft);
+}
+
+.cc-group-chip.is-tool {
+  border-color: color-mix(in srgb, var(--cyan) 32%, var(--border));
+  color: var(--cyan);
+  background: var(--cyan-soft);
+}
+
+.cc-group-cnt {
+  font-weight: 700;
+  opacity: 0.9;
+}
+
+.cc-more-steps-btn {
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.cc-more-steps-btn:hover {
+  background: var(--surface-hover);
+}
+
+.cc-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cc-step-list.is-scrollable {
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.cc-step-item {
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.cc-step-item.is-mcp {
+  border-left: 2.5px solid var(--violet);
+}
+
+.cc-step-item.is-tool {
+  border-left: 2.5px solid var(--cyan);
+}
+
+.cc-step-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.cc-step-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.cc-step-badge.is-mcp {
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+
+.cc-step-badge.is-tool {
+  background: var(--cyan-soft);
+  color: var(--cyan);
+}
+
+.cc-step-name {
+  font-weight: 600;
+  color: var(--text);
+  flex-shrink: 0;
+  font-size: 11.5px;
+}
+
+.cc-step-summary {
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.cc-step-state {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.cc-step-output {
+  margin: 0;
+  padding: 7px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--code-bg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+/* AI Spoken Reply Body + Auto-Fold for Long Messages */
+.cc-card-body {
+  position: relative;
+  padding: 12px 14px;
+}
+
+.cc-card.is-compact .cc-card-body {
+  padding: 10px 12px;
+}
+
+.cc-card-body.is-clamped {
+  max-height: 300px;
+  overflow: hidden;
+}
+
+.cc-body-fade {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 58px;
+  background: linear-gradient(to bottom, transparent, var(--surface) 88%);
+  pointer-events: none;
+}
+
+.cc-expand-btn {
+  border: 0;
+  border-top: 1px dashed var(--border);
+  background: var(--surface);
+  color: var(--accent);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 6px 12px;
+  cursor: pointer;
+  text-align: center;
+}
+
+.cc-expand-btn:hover {
+  background: var(--surface-hover);
+}
+
+.cc-card-placeholder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 2px 0;
+}
+
+.cc-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 13px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-elevated) 55%, var(--surface));
+}
+
+.cc-card-metrics {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Lightweight Markdown Typography inside Agent Card */
+.md-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.62;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.md-para {
+  margin: 0;
+}
+
+.md-heading {
+  font-weight: 650;
+  color: var(--text);
+  margin-top: 4px;
+}
+
+.md-heading.is-h1 { font-size: 15px; }
+.md-heading.is-h2 { font-size: 14px; }
+.md-heading.is-h3,
+.md-heading.is-h4 { font-size: 13px; }
+
+.md-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.md-inline-code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  color: var(--accent);
+}
+
+.md-codeblock {
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  overflow: hidden;
+}
+
+.md-codeblock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  background: var(--sidebar-bg);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.md-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+
+.md-copy-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.md-codeblock-pre {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  color: var(--text);
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 14px;
+  background: var(--accent);
+  border-radius: 2px;
+  vertical-align: -2px;
+  margin-left: 2px;
+  animation: blinkCursor 0.9s steps(2, start) infinite;
+}
+
+@keyframes blinkCursor {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+/* Pipeline Editor Top Bar + Stage Prompt Preview */
+.pipeline-editor-topbar {
+  gap: 12px;
+}
+
+.pipeline-title-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  min-width: 0;
+  max-width: 420px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.pipeline-title-trigger .ws-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pipeline-title-trigger:hover,
+.pipeline-title-trigger.active {
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+
+.vnode-prompt-preview {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-top: 2px;
+}
+
+/* Scalable Grouped MCP Equipment Picker in Bot Config Modal */
+.equip-picker-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.equip-group-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.equip-group-row:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.equip-group-row.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: var(--accent-soft);
+}
+
+.equip-group-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+  transition: border-color 120ms ease;
+}
+
+.equip-group-card.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.equip-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+}
+
+.equip-group-card.active .equip-group-head {
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+}
+
+.equip-group-children {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px 10px 30px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
 }

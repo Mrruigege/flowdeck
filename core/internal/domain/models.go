@@ -105,11 +105,12 @@ type BotAgent struct {
 	Model        string       `gorm:"size:128" json:"model"`
 	BaseURL      string       `gorm:"size:255" json:"baseUrl,omitempty"`
 	APIKeyEnv    string       `gorm:"size:64" json:"apiKeyEnv,omitempty"`
-	SystemPrompt   string       `gorm:"type:text" json:"systemPrompt"`
-	RunnerTag      string       `gorm:"size:64" json:"runnerTag,omitempty"`
-	SkillUIDsCSV   string       `gorm:"size:512" json:"skillUidsCsv,omitempty"`
-	MCPToolUIDsCSV string       `gorm:"size:512" json:"mcpToolUidsCsv,omitempty"`
-	Enabled        bool         `gorm:"default:true;not null" json:"enabled"`
+	SystemPrompt     string       `gorm:"type:text" json:"systemPrompt"`
+	RunnerTag        string       `gorm:"size:64" json:"runnerTag,omitempty"`
+	SkillUIDsCSV     string       `gorm:"size:512" json:"skillUidsCsv,omitempty"`
+	MCPServerUIDsCSV string       `gorm:"size:512" json:"mcpServerUidsCsv,omitempty"`
+	MCPToolUIDsCSV   string       `gorm:"size:512" json:"mcpToolUidsCsv,omitempty"`
+	Enabled          bool         `gorm:"default:true;not null" json:"enabled"`
 	CreatedAt    time.Time    `json:"createdAt"`
 	UpdatedAt    time.Time    `json:"updatedAt"`
 }
@@ -139,9 +140,10 @@ type WorkflowRun struct {
 	Status         string     `gorm:"size:32;default:RUNNING;not null" json:"status"` // RUNNING | WAITING_APPROVAL | APPROVED | REJECTED | FAILED | CANCELLED
 	CurrentNodeKey string     `gorm:"size:64" json:"currentNodeKey"`
 	RepoPath       string     `gorm:"size:512" json:"repoPath,omitempty"`
-	WorktreePath   string     `gorm:"size:512" json:"worktreePath,omitempty"`
+	WorktreePath         string     `gorm:"size:512" json:"worktreePath,omitempty"`
 	BranchName           string     `gorm:"size:128" json:"branchName,omitempty"`
 	BaseCommit           string     `gorm:"size:64" json:"baseCommit,omitempty"`
+	MergedCommit         string     `gorm:"size:64" json:"mergedCommit,omitempty"`
 	NodeBotOverridesJSON string     `gorm:"type:text" json:"nodeBotOverridesJson,omitempty"`
 	DryRun               bool       `gorm:"default:false;not null" json:"dryRun"`
 	ErrorMsg       string     `gorm:"type:text" json:"errorMsg,omitempty"`
@@ -253,12 +255,59 @@ type MemoryItem struct {
 	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
+// MCPServer stores a real standard Model Context Protocol server (stdio / streamable-http / sse)
+// whose native tools are discovered via MCP JSON-RPC `initialize` + `tools/list` and invoked via `tools/call`.
+type MCPServer struct {
+	ID                  uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID                 string     `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	SpaceUID            string     `gorm:"size:64;not null;index" json:"spaceUid"`
+	Scope               Scope      `gorm:"size:16;default:PERSONAL;not null;index" json:"scope"`
+	Name                string     `gorm:"size:96;uniqueIndex;not null" json:"name"`
+	Description         string     `gorm:"size:512" json:"description"`
+	Transport           string     `gorm:"size:24;default:stdio;not null" json:"transport"` // stdio | http | sse
+	Command             string     `gorm:"size:255" json:"command,omitempty"`
+	ArgsJSON            string     `gorm:"type:text" json:"argsJson,omitempty"`
+	EnvJSON             string     `gorm:"type:text" json:"envJson,omitempty"`
+	URL                 string     `gorm:"size:512" json:"url,omitempty"`
+	HeadersJSON         string     `gorm:"type:text" json:"headersJson,omitempty"`
+	Enabled             bool       `gorm:"default:true;not null" json:"enabled"`
+	Status              string     `gorm:"size:24;default:idle;not null" json:"status"` // idle | connected | error
+	LastError           string     `gorm:"type:text" json:"lastError,omitempty"`
+	ServerInfoJSON      string     `gorm:"type:text" json:"serverInfoJson,omitempty"`
+	DiscoveredToolsJSON string     `gorm:"type:longtext" json:"discoveredToolsJson,omitempty"`
+	ToolCount           int        `gorm:"default:0;not null" json:"toolCount"`
+	LastSyncedAt        *time.Time `json:"lastSyncedAt,omitempty"`
+	CreatedAt           time.Time  `json:"createdAt"`
+	UpdatedAt           time.Time  `json:"updatedAt"`
+}
+
+// MCPHttpGroup aggregates HTTP-to-MCP tools belonging to the same service (e.g. jenkins, github, jira)
+// and provides shared auth credentials, custom headers, and ${VAR} variable injection.
+type MCPHttpGroup struct {
+	ID             uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	UID            string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
+	Slug           string    `gorm:"size:64;uniqueIndex;not null" json:"slug"`
+	DisplayName    string    `gorm:"size:128;not null" json:"displayName"`
+	Description    string    `gorm:"size:512" json:"description,omitempty"`
+	BaseURL        string    `gorm:"size:512" json:"baseUrl,omitempty"`
+	AuthType       string    `gorm:"size:24;default:none;not null" json:"authType"` // none | bearer | basic | api_key
+	AuthHeaderName string    `gorm:"size:64" json:"authHeaderName,omitempty"`
+	AuthUsername   string    `gorm:"size:128" json:"authUsername,omitempty"`
+	AuthSecret     string    `gorm:"type:text" json:"-"`
+	HeadersJSON    string    `gorm:"type:text" json:"headersJson,omitempty"`
+	VariablesJSON  string    `gorm:"type:text" json:"-"`
+	Enabled        bool      `gorm:"default:true;not null" json:"enabled"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
+}
+
 // MCPTool defines a zero-code HTTP-to-MCP tool exposed through /api/v1/mcp/rpc.
 type MCPTool struct {
 	ID              uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
 	UID             string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
 	SpaceUID        string    `gorm:"size:64;not null;index" json:"spaceUid"`
 	Scope           Scope     `gorm:"size:16;default:TEAM;not null;index" json:"scope"`
+	GroupName       string    `gorm:"size:64;index" json:"groupName,omitempty"`
 	Name            string    `gorm:"size:96;uniqueIndex;not null" json:"name"`
 	Description     string    `gorm:"size:512;not null" json:"description"`
 	Method          string    `gorm:"size:16;default:GET;not null" json:"method"`

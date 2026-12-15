@@ -21,6 +21,7 @@ import (
 )
 
 func main() {
+	executor.EnsureShellPATH()
 	cfg := config.Default()
 	cfg.ApplyEnv()
 

@@ -5,6 +5,8 @@ import {
   GitBranch,
   GitCommitHorizontal,
   MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   Settings2,
@@ -75,6 +77,7 @@ export function ProjectsWorkspaceView({
   const [selectedProjUid, setSelectedProjUid] = useState<string | null>(initialProjectUid || null);
   const [selectedReqUid, setSelectedReqUid] = useState<string | null>(initialReqUid || null);
   const [selectedSessionUid, setSelectedSessionUid] = useState<string | null>(null);
+  const [listCollapsed, setListCollapsed] = useState(false);
 
   // Project create / edit modal
   const [projModalOpen, setProjModalOpen] = useState(false);
@@ -454,23 +457,59 @@ export function ProjectsWorkspaceView({
   // ==================== Level 2: Inside Project (Requirements + Group Room + Free Worktree) ====================
   return (
     <div className="project-detail-shell">
-      {/* Left Project Pane: Breadcrumb + Requirement List + Free Worktree Sessions */}
-      <aside className="project-left-pane">
-        <div className="project-pane-head">
+      {/* Left Project Pane: Collapsible Requirement List + Free Worktree Sessions */}
+      {listCollapsed ? (
+        <div className="project-left-mini">
           <button
             type="button"
-            className="btn btn-xs"
+            className="icon-btn"
+            title="展开需求列表"
+            onClick={() => setListCollapsed(false)}
+          >
+            <PanelLeftOpen size={15} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title="新建需求"
+            onClick={() => onLaunchGroup(activeProject.uid)}
+          >
+            <Plus size={15} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title="返回全部项目"
             onClick={() => {
               setSelectedProjUid(null);
               setSelectedSessionUid(null);
             }}
           >
-            <ArrowLeft size={12} /> 全部项目
-          </button>
-          <button type="button" className="icon-btn" title="编辑项目配置" onClick={() => openEditProject(activeProject)}>
-            <Settings2 size={14} />
+            <ArrowLeft size={14} />
           </button>
         </div>
+      ) : (
+        <aside className="project-left-pane">
+          <div className="project-pane-head">
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => {
+                setSelectedProjUid(null);
+                setSelectedSessionUid(null);
+              }}
+            >
+              <ArrowLeft size={12} /> 全部项目
+            </button>
+            <div style={{ display: 'flex', gap: 2 }}>
+              <button type="button" className="icon-btn" title="编辑项目配置" onClick={() => openEditProject(activeProject)}>
+                <Settings2 size={14} />
+              </button>
+              <button type="button" className="icon-btn" title="收起需求列表" onClick={() => setListCollapsed(true)}>
+                <PanelLeftClose size={14} />
+              </button>
+            </div>
+          </div>
 
         <div className="project-pane-summary">
           <strong style={{ fontSize: 13.5 }}>{activeProject.name}</strong>
@@ -550,6 +589,7 @@ export function ProjectsWorkspaceView({
           )}
         </div>
       </aside>
+      )}
 
       {/* Right Main Area: Requirement Group Room OR Free Worktree Terminal */}
       <div className="project-main-pane">

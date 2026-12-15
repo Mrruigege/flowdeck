@@ -31,6 +31,7 @@ func (e *LocalCLIExecutor) Kind() domain.ExecutorKind {
 }
 
 func (e *LocalCLIExecutor) Execute(ctx context.Context, req ExecutionRequest, emit func(StreamEvent)) error {
+	EnsureShellPATH()
 	provider := strings.ToLower(strings.TrimSpace(req.Provider))
 	if provider == "" {
 		provider = "claude"
@@ -39,20 +40,20 @@ func (e *LocalCLIExecutor) Execute(ctx context.Context, req ExecutionRequest, em
 	binName, args := e.buildCommand(provider, req)
 	resolvedBin, err := exec.LookPath(binName)
 	if err != nil {
-		return fmt.Errorf("local CLI %q not found in PATH (install %s or enable dry-run mode): %w", binName, provider, err)
+		return fmt.Errorf("未在本机 PATH 中找到命令 %q（请先安装 %s 或检查环境变量）: %w", binName, provider, err)
 	}
 
 	emit(StreamEvent{
 		Type:    "tool_call",
 		Content: fmt.Sprintf("启动本机 CLI: %s (WorkDir=%s)", binName, fallbackStr(req.WorkDir, ".")),
-		Meta:    map[string]any{"provider": provider, "binary": resolvedBin, "workDir": req.WorkDir},
+		Meta:    map[string]any{"internal": true, "provider": provider, "binary": resolvedBin, "workDir": req.WorkDir},
 	})
 
 	cmd := exec.CommandContext(ctx, resolvedBin, args...)
 	if strings.TrimSpace(req.WorkDir) != "" {
 		cmd.Dir = req.WorkDir
 	}
-	cmd.Env = os.Environ()
+	cmd.Env = cleanChildEnv(os.Environ())
 	for k, v := range req.Env {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
 	}
@@ -77,6 +78,8 @@ func (e *LocalCLIExecutor) Execute(ctx context.Context, req ExecutionRequest, em
 		emit(ev)
 	}
 
+	claudeParser := newClaudeStreamParser()
+
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -85,7 +88,12 @@ func (e *LocalCLIExecutor) Execute(ctx context.Context, req ExecutionRequest, em
 		for sc.Scan() {
 			line := sc.Text()
 			if provider == "claude" {
-				if parsed := parseClaudeStreamLine(line, safeEmit); parsed {
+				if claudeParser.parseLine(line, safeEmit) {
+					continue
+				}
+			}
+			if provider == "codex" {
+				if parseCodexStreamLine(line, safeEmit) {
 					continue
 				}
 			}
@@ -134,19 +142,48 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 
 	switch provider {
 	case "claude":
-		args := []string{"-p", fullPrompt, "--output-format", "stream-json", "--verbose"}
+		args := []string{"-p", fullPrompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
+		if req.ReadOnly {
+			args = append(args, "--permission-mode", "plan")
+		} else if strings.TrimSpace(req.WorkDir) != "" {
+			args = append(args, "--permission-mode", "acceptEdits")
+		}
 		if strings.TrimSpace(req.Model) != "" {
 			args = append(args, "--model", req.Model)
 		}
+		if strings.TrimSpace(req.MCPConfigPath) != "" {
+			args = append(args, "--mcp-config", req.MCPConfigPath)
+		}
 		return bin, args
 	case "codex":
-		args := []string{"exec", fullPrompt}
+		args := []string{"exec", "--json"}
+		if req.ReadOnly {
+			args = append(args, "-s", "read-only")
+		} else if strings.TrimSpace(req.WorkDir) != "" {
+			args = append(args, "-s", "workspace-write")
+		}
+		if !isGitDir(req.WorkDir) {
+			args = append(args, "--skip-git-repo-check")
+		}
+		if strings.TrimSpace(req.Model) != "" {
+			args = append(args, "-m", req.Model)
+		}
+		args = append(args, fullPrompt)
+		return bin, args
+	case "gemini":
+		args := []string{"-p", fullPrompt}
 		if strings.TrimSpace(req.Model) != "" {
 			args = append(args, "-m", req.Model)
 		}
 		return bin, args
-	case "gemini":
-		args := []string{"-p", fullPrompt}
+	case "aider":
+		args := []string{"--message", fullPrompt, "--yes-always", "--no-auto-commits"}
+		if strings.TrimSpace(req.Model) != "" {
+			args = append(args, "--model", req.Model)
+		}
+		return bin, args
+	case "opencode":
+		args := []string{"run", fullPrompt}
 		if strings.TrimSpace(req.Model) != "" {
 			args = append(args, "-m", req.Model)
 		}
@@ -156,30 +193,53 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 	}
 }
 
-// parseClaudeStreamLine decodes `claude --output-format stream-json` events into FlowDeck StreamEvents.
-func parseClaudeStreamLine(line string, emit func(StreamEvent)) bool {
+func cleanChildEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CLAUDECODE=") || strings.HasPrefix(kv, "CLAUDE_CODE_ENTRYPOINT=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func isGitDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	_, err := os.Stat(dir + "/.git")
+	return err == nil
+}
+
+// ==================== Claude Code stream-json + partial-messages Parser ====================
+
+type claudeStreamParser struct {
+	streamedMsgIDs map[string]bool
+	seenToolIDs    map[string]bool
+}
+
+func newClaudeStreamParser() *claudeStreamParser {
+	return &claudeStreamParser{
+		streamedMsgIDs: make(map[string]bool),
+		seenToolIDs:    make(map[string]bool),
+	}
+}
+
+func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool {
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, "{") {
 		return false
 	}
 	var envelope struct {
-		Type    string `json:"type"`
-		Subtype string `json:"subtype"`
-		Result  string `json:"result"`
-		Message *struct {
-			Content []struct {
-				Type     string         `json:"type"`
-				Text     string         `json:"text"`
-				Thinking string         `json:"thinking"`
-				Name     string         `json:"name"`
-				Input    map[string]any `json:"input"`
-			} `json:"content"`
-			Usage *struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
-		} `json:"message"`
-		Usage *struct {
+		Type         string          `json:"type"`
+		Subtype      string          `json:"subtype"`
+		Result       string          `json:"result"`
+		ToolName     string          `json:"tool_name"`
+		APIMessageID string          `json:"api_message_id"`
+		Message      json.RawMessage `json:"message"`
+		Event        json.RawMessage `json:"event"`
+		Usage        *struct {
 			InputTokens  int `json:"input_tokens"`
 			OutputTokens int `json:"output_tokens"`
 		} `json:"usage"`
@@ -189,37 +249,147 @@ func parseClaudeStreamLine(line string, emit func(StreamEvent)) bool {
 	}
 
 	switch envelope.Type {
+	case "stream_event":
+		var ev struct {
+			Type         string `json:"type"`
+			ContentBlock *struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"content_block"`
+			Delta *struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
+			} `json:"delta"`
+		}
+		if len(envelope.Event) == 0 || json.Unmarshal(envelope.Event, &ev) != nil {
+			return true
+		}
+		switch ev.Type {
+		case "content_block_start":
+			if ev.ContentBlock != nil && ev.ContentBlock.Type == "tool_use" && ev.ContentBlock.Name != "" {
+				kind, server, shortName := classifyToolName(ev.ContentBlock.Name)
+				if ev.ContentBlock.ID != "" {
+					p.seenToolIDs[ev.ContentBlock.ID] = true
+				}
+				emit(StreamEvent{
+					Type:    "tool_call",
+					Content: formatToolStartLabel(kind, server, shortName),
+					Meta: map[string]any{
+						"id":     ev.ContentBlock.ID,
+						"kind":   kind,
+						"server": server,
+						"tool":   shortName,
+						"raw":    ev.ContentBlock.Name,
+						"status": "running",
+					},
+				})
+			}
+		case "content_block_delta":
+			if ev.Delta != nil {
+				if ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
+					if envelope.APIMessageID != "" {
+						p.streamedMsgIDs[envelope.APIMessageID] = true
+					}
+					emit(StreamEvent{Type: "text", Content: ev.Delta.Text})
+				} else if ev.Delta.Type == "thinking_delta" && ev.Delta.Thinking != "" {
+					emit(StreamEvent{Type: "thinking", Content: ev.Delta.Thinking})
+				}
+			}
+		}
+		return true
+
 	case "assistant":
-		if envelope.Message != nil {
-			for _, block := range envelope.Message.Content {
+		var msg struct {
+			ID      string `json:"id"`
+			Content []struct {
+				Type     string         `json:"type"`
+				ID       string         `json:"id"`
+				Text     string         `json:"text"`
+				Thinking string         `json:"thinking"`
+				Name     string         `json:"name"`
+				Input    map[string]any `json:"input"`
+			} `json:"content"`
+			Usage *struct {
+				InputTokens  int `json:"input_tokens"`
+				OutputTokens int `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if len(envelope.Message) > 0 && json.Unmarshal(envelope.Message, &msg) == nil {
+			alreadyStreamed := msg.ID != "" && p.streamedMsgIDs[msg.ID]
+			for _, block := range msg.Content {
 				switch block.Type {
 				case "thinking":
-					if block.Thinking != "" {
+					if !alreadyStreamed && block.Thinking != "" {
 						emit(StreamEvent{Type: "thinking", Content: block.Thinking})
 					}
 				case "tool_use":
+					kind, server, shortName := classifyToolName(block.Name)
+					summary := summarizeToolInput(block.Input)
 					emit(StreamEvent{
 						Type:    "tool_call",
-						Content: fmt.Sprintf("调用工具 %s", block.Name),
-						Meta:    map[string]any{"tool": block.Name, "input": block.Input},
+						Content: formatToolStartLabel(kind, server, shortName),
+						Meta: map[string]any{
+							"id":      block.ID,
+							"kind":    kind,
+							"server":  server,
+							"tool":    shortName,
+							"raw":     block.Name,
+							"summary": summary,
+							"status":  "running",
+						},
 					})
 				case "text":
-					if block.Text != "" {
+					if !alreadyStreamed && block.Text != "" {
 						emit(StreamEvent{Type: "text", Content: block.Text})
 					}
 				}
 			}
-			if envelope.Message.Usage != nil {
+			if msg.Usage != nil && (msg.Usage.InputTokens > 0 || msg.Usage.OutputTokens > 0) {
 				emit(StreamEvent{
 					Type: "usage",
 					Meta: map[string]any{
-						"promptTokens":     envelope.Message.Usage.InputTokens,
-						"completionTokens": envelope.Message.Usage.OutputTokens,
+						"promptTokens":     msg.Usage.InputTokens,
+						"completionTokens": msg.Usage.OutputTokens,
 					},
 				})
 			}
 		}
 		return true
+
+	case "user":
+		// Claude Code emits tool_result blocks inside "user" events when a tool finishes.
+		var msg struct {
+			Content []struct {
+				Type      string          `json:"type"`
+				ToolUseID string          `json:"tool_use_id"`
+				IsError   bool            `json:"is_error"`
+				Content   json.RawMessage `json:"content"`
+			} `json:"content"`
+		}
+		if len(envelope.Message) > 0 && json.Unmarshal(envelope.Message, &msg) == nil {
+			for _, block := range msg.Content {
+				if block.Type == "tool_result" && block.ToolUseID != "" {
+					preview := extractToolResultPreview(block.Content)
+					status := "done"
+					if block.IsError {
+						status = "error"
+					}
+					emit(StreamEvent{
+						Type:    "tool_result",
+						Content: preview,
+						Meta: map[string]any{
+							"id":      block.ToolUseID,
+							"status":  status,
+							"isError": block.IsError,
+						},
+					})
+				}
+			}
+		}
+		return true
+
 	case "result":
 		if envelope.Usage != nil {
 			emit(StreamEvent{
@@ -231,12 +401,283 @@ func parseClaudeStreamLine(line string, emit func(StreamEvent)) bool {
 			})
 		}
 		return true
+
 	case "system":
-		emit(StreamEvent{Type: "thinking", Content: fmt.Sprintf("Claude CLI session ready (%s)", envelope.Subtype)})
+		if envelope.Subtype == "permission_denied" {
+			var reason string
+			_ = json.Unmarshal(envelope.Message, &reason)
+			emit(StreamEvent{
+				Type:    "thinking",
+				Content: fmt.Sprintf("[权限提示 %s] %s", envelope.ToolName, reason),
+			})
+			return true
+		}
 		return true
+
 	default:
 		return true
 	}
+}
+
+// Keep package-level parseClaudeStreamLine for existing unit tests compatibility.
+func parseClaudeStreamLine(line string, emit func(StreamEvent)) bool {
+	return newClaudeStreamParser().parseLine(line, emit)
+}
+
+// ==================== Codex CLI --json JSONL Parser ====================
+
+func parseCodexStreamLine(line string, emit func(StreamEvent)) bool {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var ev struct {
+		Type  string `json:"type"`
+		Item  *struct {
+			ID               string `json:"id"`
+			Type             string `json:"type"`
+			Text             string `json:"text"`
+			Command          string `json:"command"`
+			AggregatedOutput string `json:"aggregated_output"`
+			ExitCode         *int   `json:"exit_code"`
+			Server           string `json:"server"`
+			Tool             string `json:"tool"`
+			Arguments        any    `json:"arguments"`
+			Message          string `json:"message"`
+			Status           string `json:"status"`
+			Changes          []struct {
+				Path string `json:"path"`
+				Kind string `json:"kind"`
+			} `json:"changes"`
+		} `json:"item"`
+		Usage *struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil || ev.Type == "" {
+		return false
+	}
+
+	switch ev.Type {
+	case "item.started":
+		if ev.Item == nil {
+			return true
+		}
+		switch ev.Item.Type {
+		case "command_execution":
+			emit(StreamEvent{
+				Type:    "tool_call",
+				Content: "执行命令: " + truncateText(ev.Item.Command, 120),
+				Meta: map[string]any{
+					"id":      ev.Item.ID,
+					"kind":    "tool",
+					"tool":    "Bash",
+					"summary": truncateText(ev.Item.Command, 140),
+					"status":  "running",
+				},
+			})
+		case "mcp_tool_call":
+			emit(StreamEvent{
+				Type:    "tool_call",
+				Content: fmt.Sprintf("MCP %s / %s", ev.Item.Server, ev.Item.Tool),
+				Meta: map[string]any{
+					"id":      ev.Item.ID,
+					"kind":    "mcp",
+					"server":  ev.Item.Server,
+					"tool":    ev.Item.Tool,
+					"summary": summarizeAny(ev.Item.Arguments),
+					"status":  "running",
+				},
+			})
+		}
+		return true
+
+	case "item.completed":
+		if ev.Item == nil {
+			return true
+		}
+		switch ev.Item.Type {
+		case "reasoning":
+			if strings.TrimSpace(ev.Item.Text) != "" {
+				emit(StreamEvent{Type: "thinking", Content: ev.Item.Text})
+			}
+		case "agent_message":
+			if strings.TrimSpace(ev.Item.Text) != "" {
+				emit(StreamEvent{Type: "text", Content: ev.Item.Text})
+			}
+		case "command_execution":
+			status := "done"
+			if ev.Item.ExitCode != nil && *ev.Item.ExitCode != 0 {
+				status = "error"
+			}
+			emit(StreamEvent{
+				Type:    "tool_call",
+				Content: "执行命令: " + truncateText(ev.Item.Command, 120),
+				Meta: map[string]any{
+					"id":      ev.Item.ID,
+					"kind":    "tool",
+					"tool":    "Bash",
+					"summary": truncateText(ev.Item.Command, 140),
+					"status":  status,
+				},
+			})
+			if strings.TrimSpace(ev.Item.AggregatedOutput) != "" {
+				emit(StreamEvent{
+					Type:    "tool_result",
+					Content: truncateText(strings.TrimSpace(ev.Item.AggregatedOutput), 360),
+					Meta:    map[string]any{"id": ev.Item.ID, "status": status, "isError": status == "error"},
+				})
+			}
+		case "mcp_tool_call":
+			status := "done"
+			if ev.Item.Status == "failed" || ev.Item.Status == "error" {
+				status = "error"
+			}
+			emit(StreamEvent{
+				Type:    "tool_call",
+				Content: fmt.Sprintf("MCP %s / %s", ev.Item.Server, ev.Item.Tool),
+				Meta: map[string]any{
+					"id":      ev.Item.ID,
+					"kind":    "mcp",
+					"server":  ev.Item.Server,
+					"tool":    ev.Item.Tool,
+					"summary": summarizeAny(ev.Item.Arguments),
+					"status":  status,
+				},
+			})
+		case "file_change":
+			var paths []string
+			for _, ch := range ev.Item.Changes {
+				paths = append(paths, ch.Path)
+			}
+			emit(StreamEvent{
+				Type:    "tool_call",
+				Content: "修改文件: " + strings.Join(paths, ", "),
+				Meta: map[string]any{
+					"id":      ev.Item.ID,
+					"kind":    "tool",
+					"tool":    "Edit",
+					"summary": truncateText(strings.Join(paths, ", "), 140),
+					"status":  "done",
+				},
+			})
+		case "error":
+			// Ignore benign codex config deprecation warnings instead of leaking into AI text
+			if strings.Contains(ev.Item.Message, "ignoring") {
+				return true
+			}
+			if strings.TrimSpace(ev.Item.Message) != "" {
+				emit(StreamEvent{Type: "thinking", Content: "[codex] " + ev.Item.Message})
+			}
+		}
+		return true
+
+	case "turn.completed":
+		if ev.Usage != nil && (ev.Usage.InputTokens > 0 || ev.Usage.OutputTokens > 0) {
+			emit(StreamEvent{
+				Type: "usage",
+				Meta: map[string]any{
+					"promptTokens":     ev.Usage.InputTokens,
+					"completionTokens": ev.Usage.OutputTokens,
+				},
+			})
+		}
+		return true
+
+	case "thread.started", "turn.started", "item.updated":
+		return true
+
+	default:
+		return true
+	}
+}
+
+// ==================== Tool Classification & Summarization Helpers ====================
+
+func classifyToolName(raw string) (kind, server, shortName string) {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "mcp__") {
+		rest := strings.TrimPrefix(raw, "mcp__")
+		parts := strings.SplitN(rest, "__", 2)
+		if len(parts) == 2 {
+			return "mcp", parts[0], parts[1]
+		}
+		return "mcp", "mcp", rest
+	}
+	return "tool", "", raw
+}
+
+func formatToolStartLabel(kind, server, shortName string) string {
+	if kind == "mcp" {
+		if server != "" {
+			return fmt.Sprintf("MCP · %s / %s", server, shortName)
+		}
+		return "MCP · " + shortName
+	}
+	return shortName
+}
+
+func summarizeToolInput(in map[string]any) string {
+	if len(in) == 0 {
+		return ""
+	}
+	for _, key := range []string{"file_path", "path", "command", "cmd", "pattern", "query", "url", "sql", "topic"} {
+		if v, ok := in[key]; ok && v != nil {
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if s != "" {
+				return truncateText(s, 140)
+			}
+		}
+	}
+	return summarizeAny(in)
+}
+
+func summarizeAny(v any) string {
+	if v == nil {
+		return ""
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "{}" || s == "null" {
+		return ""
+	}
+	return truncateText(s, 140)
+}
+
+func extractToolResultPreview(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return truncateText(strings.TrimSpace(s), 360)
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) == nil {
+		var parts []string
+		for _, b := range blocks {
+			if b.Text != "" {
+				parts = append(parts, b.Text)
+			}
+		}
+		return truncateText(strings.TrimSpace(strings.Join(parts, "\n")), 360)
+	}
+	return truncateText(strings.TrimSpace(string(raw)), 360)
+}
+
+func truncateText(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }
 
 func fallbackStr(v, def string) string {

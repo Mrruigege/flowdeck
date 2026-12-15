@@ -10,20 +10,22 @@ import (
 )
 
 type ExecutionRequest struct {
-	RunUID       string
-	StageUID     string
-	NodeKey      string
-	NodeName     string
-	Prompt       string
-	WorkDir      string
-	SystemPrompt string
-	Provider     string
-	Model        string
-	BaseURL      string
-	APIKeyEnv    string
-	DryRun       bool
-	Attempt      int
-	Env          map[string]string
+	RunUID        string
+	StageUID      string
+	NodeKey       string
+	NodeName      string
+	Prompt        string
+	WorkDir       string
+	SystemPrompt  string
+	Provider      string
+	Model         string
+	BaseURL       string
+	APIKeyEnv     string
+	MCPConfigPath string
+	ReadOnly      bool
+	DryRun        bool
+	Attempt       int
+	Env           map[string]string
 }
 
 type StreamEvent struct {
@@ -73,41 +75,60 @@ func (r *Registry) Resolve(kind domain.ExecutorKind, dryRun bool) (AgentExecutor
 type LocalToolStatus struct {
 	Name      string `json:"name"`
 	Command   string `json:"command"`
+	Category  string `json:"category,omitempty"` // cli_agent | local_llm | runtime
 	Available bool   `json:"available"`
 	Path      string `json:"path,omitempty"`
 }
 
 type LocalCapabilities struct {
-	OS    string            `json:"os"`
-	Arch  string            `json:"arch"`
-	Tools []LocalToolStatus `json:"tools"`
+	OS           string            `json:"os"`
+	Arch         string            `json:"arch"`
+	Tools        []LocalToolStatus `json:"tools"`
+	OllamaModels []string          `json:"ollamaModels,omitempty"`
 }
 
 // ProbeLocalCapabilities checks which local AI CLIs and dev tools are installed on the current host.
 func ProbeLocalCapabilities() LocalCapabilities {
+	EnsureShellPATH()
 	candidates := []struct {
-		name string
-		cmd  string
+		name     string
+		cmd      string
+		category string
 	}{
-		{name: "Claude Code CLI", cmd: "claude"},
-		{name: "Codex CLI", cmd: "codex"},
-		{name: "Gemini CLI", cmd: "gemini"},
-		{name: "Ollama (Local LLM)", cmd: "ollama"},
-		{name: "Git", cmd: "git"},
+		{name: "Claude Code CLI", cmd: "claude", category: "cli_agent"},
+		{name: "Codex CLI", cmd: "codex", category: "cli_agent"},
+		{name: "Gemini CLI", cmd: "gemini", category: "cli_agent"},
+		{name: "Aider CLI", cmd: "aider", category: "cli_agent"},
+		{name: "OpenCode CLI", cmd: "opencode", category: "cli_agent"},
+		{name: "Ollama (Local LLM)", cmd: "ollama", category: "local_llm"},
+		{name: "Node npx (MCP)", cmd: "npx", category: "runtime"},
+		{name: "Python uvx (MCP)", cmd: "uvx", category: "runtime"},
+		{name: "Git", cmd: "git", category: "runtime"},
 	}
 	tools := make([]LocalToolStatus, 0, len(candidates))
+	ollamaAvail := false
 	for _, c := range candidates {
 		path, err := exec.LookPath(c.cmd)
+		avail := err == nil && path != ""
+		if c.cmd == "ollama" && avail {
+			ollamaAvail = true
+		}
 		tools = append(tools, LocalToolStatus{
 			Name:      c.name,
 			Command:   c.cmd,
-			Available: err == nil && path != "",
+			Category:  c.category,
+			Available: avail,
 			Path:      path,
 		})
 	}
+	var ollamaModels []string
+	if ollamaAvail {
+		ollamaModels = ProbeOllamaModels()
+	}
 	return LocalCapabilities{
-		OS:    runtime.GOOS,
-		Arch:  runtime.GOARCH,
-		Tools: tools,
+		OS:           runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		Tools:        tools,
+		OllamaModels: ollamaModels,
 	}
 }

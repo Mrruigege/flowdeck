@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -8,21 +9,28 @@ import {
   Copy,
   FileCode2,
   FileUp,
+  FolderOpen,
   Globe,
   History,
+  KeyRound,
+  Layers,
   Pencil,
   Play,
   Plug,
   Plus,
   Search,
+  Server,
   Share2,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   Wand2,
 } from 'lucide-react';
 import { fetchAPI, LOCAL_API_BASE } from '../api';
-import type { MCPTool, MCPToolCallLog, Scope } from '../types';
+import type { MCPHttpGroup, MCPServer, MCPTool, MCPToolCallLog, Scope } from '../types';
+import { McpHttpGroupConfigModal } from './McpHttpGroupConfigModal';
+import { McpServersPanel } from './McpServersPanel';
 
 interface McpCenterViewProps {
   canWrite: boolean;
@@ -194,9 +202,39 @@ function prettyResponse(raw: string): string {
   }
 }
 
+function effectiveGroupSlug(tool: MCPTool): string {
+  if (tool.groupName && tool.groupName.trim()) return tool.groupName.trim().toLowerCase();
+  const n = (tool.name || '').trim().toLowerCase();
+  for (const sep of ['_', '-', '.', '/']) {
+    const idx = n.indexOf(sep);
+    if (idx >= 2 && idx <= 32) return n.slice(0, idx);
+  }
+  return 'default';
+}
+
+function authTypeLabel(authType?: string): string {
+  switch ((authType || 'none').toLowerCase()) {
+    case 'bearer':
+      return 'Bearer Token';
+    case 'basic':
+      return 'Basic Auth';
+    case 'api_key':
+      return 'API Key';
+    default:
+      return '无统一鉴权';
+  }
+}
+
 export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
+  const [section, setSection] = useState<'servers' | 'http'>('servers');
+  const [serverCount, setServerCount] = useState<number>(0);
+  const [httpGroups, setHttpGroups] = useState<MCPHttpGroup[]>([]);
   const [tools, setTools] = useState<MCPTool[]>([]);
   const [logs, setLogs] = useState<MCPToolCallLog[]>([]);
+  const [selectedGroupSlug, setSelectedGroupSlug] = useState<string | null>(null);
+  const [httpViewMode, setHttpViewMode] = useState<'groups' | 'all'>('groups');
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<MCPHttpGroup | null>(null);
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<'test' | 'logs'>('test');
   const [query, setQuery] = useState('');
@@ -213,6 +251,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
   // DevFlow-grade Two-Zone Create/Edit Tool Modal
   const formRef = useRef<HTMLDialogElement | null>(null);
   const [editing, setEditing] = useState<MCPTool | null>(null);
+  const [fGroupName, setFGroupName] = useState('');
   const [fName, setFName] = useState('');
   const [fDesc, setFDesc] = useState('');
   const [fScope, setFScope] = useState<Scope>('TEAM');
@@ -248,14 +287,18 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
 
   const load = async () => {
     try {
-      const [tl, lg] = await Promise.all([
+      const [srvs, grps, tl, lg] = await Promise.all([
+        fetchAPI<MCPServer[]>('/api/v1/mcp/servers').catch(() => []),
+        fetchAPI<MCPHttpGroup[]>('/api/v1/mcp/http-groups').catch(() => []),
         fetchAPI<MCPTool[]>('/api/v1/mcp/tools'),
         fetchAPI<MCPToolCallLog[]>('/api/v1/mcp/logs'),
       ]);
+      setServerCount(srvs.length);
+      setHttpGroups(grps);
       setTools(tl);
       setLogs(lg);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '加载 MCP 工具失败');
+      setErr(e instanceof Error ? e.message : '加载 MCP 数据失败');
     }
   };
 
@@ -270,6 +313,52 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
   };
 
   const active = tools.find((t) => t.uid === selectedUid) || null;
+  const activeGroup = useMemo(
+    () => (selectedGroupSlug ? httpGroups.find((g) => g.slug === selectedGroupSlug) || null : null),
+    [httpGroups, selectedGroupSlug]
+  );
+  const activeToolGroup = useMemo(() => {
+    if (!active) return null;
+    const slug = effectiveGroupSlug(active);
+    return httpGroups.find((g) => g.slug === slug) || null;
+  }, [active, httpGroups]);
+
+  const toolsByGroup = useMemo(() => {
+    const map = new Map<string, MCPTool[]>();
+    for (const tl of tools) {
+      const slug = effectiveGroupSlug(tl);
+      const arr = map.get(slug) || [];
+      arr.push(tl);
+      map.set(slug, arr);
+    }
+    return map;
+  }, [tools]);
+
+  const filteredGroups = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return httpGroups;
+    return httpGroups.filter((g) => {
+      if (
+        g.slug.toLowerCase().includes(q) ||
+        g.displayName.toLowerCase().includes(q) ||
+        (g.baseUrl || '').toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+      const gTools = toolsByGroup.get(g.slug) || [];
+      return gTools.some(
+        (t) =>
+          t.name.toLowerCase().includes(q) ||
+          (t.description || '').toLowerCase().includes(q) ||
+          t.urlTemplate.toLowerCase().includes(q)
+      );
+    });
+  }, [httpGroups, toolsByGroup, query]);
+
+  const openGroupConfig = (grp: MCPHttpGroup | null) => {
+    setEditingGroup(grp);
+    setGroupModalOpen(true);
+  };
 
   const openDetail = (tool: MCPTool) => {
     setSelectedUid(tool.uid);
@@ -281,7 +370,8 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return tools.filter((t) => {
+    const baseList = selectedGroupSlug ? toolsByGroup.get(selectedGroupSlug) || [] : tools;
+    return baseList.filter((t) => {
       if (methodFilter !== 'ALL' && t.method.toUpperCase() !== methodFilter) return false;
       if (!q) return true;
       return (
@@ -290,7 +380,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
         t.urlTemplate.toLowerCase().includes(q)
       );
     });
-  }, [tools, query, methodFilter]);
+  }, [tools, toolsByGroup, selectedGroupSlug, query, methodFilter]);
 
   const activeParams = useMemo(
     () => (active ? parseSchemaParams(active.inputSchemaJson, active.urlTemplate) : []),
@@ -324,8 +414,9 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
     [fBasePath, fQueryRows]
   );
 
-  const openCreate = () => {
+  const openCreate = (presetGroupSlug?: string) => {
     setEditing(null);
+    setFGroupName(presetGroupSlug || selectedGroupSlug || '');
     setFName('');
     setFDesc('');
     setFScope('TEAM');
@@ -334,7 +425,10 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
     setFParams(starter);
     setFRawSchema(buildSchemaFromParams(starter));
     setFMethod('GET');
-    setFBasePath('https://api.example.com/v1/items/{{id}}');
+    const grpObj = (presetGroupSlug || selectedGroupSlug)
+      ? httpGroups.find((g) => g.slug === (presetGroupSlug || selectedGroupSlug))
+      : null;
+    setFBasePath(grpObj?.baseUrl ? `${grpObj.baseUrl}/api/{{id}}` : 'https://api.example.com/v1/items/{{id}}');
     setFQueryRows([]);
     setFHeaderRows([]);
     setFBody('');
@@ -344,6 +438,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
 
   const openEdit = (tool: MCPTool) => {
     setEditing(tool);
+    setFGroupName(effectiveGroupSlug(tool));
     setFName(tool.name);
     setFDesc(tool.description || '');
     setFScope(tool.scope);
@@ -406,6 +501,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
         const updated = await fetchAPI<MCPTool>(`/api/v1/mcp/tools/${editing.uid}`, {
           method: 'PATCH',
           body: JSON.stringify({
+            groupName: fGroupName.trim() || undefined,
             name: fName.trim(),
             method: fMethod,
             urlTemplate: fullUrl,
@@ -422,6 +518,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
           method: 'POST',
           body: JSON.stringify({
             scope: fScope,
+            groupName: fGroupName.trim() || undefined,
             name: fName.trim(),
             method: fMethod,
             urlTemplate: fullUrl,
@@ -431,10 +528,10 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
             inputSchemaJson: finalSchema,
           }),
         });
-        openDetail(created);
         flash(`已注册 MCP 工具「${created.name}」`);
       }
       formRef.current?.close();
+      setSelectedUid(null);
       await load();
       onDataChanged();
     } catch (e) {
@@ -604,27 +701,90 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
 
   return (
     <div className="page-shell">
-      {active ? (
+      {/* Unified MCP Center Top Header + Mode Tabs */}
+      {!active && !activeGroup && (
+        <div className="ws-topbar">
+          <div className="ws-topbar-left">
+            <Plug size={15} />
+            <h2 className="ws-title">MCP 中心</h2>
+            <div className="ws-pane-tabs" style={{ marginLeft: 6 }}>
+              <button
+                type="button"
+                className={`ws-tab ${section === 'servers' ? 'active' : ''}`}
+                onClick={() => setSection('servers')}
+              >
+                <Server size={12} /> 标准 MCP 服务 ({serverCount})
+              </button>
+              <button
+                type="button"
+                className={`ws-tab ${section === 'http' ? 'active' : ''}`}
+                onClick={() => setSection('http')}
+              >
+                <Globe size={12} /> HTTP 接口转 MCP ({httpGroups.length} 服务 / {tools.length} 工具)
+              </button>
+            </div>
+          </div>
+          {section === 'http' && (
+            <div className="ws-topbar-right">
+              <button type="button" className="btn btn-xs" onClick={() => shareRef.current?.showModal()}>
+                <Share2 size={12} /> 网关接入配置
+              </button>
+              {canWrite && (
+                <>
+                  <button type="button" className="btn btn-xs" onClick={() => openGroupConfig(null)}>
+                    <Layers size={12} /> 新建服务分组
+                  </button>
+                  <button type="button" className="btn btn-xs" onClick={openOpenApiModal}>
+                    <FileCode2 size={12} /> OpenAPI 批量导入
+                  </button>
+                  <button type="button" className="btn btn-ink btn-xs" onClick={() => openCreate()}>
+                    <Plus size={12} /> 封装 HTTP 接口
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {section === 'servers' && !active && !activeGroup ? (
+        <McpServersPanel
+          canWrite={canWrite}
+          onDataChanged={onDataChanged}
+          onCountChange={setServerCount}
+        />
+      ) : active ? (
         <>
           {/* MCP Detail Workbench */}
           <div className="ws-topbar">
             <div className="ws-topbar-left">
               <button type="button" className="btn btn-xs" onClick={() => setSelectedUid(null)}>
-                <ArrowLeft size={12} /> 返回 MCP 中心
+                <ArrowLeft size={12} /> {activeGroup ? `返回 ${activeGroup.displayName}` : '返回 MCP 中心'}
               </button>
               <span className={`pill mono ${methodPillClass(active.method)}`}>{active.method}</span>
               <h2 className="ws-title mono">{active.name}</h2>
-              <span className={`pill ${active.scope === 'TEAM' ? 'is-blue' : 'is-violet'}`}>
-                {active.scope === 'TEAM' ? '团队共享' : '个人'}
-              </span>
+              {activeToolGroup && (
+                <span className="pill is-violet">
+                  <Layers size={10} /> {activeToolGroup.displayName}
+                </span>
+              )}
             </div>
             <div className="ws-topbar-right">
+              {canWrite && activeToolGroup && (
+                <button
+                  type="button"
+                  className={`btn btn-xs ${!activeToolGroup.authReady ? 'btn-ink' : ''}`}
+                  onClick={() => openGroupConfig(activeToolGroup)}
+                >
+                  <KeyRound size={12} /> 分组鉴权与变量
+                </button>
+              )}
               <button type="button" className="btn btn-xs" onClick={() => shareRef.current?.showModal()}>
                 <Share2 size={12} /> 接入配置
               </button>
               {canWrite && (
                 <>
-                  <button type="button" className="btn btn-ink btn-xs" onClick={() => openEdit(active)}>
+                  <button type="button" className="btn btn-xs" onClick={() => openEdit(active)}>
                     <Pencil size={12} /> 编辑接口
                   </button>
                   <button type="button" className="btn btn-danger btn-xs" onClick={() => handleDeleteTool(active)}>
@@ -638,13 +798,29 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
           <div className="ws-subbar">
             <div className="ws-pane-tabs">
               <button type="button" className={`ws-tab ${detailTab === 'test' ? 'active' : ''}`} onClick={() => setDetailTab('test')}>
-                <Play size={12} /> 在线试跑与接口配置 (Dry-Run)
+                <Play size={12} /> 在线试跑与接口配置
               </button>
               <button type="button" className={`ws-tab ${detailTab === 'logs' ? 'active' : ''}`} onClick={() => setDetailTab('logs')}>
                 <History size={12} /> 调用审计日志 ({activeLogs.length})
               </button>
             </div>
           </div>
+
+          {activeToolGroup && !activeToolGroup.authReady && (
+            <div className="alert-strip" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <AlertTriangle size={13} />
+                当前接口所属分组「{activeToolGroup.displayName}」缺少变量：
+                <code>{activeToolGroup.missingVariables.map((v) => '${' + v + '}').join(', ')}</code>
+                ，直接试跑会鉴权失败。
+              </span>
+              {canWrite && (
+                <button type="button" className="btn btn-ink btn-xs" onClick={() => openGroupConfig(activeToolGroup)}>
+                  <KeyRound size={11} /> 立即配置鉴权 / 注入变量
+                </button>
+              )}
+            </div>
+          )}
 
           {msg && <div className="ws-subbar" style={{ color: 'var(--green)' }}>{msg}</div>}
           {err && <div className="alert-strip">{err}</div>}
@@ -691,7 +867,14 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
 
                   {active.headersJson && (
                     <div>
-                      <div className="muted" style={{ marginBottom: 4 }}>自定义 Headers（支持 `${'{ENV}'}` 环境变量展开）</div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                        <span className="muted">自定义 Headers（`${'{VAR}'}` 由所属服务分组统一注入）</span>
+                        {canWrite && activeToolGroup && (
+                          <button type="button" className="btn btn-xs" onClick={() => openGroupConfig(activeToolGroup)}>
+                            <KeyRound size={11} /> 注入变量 / 配鉴权
+                          </button>
+                        )}
+                      </div>
                       <pre className="artifact-pre" style={{ maxHeight: 110 }}>{active.headersJson}</pre>
                     </div>
                   )}
@@ -784,31 +967,138 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
             )}
           </div>
         </>
-      ) : (
+      ) : activeGroup ? (
         <>
+          {/* Service Group Workbench (Aggregated Tools + Unified Auth) */}
           <div className="ws-topbar">
             <div className="ws-topbar-left">
-              <Plug size={15} />
-              <h2 className="ws-title">MCP 能力中心（{tools.length}）</h2>
-              <span className="muted">两步式可视化封装业务 HTTP / OpenAPI 接口为标准 MCP 工具，支持在线试跑与下发 Cursor / Claude Code</span>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => {
+                  setSelectedGroupSlug(null);
+                  setMethodFilter('ALL');
+                }}
+              >
+                <ArrowLeft size={12} /> 返回服务分组
+              </button>
+              <Layers size={15} style={{ color: 'var(--accent)' }} />
+              <h2 className="ws-title">{activeGroup.displayName}</h2>
+              <span className="pill mono">{activeGroup.slug}</span>
+              <span className={`pill ${activeGroup.authReady ? 'is-green' : 'is-amber'}`}>
+                {activeGroup.authReady ? (
+                  <>
+                    <ShieldCheck size={10} /> {activeGroup.authType !== 'none' ? `${authTypeLabel(activeGroup.authType)} 已就绪` : '鉴权就绪'}
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle size={10} /> 缺少变量 ({activeGroup.missingVariables.length})
+                  </>
+                )}
+              </span>
             </div>
             <div className="ws-topbar-right">
-              <button type="button" className="btn" onClick={() => shareRef.current?.showModal()}>
-                <Share2 size={13} /> 接入配置分享
-              </button>
               {canWrite && (
                 <>
-                  <button type="button" className="btn" onClick={openOpenApiModal}>
-                    <FileCode2 size={13} /> OpenAPI 预览导入
+                  <button
+                    type="button"
+                    className={`btn btn-xs ${!activeGroup.authReady ? 'btn-ink' : ''}`}
+                    onClick={() => openGroupConfig(activeGroup)}
+                  >
+                    <KeyRound size={12} /> 鉴权与变量配置
                   </button>
-                  <button type="button" className="btn btn-ink" onClick={openCreate}>
-                    <Plus size={13} /> 新增 MCP 工具
+                  <button type="button" className="btn btn-ink btn-xs" onClick={() => openCreate(activeGroup.slug)}>
+                    <Plus size={12} /> 新增本组接口
                   </button>
                 </>
               )}
             </div>
           </div>
 
+          {!activeGroup.authReady && (
+            <div className="alert-strip" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <AlertTriangle size={13} />
+                本组接口引用了未配置的变量：<code>{activeGroup.missingVariables.map((v) => '${' + v + '}').join(', ')}</code>。配置一次统一鉴权（如 Basic Auth / Bearer Token）或注入变量，组内全部 {activeGroup.toolCount} 个接口立即可用。
+              </span>
+              {canWrite && (
+                <button type="button" className="btn btn-ink btn-xs" onClick={() => openGroupConfig(activeGroup)}>
+                  <KeyRound size={11} /> 立即配置鉴权
+                </button>
+              )}
+            </div>
+          )}
+
+          {msg && <div className="ws-subbar" style={{ color: 'var(--green)' }}>{msg}</div>}
+          {err && <div className="alert-strip">{err}</div>}
+
+          <div className="page-scroll">
+            <div className="catalog-toolbar">
+              <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                <div className="sidebar-search" style={{ width: 260 }}>
+                  <Search size={13} />
+                  <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={`搜索 ${activeGroup.displayName} 下的工具...`} />
+                </div>
+                <div className="ws-pane-tabs">
+                  {(['ALL', 'GET', 'POST', 'PUT', 'DELETE'] as const).map((m) => (
+                    <button key={m} type="button" className={`ws-tab ${methodFilter === m ? 'active' : ''}`} onClick={() => setMethodFilter(m)}>
+                      {m === 'ALL' ? `全部 (${(toolsByGroup.get(activeGroup.slug) || []).length})` : m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <span className="pill is-cyan mono" title="Bot 挂载该分组时将自动通过此聚合 MCP 地址接入">
+                聚合网关: /api/v1/mcp/rpc?group={activeGroup.slug}
+              </span>
+            </div>
+
+            {filtered.length === 0 ? (
+              <div className="empty-state">
+                <Plug size={26} />
+                <span>该服务分组下暂无匹配的接口</span>
+                {canWrite && (
+                  <button type="button" className="btn btn-ink btn-xs" onClick={() => openCreate(activeGroup.slug)}>
+                    <Plus size={12} /> 新增本组首个接口
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="catalog-grid">
+                {filtered.map((tl) => {
+                  const pCount = parseSchemaParams(tl.inputSchemaJson, tl.urlTemplate).length;
+                  const callCount = logs.filter((l) => l.toolUid === tl.uid || l.toolName === tl.name).length;
+                  return (
+                    <article key={tl.uid} className="catalog-card" onClick={() => openDetail(tl)}>
+                      <div className="catalog-card-head">
+                        <div className="catalog-icon">
+                          <Plug size={16} />
+                        </div>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div className="mono" style={{ fontWeight: 600, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {tl.name}
+                          </div>
+                          <div className="mono muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {tl.urlTemplate}
+                          </div>
+                        </div>
+                        <span className={`pill mono ${methodPillClass(tl.method)}`}>{tl.method}</span>
+                      </div>
+                      <p className="catalog-desc">{tl.description || '点击进入详情页在线试跑与查看调用日志'}</p>
+                      <div className="catalog-foot">
+                        <span>{pCount} 个参数 · 调用 {callCount} 次</span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                          在线试跑 <ArrowRight size={11} />
+                        </span>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
           {msg && <div className="ws-subbar" style={{ color: 'var(--green)' }}>{msg}</div>}
           {err && <div className="alert-strip">{err}</div>}
 
@@ -817,20 +1107,138 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
               <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                 <div className="sidebar-search" style={{ width: 280 }}>
                   <Search size={13} />
-                  <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索工具名、URL 或描述..." />
+                  <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索服务分组、工具名、URL 或描述..." />
                 </div>
                 <div className="ws-pane-tabs">
-                  {(['ALL', 'GET', 'POST', 'PUT', 'DELETE'] as const).map((m) => (
-                    <button key={m} type="button" className={`ws-tab ${methodFilter === m ? 'active' : ''}`} onClick={() => setMethodFilter(m)}>
-                      {m === 'ALL' ? `全部 (${tools.length})` : m}
-                    </button>
-                  ))}
+                  <button
+                    type="button"
+                    className={`ws-tab ${httpViewMode === 'groups' ? 'active' : ''}`}
+                    onClick={() => setHttpViewMode('groups')}
+                  >
+                    <Layers size={11} /> 按服务聚合 ({httpGroups.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`ws-tab ${httpViewMode === 'all' ? 'active' : ''}`}
+                    onClick={() => setHttpViewMode('all')}
+                  >
+                    <Globe size={11} /> 全部接口 ({tools.length})
+                  </button>
                 </div>
+                {httpViewMode === 'all' && (
+                  <div className="ws-pane-tabs">
+                    {(['ALL', 'GET', 'POST', 'PUT', 'DELETE'] as const).map((m) => (
+                      <button key={m} type="button" className={`ws-tab ${methodFilter === m ? 'active' : ''}`} onClick={() => setMethodFilter(m)}>
+                        {m === 'ALL' ? '全部方法' : m}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-              <span className="pill is-cyan mono">JSON-RPC 2.0: /api/v1/mcp/rpc</span>
+              <span className="pill is-cyan mono">内置聚合网关: /api/v1/mcp/rpc</span>
             </div>
 
-            {filtered.length === 0 ? (
+            {httpViewMode === 'groups' ? (
+              filteredGroups.length === 0 ? (
+                <div className="empty-state">
+                  <Layers size={28} />
+                  <span>暂无匹配的 HTTP 服务分组</span>
+                  {canWrite && (
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button type="button" className="btn" onClick={openOpenApiModal}>
+                        <FileCode2 size={12} /> OpenAPI 预览导入
+                      </button>
+                      <button type="button" className="btn btn-ink" onClick={() => openCreate()}>
+                        <Plus size={12} /> 封装首个 HTTP 接口
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="catalog-grid">
+                  {filteredGroups.map((grp) => {
+                    const gTools = toolsByGroup.get(grp.slug) || [];
+                    return (
+                      <article
+                        key={grp.uid}
+                        className="catalog-card"
+                        onClick={() => {
+                          setSelectedGroupSlug(grp.slug);
+                          setMethodFilter('ALL');
+                          setQuery('');
+                        }}
+                      >
+                        <div className="catalog-card-head">
+                          <div className="catalog-icon">
+                            <FolderOpen size={16} />
+                          </div>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontWeight: 600, fontSize: 13.5, display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {grp.displayName}
+                              </span>
+                              <span className="pill mono" style={{ fontSize: 10.5 }}>{grp.slug}</span>
+                            </div>
+                            <div className="mono muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {grp.baseUrl || `${gTools.length} 个聚合接口`}
+                            </div>
+                          </div>
+                          <span className={`pill ${grp.authReady ? 'is-green' : 'is-amber'}`} style={{ flexShrink: 0 }}>
+                            {grp.authReady ? (
+                              <>
+                                <ShieldCheck size={10} /> {grp.authType !== 'none' ? authTypeLabel(grp.authType) : '已就绪'}
+                              </>
+                            ) : (
+                              <>
+                                <AlertTriangle size={10} /> 待配鉴权
+                              </>
+                            )}
+                          </span>
+                        </div>
+
+                        {!grp.authReady && (
+                          <div className="muted" style={{ fontSize: 11.5, color: 'var(--amber)' }}>
+                            缺少变量：{grp.missingVariables.map((v) => '${' + v + '}').join(', ')}（点下方「鉴权配置」一键注入）
+                          </div>
+                        )}
+
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                          {gTools.slice(0, 4).map((tl) => (
+                            <span key={tl.uid} className="pill mono" style={{ fontSize: 10.5 }}>
+                              {tl.name}
+                            </span>
+                          ))}
+                          {gTools.length > 4 && (
+                            <span className="pill" style={{ fontSize: 10.5 }}>+{gTools.length - 4} 个</span>
+                          )}
+                        </div>
+
+                        <div className="catalog-foot" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className={`btn btn-xs ${!grp.authReady ? 'btn-ink' : ''}`}
+                            onClick={() => openGroupConfig(grp)}
+                          >
+                            <KeyRound size={11} /> 鉴权与变量
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => {
+                              setSelectedGroupSlug(grp.slug);
+                              setMethodFilter('ALL');
+                              setQuery('');
+                            }}
+                          >
+                            管理 {gTools.length} 个工具 <ArrowRight size={11} />
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )
+            ) : filtered.length === 0 ? (
               <div className="empty-state">
                 <Plug size={28} />
                 <span>没有匹配的 MCP 工具</span>
@@ -839,7 +1247,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                     <button type="button" className="btn" onClick={openOpenApiModal}>
                       <FileCode2 size={12} /> OpenAPI 预览导入
                     </button>
-                    <button type="button" className="btn btn-ink" onClick={openCreate}>
+                    <button type="button" className="btn btn-ink" onClick={() => openCreate()}>
                       <Plus size={12} /> 新增首个 MCP 工具
                     </button>
                   </div>
@@ -868,7 +1276,10 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                       </div>
                       <p className="catalog-desc">{tl.description || '点击进入详情页在线试跑与查看调用日志'}</p>
                       <div className="catalog-foot">
-                        <span>{pCount} 个参数 · 调用 {callCount} 次</span>
+                        <span>
+                          <span className="pill mono" style={{ marginRight: 6, fontSize: 10 }}>{effectiveGroupSlug(tl)}</span>
+                          {pCount} 个参数 · 调用 {callCount} 次
+                        </span>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                           在线试跑 <ArrowRight size={11} />
                         </span>
@@ -910,6 +1321,21 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
             </div>
 
             <div className="field-row">
+              <label className="field" style={{ flex: 0.75 }}>
+                <span>所属服务分组（聚合维度）</span>
+                <input
+                  className="input mono"
+                  list="mcp-http-group-suggestions"
+                  value={fGroupName}
+                  onChange={(e) => setFGroupName(e.target.value)}
+                  placeholder="留空按前缀推断，如 jenkins"
+                />
+                <datalist id="mcp-http-group-suggestions">
+                  {httpGroups.map((g) => (
+                    <option key={g.slug} value={g.slug}>{g.displayName}</option>
+                  ))}
+                </datalist>
+              </label>
               <label className="field">
                 <span>工具英文标识（Tool Name）</span>
                 <input
@@ -920,7 +1346,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                   required
                 />
               </label>
-              <label className="field" style={{ flex: 1.4 }}>
+              <label className="field" style={{ flex: 1.3 }}>
                 <span>工具用途描述（告诉 AI 何时调用它）</span>
                 <input
                   className="input"
@@ -1173,6 +1599,9 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
 
               {downstreamTab === 'headers' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div className="muted" style={{ fontSize: 11.5, padding: '6px 9px', borderRadius: 6, background: 'var(--bg)', border: '1px solid var(--border)' }}>
+                    提示：推荐在<strong>所属服务分组的「鉴权与变量配置」</strong>中统一填写 Bearer Token / Basic Auth 账号密码或注入 <code>{'${VAR}'}</code>，无需在每个接口重复配置密钥。
+                  </div>
                   {fHeaderRows.map((h, idx) => (
                     <div key={idx} className="kv-table-row">
                       <input
@@ -1417,6 +1846,19 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
           </div>
         </div>
       </dialog>
+
+      {/* Group Auth & Variables Config Modal */}
+      <McpHttpGroupConfigModal
+        open={groupModalOpen}
+        group={editingGroup}
+        onClose={() => setGroupModalOpen(false)}
+        onSaved={async (saved) => {
+          setGroupModalOpen(false);
+          await load();
+          onDataChanged();
+          flash(`服务分组「${saved.displayName}」鉴权与变量已保存`);
+        }}
+      />
     </div>
   );
 }

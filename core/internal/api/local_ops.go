@@ -2,12 +2,16 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/executor"
+	"github.com/Mrruigege/flowdeck/core/internal/mcp"
+	"github.com/Mrruigege/flowdeck/core/internal/service"
 )
 
 func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
@@ -20,7 +24,7 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"deleted": uid})
 }
 
-// POST /api/v1/bots/{uid}/test — quickly smoke-test a BotAgent with a single prompt.
+// POST /api/v1/bots/{uid}/test — real (or opt-in DryRun) multi-turn test chat against a BotAgent's actual engine.
 func (s *Server) handleTestBot(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	var bot domain.BotAgent
@@ -29,13 +33,36 @@ func (s *Server) handleTestBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Prompt string `json:"prompt"`
-		DryRun bool   `json:"dryRun"`
+		Prompt   string `json:"prompt"`
+		DryRun   bool   `json:"dryRun"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	prompt := strings.TrimSpace(in.Prompt)
+	if prompt == "" && len(in.Messages) > 0 {
+		prompt = strings.TrimSpace(in.Messages[len(in.Messages)-1].Content)
+	}
 	if prompt == "" {
-		prompt = "请用一句话介绍你的角色、可用技能以及你当前的运行环境。"
+		prompt = "请用两句话介绍你的角色职责，并确认你已就绪。"
+	}
+
+	// Build conversational context when prior turns exist
+	fullPrompt := prompt
+	if len(in.Messages) > 1 {
+		var hist strings.Builder
+		hist.WriteString("以下是之前的试聊上下文：\n")
+		for _, m := range in.Messages[:len(in.Messages)-1] {
+			roleLabel := "用户"
+			if m.Role == "assistant" {
+				roleLabel = bot.Name
+			}
+			hist.WriteString(fmt.Sprintf("%s: %s\n", roleLabel, strings.TrimSpace(m.Content)))
+		}
+		hist.WriteString("\n最新用户消息：\n" + prompt)
+		fullPrompt = hist.String()
 	}
 
 	execImpl, err := s.workflow.Registry().Resolve(bot.ExecutorKind, in.DryRun)
@@ -49,30 +76,84 @@ func (s *Server) handleTestBot(w http.ResponseWriter, r *http.Request) {
 		sysBuilder.WriteString(strings.TrimSpace(bot.SystemPrompt) + "\n")
 	}
 	if strings.TrimSpace(bot.SkillUIDsCSV) != "" {
-		uids := strings.Split(bot.SkillUIDsCSV, ",")
-		var skills []domain.SkillDefinition
-		_ = s.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&skills).Error
-		for _, sk := range skills {
-			sysBuilder.WriteString("\n[Skill: " + sk.Name + "]\n" + sk.ContentMd + "\n")
+		uids := splitNonEmptyCSV(bot.SkillUIDsCSV)
+		if len(uids) > 0 {
+			var skills []domain.SkillDefinition
+			_ = s.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&skills).Error
+			for _, sk := range skills {
+				sysBuilder.WriteString("\n[Skill: " + sk.Name + "]\n" + sk.ContentMd + "\n")
+			}
+		}
+	}
+
+	var mcpConfigPath string
+	var servers []domain.MCPServer
+	if strings.TrimSpace(bot.MCPServerUIDsCSV) != "" {
+		if uids := splitNonEmptyCSV(bot.MCPServerUIDsCSV); len(uids) > 0 {
+			_ = s.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&servers).Error
+		}
+	}
+	var httpTools []domain.MCPTool
+	if strings.TrimSpace(bot.MCPToolUIDsCSV) != "" {
+		if uids := splitNonEmptyCSV(bot.MCPToolUIDsCSV); len(uids) > 0 {
+			_ = s.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&httpTools).Error
+		}
+	}
+	if len(servers) > 0 || len(httpTools) > 0 {
+		rpcURL := mcp.ResolveLocalGatewayRPCURL(s.cfg.Addr)
+		if cfgPath, cfgErr := mcp.WriteTempBotMCPConfig(servers, rpcURL, httpTools); cfgErr == nil && cfgPath != "" {
+			mcpConfigPath = cfgPath
+			defer os.Remove(cfgPath)
+		}
+		sysBuilder.WriteString("\n[已挂载 MCP 服务]\n")
+		for _, srv := range servers {
+			sysBuilder.WriteString(fmt.Sprintf("- %s (%s, %d 个工具)\n", srv.Name, srv.Transport, srv.ToolCount))
+		}
+		if len(httpTools) > 0 {
+			groupCounts := map[string]int{}
+			for _, tl := range httpTools {
+				groupCounts[mcp.EffectiveToolGroup(tl)]++
+			}
+			for g, cnt := range groupCounts {
+				sysBuilder.WriteString(fmt.Sprintf("- flowdeck-%s (HTTP聚合MCP, %d 个工具)\n", g, cnt))
+			}
 		}
 	}
 
 	var out strings.Builder
+	var toolCalls []string
+	var resolvedBinary string
+	var promptTokens, completionTokens int
 	start := time.Now()
 	execErr := execImpl.Execute(r.Context(), executor.ExecutionRequest{
-		NodeKey:      "bot_test",
-		NodeName:     "Bot 试聊验证 — " + bot.Name,
-		Prompt:       prompt,
-		SystemPrompt: sysBuilder.String(),
-		Provider:     bot.Provider,
-		Model:        bot.Model,
-		BaseURL:      bot.BaseURL,
-		APIKeyEnv:    bot.APIKeyEnv,
-		DryRun:       in.DryRun,
-		Attempt:      1,
+		NodeKey:       "bot_test",
+		NodeName:      "Bot 试聊验证 — " + bot.Name,
+		Prompt:        fullPrompt,
+		SystemPrompt:  sysBuilder.String(),
+		Provider:      bot.Provider,
+		Model:         bot.Model,
+		BaseURL:       bot.BaseURL,
+		APIKeyEnv:     bot.APIKeyEnv,
+		MCPConfigPath: mcpConfigPath,
+		DryRun:        in.DryRun,
+		Attempt:       1,
 	}, func(ev executor.StreamEvent) {
-		if ev.Type == "text" {
+		switch ev.Type {
+		case "text":
 			out.WriteString(ev.Content)
+		case "tool_call":
+			if bin, ok := ev.Meta["binary"].(string); ok && bin != "" {
+				resolvedBinary = bin
+			} else if ev.Content != "" {
+				toolCalls = append(toolCalls, ev.Content)
+			}
+		case "usage":
+			if pt, ok := ev.Meta["promptTokens"].(int); ok {
+				promptTokens = pt
+			}
+			if ct, ok := ev.Meta["completionTokens"].(int); ok {
+				completionTokens = ct
+			}
 		}
 	})
 	durMs := time.Since(start).Milliseconds()
@@ -81,15 +162,240 @@ func (s *Server) handleTestBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, map[string]any{
+		"botUid":           bot.UID,
+		"botName":          bot.Name,
+		"executorKind":     bot.ExecutorKind,
+		"provider":         bot.Provider,
+		"model":            bot.Model,
+		"binary":           resolvedBinary,
+		"dryRun":           in.DryRun,
+		"durationMs":       durMs,
+		"promptTokens":     promptTokens,
+		"completionTokens": completionTokens,
+		"toolCalls":        toolCalls,
+		"reply":            fallback(strings.TrimSpace(out.String()), "连接正常，但引擎未返回文本内容。"),
+	})
+}
+
+// POST /api/v1/bots/{uid}/test/stream — SSE streaming real-time test chat for a BotAgent.
+func (s *Server) handleTestBotStream(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var bot domain.BotAgent
+	if err := s.db.Where("uid = ?", uid).First(&bot).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	var in struct {
+		Prompt   string `json:"prompt"`
+		DryRun   bool   `json:"dryRun"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	prompt := strings.TrimSpace(in.Prompt)
+	if prompt == "" && len(in.Messages) > 0 {
+		prompt = strings.TrimSpace(in.Messages[len(in.Messages)-1].Content)
+	}
+	if prompt == "" {
+		prompt = "请用两句话说明你的职责，并确认当前运行环境已连通。"
+	}
+
+	fullPrompt := prompt
+	if len(in.Messages) > 1 {
+		var hist strings.Builder
+		hist.WriteString("以下是之前的试聊上下文：\n")
+		for _, m := range in.Messages[:len(in.Messages)-1] {
+			roleLabel := "用户"
+			if m.Role == "assistant" {
+				roleLabel = bot.Name
+			}
+			hist.WriteString(fmt.Sprintf("%s: %s\n", roleLabel, strings.TrimSpace(m.Content)))
+		}
+		hist.WriteString("\n最新用户消息：\n" + prompt)
+		fullPrompt = hist.String()
+	}
+
+	execImpl, err := s.workflow.Registry().Resolve(bot.ExecutorKind, in.DryRun)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	sendSSE := func(eventType string, payload any) {
+		b, mErr := json.Marshal(payload)
+		if mErr != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, string(b))
+		flusher.Flush()
+	}
+
+	var sysBuilder strings.Builder
+	if strings.TrimSpace(bot.SystemPrompt) != "" {
+		sysBuilder.WriteString(strings.TrimSpace(bot.SystemPrompt) + "\n")
+	}
+	if strings.TrimSpace(bot.SkillUIDsCSV) != "" {
+		uids := splitNonEmptyCSV(bot.SkillUIDsCSV)
+		if len(uids) > 0 {
+			var skills []domain.SkillDefinition
+			_ = s.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&skills).Error
+			for _, sk := range skills {
+				sysBuilder.WriteString("\n[Skill: " + sk.Name + "]\n" + sk.ContentMd + "\n")
+			}
+		}
+	}
+
+	var mcpConfigPath string
+	var servers []domain.MCPServer
+	if strings.TrimSpace(bot.MCPServerUIDsCSV) != "" {
+		if uids := splitNonEmptyCSV(bot.MCPServerUIDsCSV); len(uids) > 0 {
+			_ = s.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&servers).Error
+		}
+	}
+	var httpTools []domain.MCPTool
+	if strings.TrimSpace(bot.MCPToolUIDsCSV) != "" {
+		if uids := splitNonEmptyCSV(bot.MCPToolUIDsCSV); len(uids) > 0 {
+			_ = s.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&httpTools).Error
+		}
+	}
+	if len(servers) > 0 || len(httpTools) > 0 {
+		rpcURL := mcp.ResolveLocalGatewayRPCURL(s.cfg.Addr)
+		if cfgPath, cfgErr := mcp.WriteTempBotMCPConfig(servers, rpcURL, httpTools); cfgErr == nil && cfgPath != "" {
+			mcpConfigPath = cfgPath
+			defer os.Remove(cfgPath)
+		}
+		sysBuilder.WriteString("\n[已挂载 MCP 服务]\n")
+		for _, srv := range servers {
+			sysBuilder.WriteString(fmt.Sprintf("- %s (%s, %d 个工具)\n", srv.Name, srv.Transport, srv.ToolCount))
+		}
+		if len(httpTools) > 0 {
+			groupCounts := map[string]int{}
+			for _, tl := range httpTools {
+				groupCounts[mcp.EffectiveToolGroup(tl)]++
+			}
+			for g, cnt := range groupCounts {
+				sysBuilder.WriteString(fmt.Sprintf("- flowdeck-%s (HTTP聚合MCP, %d 个工具)\n", g, cnt))
+			}
+		}
+	}
+
+	sendSSE("agent_start", map[string]any{
 		"botUid":       bot.UID,
 		"botName":      bot.Name,
-		"executorKind": bot.ExecutorKind,
+		"roleKey":      bot.RoleKey,
+		"executorKind": string(bot.ExecutorKind),
 		"provider":     bot.Provider,
 		"model":        bot.Model,
-		"dryRun":       in.DryRun,
-		"durationMs":   durMs,
-		"reply":        fallback(strings.TrimSpace(out.String()), "连接正常，Bot 已就绪。"),
 	})
+
+	var out strings.Builder
+	var resolvedBinary string
+	var promptTokens, completionTokens int
+	trace := service.NewTraceCollector()
+	start := time.Now()
+	execErr := execImpl.Execute(r.Context(), executor.ExecutionRequest{
+		NodeKey:       "bot_test",
+		NodeName:      "Bot 试聊验证 — " + bot.Name,
+		Prompt:        fullPrompt,
+		SystemPrompt:  sysBuilder.String(),
+		Provider:      bot.Provider,
+		Model:         bot.Model,
+		BaseURL:       bot.BaseURL,
+		APIKeyEnv:     bot.APIKeyEnv,
+		MCPConfigPath: mcpConfigPath,
+		DryRun:        in.DryRun,
+		Attempt:       1,
+	}, func(ev executor.StreamEvent) {
+		trace.Observe(ev)
+		switch ev.Type {
+		case "text":
+			out.WriteString(ev.Content)
+			sendSSE("text", map[string]any{"delta": ev.Content})
+		case "thinking":
+			if !strings.HasPrefix(ev.Content, "[stderr]") {
+				sendSSE("thinking", map[string]any{"delta": ev.Content})
+			}
+		case "tool_call":
+			if bin, ok := ev.Meta["binary"].(string); ok && bin != "" {
+				resolvedBinary = bin
+			}
+			if internal, ok := ev.Meta["internal"].(bool); ok && internal {
+				return
+			}
+			sendSSE("tool_call", map[string]any{
+				"id":      ev.Meta["id"],
+				"kind":    ev.Meta["kind"],
+				"server":  ev.Meta["server"],
+				"name":    ev.Meta["tool"],
+				"summary": ev.Meta["summary"],
+				"status":  ev.Meta["status"],
+				"content": ev.Content,
+			})
+		case "tool_result":
+			sendSSE("tool_result", map[string]any{
+				"id":      ev.Meta["id"],
+				"status":  ev.Meta["status"],
+				"isError": ev.Meta["isError"],
+				"output":  ev.Content,
+			})
+		case "usage":
+			if pt, ok := ev.Meta["promptTokens"].(int); ok {
+				promptTokens = pt
+			}
+			if ct, ok := ev.Meta["completionTokens"].(int); ok {
+				completionTokens = ct
+			}
+			sendSSE("usage", map[string]any{
+				"promptTokens":     promptTokens,
+				"completionTokens": completionTokens,
+			})
+		}
+	})
+	durMs := time.Since(start).Milliseconds()
+	toolSteps, thinkingText := trace.Finalize(execErr != nil)
+	if execErr != nil {
+		sendSSE("error", map[string]any{
+			"error":      execErr.Error(),
+			"durationMs": durMs,
+			"toolSteps":  toolSteps,
+			"thinking":   thinkingText,
+		})
+		return
+	}
+	sendSSE("done", map[string]any{
+		"botUid":           bot.UID,
+		"botName":          bot.Name,
+		"binary":           resolvedBinary,
+		"durationMs":       durMs,
+		"promptTokens":     promptTokens,
+		"completionTokens": completionTokens,
+		"toolSteps":        toolSteps,
+		"thinking":         thinkingText,
+		"reply":            fallback(strings.TrimSpace(out.String()), "连接正常，但引擎未返回文本内容。"),
+	})
+}
+
+func splitNonEmptyCSV(csv string) []string {
+	parts := strings.Split(csv, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func (s *Server) handleUpdateMemory(w http.ResponseWriter, r *http.Request) {
@@ -141,4 +447,15 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, map[string]any{"deleted": uid})
+}
+
+// POST /api/v1/runs/{uid}/apply — commits any pending Worktree edits and merges them into the original repository.
+func (s *Server) handleApplyRunToRepo(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	res, err := s.workflow.ApplyRunToRepo(r.Context(), uid)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, res)
 }

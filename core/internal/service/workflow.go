@@ -13,6 +13,7 @@ import (
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/executor"
+	"github.com/Mrruigege/flowdeck/core/internal/mcp"
 	"github.com/Mrruigege/flowdeck/core/internal/notify"
 	"github.com/Mrruigege/flowdeck/core/internal/worktree"
 	"github.com/google/uuid"
@@ -23,6 +24,9 @@ type GraphNode struct {
 	Key          string      `json:"key"`
 	Name         string      `json:"name"`
 	Type         string      `json:"type"` // ai | auto_gate | human_gate | parallel
+	TaskKind     string      `json:"taskKind,omitempty"`    // design | implement | review | test | custom
+	StagePrompt  string      `json:"stagePrompt,omitempty"` // Explicit per-stage SOP & deliverable instructions
+	AllowWrite   *bool       `json:"allowWrite,omitempty"`  // nil => inferred from taskKind (design/review=false, implement/test=true)
 	Role         string      `json:"role,omitempty"`
 	BotUID       string      `json:"botUid,omitempty"`
 	ArtifactKind string      `json:"artifactKind,omitempty"`
@@ -63,12 +67,13 @@ type stageOutcome struct {
 }
 
 type WorkflowService struct {
-	db       *gorm.DB
-	dataDir  string
-	registry *executor.Registry
-	wtMgr    *worktree.Manager
-	broker   *EventBroker
-	notifier *notify.Dispatcher
+	db                 *gorm.DB
+	dataDir            string
+	localGatewayRPCURL string
+	registry           *executor.Registry
+	wtMgr              *worktree.Manager
+	broker             *EventBroker
+	notifier           *notify.Dispatcher
 
 	bgWG sync.WaitGroup
 }
@@ -81,13 +86,58 @@ func NewWorkflowService(db *gorm.DB, dataDir string, reg *executor.Registry, bro
 		broker = NewEventBroker()
 	}
 	return &WorkflowService{
-		db:       db,
-		dataDir:  dataDir,
-		registry: reg,
-		wtMgr:    worktree.NewManager(dataDir),
-		broker:   broker,
-		notifier: notify.NewDispatcher(db, nil),
+		db:                 db,
+		dataDir:            dataDir,
+		localGatewayRPCURL: mcp.ResolveLocalGatewayRPCURL(os.Getenv("FLOWDECK_ADDR")),
+		registry:           reg,
+		wtMgr:              worktree.NewManager(dataDir),
+		broker:             broker,
+		notifier:           notify.NewDispatcher(db, nil),
 	}
+}
+
+func (s *WorkflowService) SetLocalGatewayRPCURL(rpcURL string) {
+	if strings.TrimSpace(rpcURL) != "" {
+		s.localGatewayRPCURL = strings.TrimSpace(rpcURL)
+	}
+}
+
+func (s *WorkflowService) writeBotMCPConfig(bot *domain.BotAgent) string {
+	if bot == nil {
+		return ""
+	}
+	var servers []domain.MCPServer
+	if strings.TrimSpace(bot.MCPServerUIDsCSV) != "" {
+		var uids []string
+		for _, p := range strings.Split(bot.MCPServerUIDsCSV, ",") {
+			if v := strings.TrimSpace(p); v != "" {
+				uids = append(uids, v)
+			}
+		}
+		if len(uids) > 0 {
+			_ = s.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&servers).Error
+		}
+	}
+	var httpTools []domain.MCPTool
+	if strings.TrimSpace(bot.MCPToolUIDsCSV) != "" {
+		var uids []string
+		for _, p := range strings.Split(bot.MCPToolUIDsCSV, ",") {
+			if v := strings.TrimSpace(p); v != "" {
+				uids = append(uids, v)
+			}
+		}
+		if len(uids) > 0 {
+			_ = s.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&httpTools).Error
+		}
+	}
+	if len(servers) == 0 && len(httpTools) == 0 {
+		return ""
+	}
+	cfgPath, cfgErr := mcp.WriteTempBotMCPConfig(servers, s.localGatewayRPCURL, httpTools)
+	if cfgErr != nil {
+		return ""
+	}
+	return cfgPath
 }
 
 func (s *WorkflowService) Notifier() *notify.Dispatcher {
@@ -292,18 +342,40 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 			}).Error
 			_ = s.db.Model(&req).Update("status", "WAITING_REVIEW").Error
 
+			isFinalGate := idx >= len(graph.Nodes)-1
+			nextStageName := ""
+			if !isFinalGate {
+				nextStageName = fallback(graph.Nodes[idx+1].Name, graph.Nodes[idx+1].Key)
+			}
+			resolvedRejectTarget := strings.TrimSpace(node.RejectTarget)
+			if resolvedRejectTarget == "" && idx > 0 {
+				resolvedRejectTarget = graph.Nodes[idx-1].Key
+			}
+			rejectTargetName := resolvedRejectTarget
+			if rIdx := findNodeIndex(graph.Nodes, resolvedRejectTarget); rIdx >= 0 {
+				rejectTargetName = fallback(graph.Nodes[rIdx].Name, graph.Nodes[rIdx].Key)
+			}
+
 			gateMeta := map[string]any{
-				"stageUid":     stage.UID,
-				"stageName":    nodeName,
-				"nodeKey":      node.Key,
-				"attempt":      attempt,
-				"branchName":   run.BranchName,
-				"rejectTarget": fallback(node.RejectTarget, "implement"),
-				"gateStatus":   "WAITING_APPROVAL",
+				"stageUid":         stage.UID,
+				"stageName":        nodeName,
+				"nodeKey":          node.Key,
+				"attempt":          attempt,
+				"branchName":       run.BranchName,
+				"diffReview":       node.DiffReview,
+				"isFinalGate":      isFinalGate,
+				"nextStageName":    nextStageName,
+				"rejectTarget":     resolvedRejectTarget,
+				"rejectTargetName": rejectTargetName,
+				"gateStatus":       "WAITING_APPROVAL",
 			}
 			if diffArt != nil {
 				gateMeta["diffTitle"] = diffArt.Title
 				gateMeta["artifactUid"] = diffArt.UID
+			}
+			gateContent := fmt.Sprintf("阶段「%s」等待人工确认：确认通过后将自动进入下一阶段「%s」，或打回「%s」重新修改。", nodeName, nextStageName, fallback(rejectTargetName, "上一阶段"))
+			if isFinalGate {
+				gateContent = fmt.Sprintf("最终阶段「%s」已就绪，请审阅产物与代码变更后决定确认完结需求，或打回「%s」继续修改。", nodeName, fallback(rejectTargetName, "上一阶段"))
 			}
 			_, _ = s.AppendGroupMessage(GroupMessageInput{
 				RequirementUID: req.UID,
@@ -312,8 +384,8 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 				NodeKey:        node.Key,
 				MsgKind:        "gate_card",
 				SenderType:     "system",
-				SenderName:     "人工审批卡点",
-				Content:        fmt.Sprintf("阶段「%s」已就绪，请审阅产物与 Git Diff 后决定通过进入下一阶段，或打回修改。", nodeName),
+				SenderName:     "人工确认卡点",
+				Content:        gateContent,
 				Meta:           gateMeta,
 			})
 
@@ -446,9 +518,10 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 		MsgKind:        "stage_event",
 		SenderType:     "system",
 		SenderName:     "流程引擎",
-		Content:        "🎉 流水线全部阶段已顺利完成！你可以随时在群里 @任意机器人 继续追问或验证。",
+		Content:        "🎉 流水线全部阶段已顺利完成！",
 		Meta:           map[string]any{"runStatus": "APPROVED"},
 	})
+	s.autoApplyRunToRepo(ctx, &run, &req)
 	s.broker.Publish(run.UID, RunEvent{
 		Type:    "done",
 		Content: "流水线全部阶段已完成",
@@ -637,6 +710,7 @@ func (s *WorkflowService) executeSingleNode(
 		env["FLOWDECK_TARGET_RUNNER_TAG"] = bot.RunnerTag
 	}
 
+	stagePolicy := resolveStagePolicy(node)
 	execReq := executor.ExecutionRequest{
 		RunUID:   run.UID,
 		StageUID: stage.UID,
@@ -646,6 +720,7 @@ func (s *WorkflowService) executeSingleNode(
 		WorkDir:  fallback(run.WorktreePath, run.RepoPath),
 		Provider: stage.Provider,
 		Model:    stage.Model,
+		ReadOnly: !stagePolicy.AllowWrite,
 		DryRun:   run.DryRun,
 		Attempt:  attempt,
 		Env:      env,
@@ -654,17 +729,39 @@ func (s *WorkflowService) executeSingleNode(
 		execReq.SystemPrompt = composeBotSystemPrompt(s.db, bot)
 		execReq.BaseURL = bot.BaseURL
 		execReq.APIKeyEnv = bot.APIKeyEnv
+		if cfgPath := s.writeBotMCPConfig(bot); cfgPath != "" {
+			execReq.MCPConfigPath = cfgPath
+			defer os.Remove(cfgPath)
+		}
 	}
 
 	var textBuf, logBuf strings.Builder
 	var promptTokens, completionTokens int
+	trace := NewTraceCollector()
+
+	s.broker.Publish(run.UID, RunEvent{
+		StageUID: stage.UID,
+		NodeKey:  node.Key,
+		Type:     "stage_status",
+		Content:  fmt.Sprintf("开始执行阶段「%s」", nodeName),
+		Meta: map[string]any{
+			"stageStatus":  "RUNNING",
+			"stageName":    nodeName,
+			"botUid":       stage.BotUID,
+			"botName":      fallback(stage.BotName, fallback(node.Role, "AI 机器人")),
+			"roleKey":      stage.RoleKey,
+			"executorKind": string(stage.ExecutorKind),
+		},
+	})
+
 	start := time.Now()
 	execErr := execImpl.Execute(ctx, execReq, func(ev executor.StreamEvent) {
+		trace.Observe(ev)
 		switch ev.Type {
 		case "text":
 			textBuf.WriteString(ev.Content)
 			logBuf.WriteString(ev.Content)
-		case "thinking", "tool_call":
+		case "thinking", "tool_call", "tool_result":
 			logBuf.WriteString("[" + ev.Type + "] " + ev.Content + "\n")
 		case "usage":
 			if pt, ok := ev.Meta["promptTokens"].(int); ok {
@@ -684,6 +781,7 @@ func (s *WorkflowService) executeSingleNode(
 	})
 	finished := time.Now().UTC()
 	durMs := time.Since(start).Milliseconds()
+	toolSteps, thinkingText := trace.Finalize(execErr != nil)
 
 	if execErr != nil {
 		_ = s.db.Model(&stage).Updates(map[string]any{
@@ -712,7 +810,7 @@ func (s *WorkflowService) executeSingleNode(
 		"finished_at":       &finished,
 	}).Error
 
-	artKind := fallback(node.ArtifactKind, "SUMMARY")
+	artKind := fallback(node.ArtifactKind, stagePolicy.DefaultArtifactKind)
 	_ = s.db.Create(&domain.Artifact{
 		UID:            "art_" + uuid.NewString()[:8],
 		RunUID:         run.UID,
@@ -766,6 +864,8 @@ func (s *WorkflowService) executeSingleNode(
 			"provider":         stage.Provider,
 			"artifactKind":     artKind,
 			"diffTitle":        capturedDiffTitle,
+			"toolSteps":        toolSteps,
+			"thinking":         thinkingText,
 		},
 	})
 
@@ -850,6 +950,7 @@ func (s *WorkflowService) DecideHumanGate(ctx context.Context, runUID, decision,
 				"finished_at": &now,
 			}).Error
 			_ = s.db.Model(&req).Update("status", "DONE").Error
+			s.autoApplyRunToRepo(ctx, &run, &req)
 			s.broker.Publish(run.UID, RunEvent{
 				StageUID: gateStage.UID,
 				NodeKey:  run.CurrentNodeKey,
@@ -876,9 +977,9 @@ func (s *WorkflowService) DecideHumanGate(ctx context.Context, runUID, decision,
 	_ = s.db.Where("run_uid = ? AND resolved = ?", run.UID, false).Order("id ASC").Find(&comments).Error
 
 	var fb strings.Builder
-	fb.WriteString("【审阅打回意见 — 请逐项修复后重新生成 Diff】\n")
+	fb.WriteString("【人工确认打回意见 — 请根据以下修改意见逐项调整并重新输出】\n")
 	if strings.TrimSpace(comment) != "" {
-		fb.WriteString(fmt.Sprintf("- 总体意见（%s）：%s\n", author, strings.TrimSpace(comment)))
+		fb.WriteString(fmt.Sprintf("- 驳回意见（%s）：%s\n", author, strings.TrimSpace(comment)))
 	}
 	for _, c := range comments {
 		fb.WriteString(fmt.Sprintf("- 行内批注 [%s:%d (%s)] by %s: %s\n", c.FilePath, c.LineNumber, c.Side, c.Author, c.Body))
@@ -893,11 +994,14 @@ func (s *WorkflowService) DecideHumanGate(ctx context.Context, runUID, decision,
 	}
 
 	gateIdx := findNodeIndex(graph.Nodes, run.CurrentNodeKey)
-	targetKey := "implement"
-	if gateIdx >= 0 && graph.Nodes[gateIdx].RejectTarget != "" {
-		targetKey = graph.Nodes[gateIdx].RejectTarget
+	targetIdx := -1
+	if gateIdx >= 0 && strings.TrimSpace(graph.Nodes[gateIdx].RejectTarget) != "" {
+		targetIdx = findNodeIndex(graph.Nodes, graph.Nodes[gateIdx].RejectTarget)
 	}
-	targetIdx := findNodeIndex(graph.Nodes, targetKey)
+	if targetIdx < 0 && gateIdx > 0 {
+		// Default fallback: return to the immediately preceding stage (e.g. Design Gate -> Design)
+		targetIdx = gateIdx - 1
+	}
 	if targetIdx < 0 {
 		targetIdx = 0
 	}
@@ -1003,6 +1107,72 @@ func (s *WorkflowService) RefreshDiff(ctx context.Context, runUID string) (*doma
 		return nil, fmt.Errorf("run has no attached git worktree")
 	}
 	return s.captureAndStoreDiff(ctx, &run, "")
+}
+
+// ApplyRunToRepo commits any pending changes in the run's Worktree and merges the branch back into the original repo.
+func (s *WorkflowService) ApplyRunToRepo(ctx context.Context, runUID string) (*worktree.ApplyResult, error) {
+	var run domain.WorkflowRun
+	if err := s.db.Where("uid = ?", runUID).First(&run).Error; err != nil {
+		return nil, fmt.Errorf("workflow run not found")
+	}
+	if strings.TrimSpace(run.RepoPath) == "" || strings.TrimSpace(run.BranchName) == "" {
+		return nil, fmt.Errorf("该任务未绑定本地 Git 仓库或工作区分支，无法合并代码")
+	}
+	var req domain.Requirement
+	_ = s.db.Where("uid = ?", run.RequirementUID).First(&req).Error
+
+	commitMsg := fmt.Sprintf("feat(%s): %s", fallback(req.Code, run.UID), fallback(req.Title, "FlowDeck workflow changes"))
+	res, err := s.wtMgr.ApplyToRepo(ctx, run.RepoPath, run.WorktreePath, run.BranchName, commitMsg)
+	if err != nil {
+		return nil, err
+	}
+	if res.Merged && res.CommitSHA != "" {
+		_ = s.db.Model(&run).Update("merged_commit", res.CommitSHA).Error
+	}
+
+	prefix := "📦 "
+	if res.NeedsManual {
+		prefix = "⚠️ "
+	}
+	if req.UID != "" {
+		_, _ = s.AppendGroupMessage(GroupMessageInput{
+			RequirementUID: req.UID,
+			RunUID:         run.UID,
+			MsgKind:        "stage_event",
+			SenderType:     "system",
+			SenderName:     "Git 合并",
+			Content:        prefix + res.Message,
+			Meta: map[string]any{
+				"merged":       res.Merged,
+				"needsManual":  res.NeedsManual,
+				"commitSha":    res.CommitSHA,
+				"branchName":   res.BranchName,
+				"targetBranch": res.TargetBranch,
+				"filesChanged": res.FilesChanged,
+			},
+		})
+	}
+	return res, nil
+}
+
+// autoApplyRunToRepo automatically commits and merges real (non-sandbox) Worktree changes into the user's repo on completion.
+func (s *WorkflowService) autoApplyRunToRepo(ctx context.Context, run *domain.WorkflowRun, req *domain.Requirement) {
+	if run == nil || run.DryRun || strings.TrimSpace(run.RepoPath) == "" || strings.TrimSpace(run.BranchName) == "" {
+		return
+	}
+	if s.dataDir != "" && strings.HasPrefix(run.RepoPath, filepath.Join(s.dataDir, "sandboxes")) {
+		return
+	}
+	if _, err := s.ApplyRunToRepo(ctx, run.UID); err != nil && req != nil && req.UID != "" {
+		_, _ = s.AppendGroupMessage(GroupMessageInput{
+			RequirementUID: req.UID,
+			RunUID:         run.UID,
+			MsgKind:        "stage_event",
+			SenderType:     "system",
+			SenderName:     "Git 合并",
+			Content:        fmt.Sprintf("⚠️ 自动同步代码到原仓库失败：%v（改动仍保留在分支 %s）", err, run.BranchName),
+		})
+	}
 }
 
 func (s *WorkflowService) GetRunDetail(runUID string) (*RunDetail, error) {
@@ -1243,14 +1413,55 @@ func (s *WorkflowService) resolveBotForRole(roleKey, spaceUID string) *domain.Bo
 }
 
 func (s *WorkflowService) buildStagePrompt(run *domain.WorkflowRun, req *domain.Requirement, node GraphNode, reviewFeedback string) string {
+	// Load all prior completed stages for this run (exact cross-bot handoff chain)
+	var completedStages []domain.StageExecution
+	_ = s.db.Where("run_uid = ? AND status IN ?", run.UID, []string{"COMPLETED", "APPROVED"}).Order("id ASC").Find(&completedStages).Error
+
+	// Load recent user clarifications & @Bot discussions from the requirement group chat
+	var allMsgs []domain.RequirementMessage
+	_ = s.db.Where("requirement_uid = ? AND msg_kind = ?", req.UID, "text").Order("id ASC").Find(&allMsgs).Error
+	var discussionMsgs []domain.RequirementMessage
+	for idx, m := range allMsgs {
+		// Skip the opening requirement brief (already included below) and stage outputs (included in completedStages)
+		if idx == 0 && m.SenderType == "user" {
+			continue
+		}
+		if m.StageUID != "" {
+			continue
+		}
+		discussionMsgs = append(discussionMsgs, m)
+	}
+	if len(discussionMsgs) > 10 {
+		discussionMsgs = discussionMsgs[len(discussionMsgs)-10:]
+	}
+
+	// Load unresolved inline Diff comments if any
+	var comments []domain.DiffComment
+	_ = s.db.Where("run_uid = ?", run.UID).Order("id ASC").Find(&comments).Error
+
+	// Persist FULL untruncated dossier inside `<worktree>/.flowdeck/handoff.md` (git-excluded)
+	handoffPath := s.syncWorktreeHandoffDossier(run, req, completedStages, discussionMsgs, comments)
+
+	stagePolicy := resolveStagePolicy(node)
+	modeLabel := "可写入代码（当前隔离 Worktree）"
+	if !stagePolicy.AllowWrite {
+		modeLabel = "只读模式（严禁修改业务代码文件）"
+	}
+
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("# 需求 [%s] %s\n", req.Code, req.Title))
 	if req.Description != "" {
 		b.WriteString(req.Description + "\n")
 	}
-	b.WriteString(fmt.Sprintf("\n当前阶段: %s (%s)\n", fallback(node.Name, node.Key), node.Key))
+	b.WriteString(fmt.Sprintf("\n## 本阶段明确任务与交付要求\n- 阶段名称: %s（%s）\n- 执行权限: %s\n", fallback(node.Name, node.Key), stagePolicy.Label, modeLabel))
 	if run.BranchName != "" {
-		b.WriteString(fmt.Sprintf("Worktree 分支: %s\n", run.BranchName))
+		b.WriteString(fmt.Sprintf("- 隔离 Git 分支: `%s`\n", run.BranchName))
+	}
+	if handoffPath != "" {
+		b.WriteString("- 完整上下文档案: `.flowdeck/handoff.md`（已自动 git-exclude；如需核对上游完整未截断记录可直接读取）\n")
+	}
+	if strings.TrimSpace(stagePolicy.Prompt) != "" {
+		b.WriteString("\n### 阶段指令 (SOP)\n" + strings.TrimSpace(stagePolicy.Prompt) + "\n")
 	}
 
 	if req.ProjectUID != "" {
@@ -1279,21 +1490,67 @@ func (s *WorkflowService) buildStagePrompt(run *domain.WorkflowRun, req *domain.
 		}
 	}
 
-	var artifacts []domain.Artifact
-	_ = s.db.Where("run_uid = ? AND kind != ?", run.UID, "GIT_DIFF").Order("id ASC").Find(&artifacts).Error
-	if len(artifacts) > 0 {
-		b.WriteString("\n## 前置阶段产物\n")
-		for _, a := range artifacts {
-			content := a.Content
-			if len(content) > 2000 {
-				content = content[:2000] + "\n...(truncated)"
+	// Include user clarifications & group discussions so no mid-flight requirement change is lost
+	if len(discussionMsgs) > 0 {
+		b.WriteString("\n## 需求群聊补充讨论与用户澄清\n")
+		for _, m := range discussionMsgs {
+			b.WriteString(fmt.Sprintf("- **%s**: %s\n", m.SenderName, truncateRunes(strings.TrimSpace(m.Content), 1200)))
+		}
+	}
+
+	// Cross-bot handoff chain: include every completed upstream stage's Bot identity and generous rune-safe output
+	if len(completedStages) > 0 {
+		b.WriteString("\n## 上游机器人交接上下文（请基于以下前置结论继续工作，不要丢弃上下文或重复造轮子）\n")
+		for idx, st := range completedStages {
+			executorLabel := fallback(st.BotName, fallback(st.RoleKey, "上游机器人"))
+			if st.Provider != "" {
+				executorLabel += " · " + st.Provider
 			}
-			b.WriteString(fmt.Sprintf("### %s (%s)\n%s\n\n", a.Title, a.Kind, content))
+			b.WriteString(fmt.Sprintf("\n### 上游阶段 %d：%s（执行者：%s，第 %d 次尝试）\n", idx+1, st.NodeName, executorLabel, st.Attempt))
+			out := strings.TrimSpace(st.OutputSummary)
+			if out != "" {
+				b.WriteString(truncateRunes(out, 6000) + "\n")
+			} else {
+				b.WriteString("（该阶段无文本摘要，请直接检查当前 Worktree 代码变更）\n")
+			}
+		}
+	} else {
+		// Fallback to non-diff artifacts if stage rows aren't present
+		var artifacts []domain.Artifact
+		_ = s.db.Where("run_uid = ? AND kind != ?", run.UID, "GIT_DIFF").Order("id ASC").Find(&artifacts).Error
+		if len(artifacts) > 0 {
+			b.WriteString("\n## 前置阶段产物\n")
+			for _, a := range artifacts {
+				b.WriteString(fmt.Sprintf("### %s (%s)\n%s\n\n", a.Title, a.Kind, truncateRunes(a.Content, 6000)))
+			}
+		}
+	}
+
+	// Live Worktree code changes so downstream Review/QA/Follow-up bots immediately see what upstream wrote!
+	if statText, diffText := s.captureLiveWorktreeSummary(run); statText != "" {
+		b.WriteString("\n## 当前 Worktree 实际代码变更（上游机器人已写入分支）\n")
+		b.WriteString(statText + "\n")
+		if diffText != "" {
+			b.WriteString("```diff\n" + diffText + "\n```\n")
+		}
+	}
+
+	// Unresolved inline Diff review comments
+	var openComments []domain.DiffComment
+	for _, c := range comments {
+		if !c.Resolved {
+			openComments = append(openComments, c)
+		}
+	}
+	if len(openComments) > 0 {
+		b.WriteString("\n## 待处理的行内代码批注\n")
+		for _, c := range openComments {
+			b.WriteString(fmt.Sprintf("- `%s:%d` (%s): %s\n", c.FilePath, c.LineNumber, c.Author, c.Body))
 		}
 	}
 
 	if strings.TrimSpace(reviewFeedback) != "" {
-		b.WriteString("\n" + strings.TrimSpace(reviewFeedback) + "\n")
+		b.WriteString("\n## 本次打回与修正要求\n" + strings.TrimSpace(reviewFeedback) + "\n")
 	}
 	return b.String()
 }

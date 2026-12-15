@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
+	"github.com/Mrruigege/flowdeck/core/internal/mcp"
 	"github.com/Mrruigege/flowdeck/core/internal/notify"
 	"github.com/Mrruigege/flowdeck/core/internal/service"
 	"github.com/google/uuid"
@@ -68,6 +69,7 @@ func (s *Server) handleCreateMCPTool(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		SpaceUID        string       `json:"spaceUid"`
 		Scope           domain.Scope `json:"scope"`
+		GroupName       string       `json:"groupName"`
 		Name            string       `json:"name"`
 		Description     string       `json:"description"`
 		Method          string       `json:"method"`
@@ -95,10 +97,13 @@ func (s *Server) handleCreateMCPTool(w http.ResponseWriter, r *http.Request) {
 			spaceUID = sp.UID
 		}
 	}
+	groupSlug := normalizeGroupSlug(fallback(strings.TrimSpace(in.GroupName), mcp.InferToolGroupSlug(in.Name)))
+	s.ensureMCPHttpGroup(groupSlug, strings.TrimSpace(in.URLTemplate))
 	tool := domain.MCPTool{
 		UID:             "mcp_" + uuid.NewString()[:8],
 		SpaceUID:        spaceUID,
 		Scope:           scope,
+		GroupName:       groupSlug,
 		Name:            strings.TrimSpace(in.Name),
 		Description:     fallback(strings.TrimSpace(in.Description), "Zero-code HTTP MCP tool"),
 		Method:          fallback(strings.ToUpper(strings.TrimSpace(in.Method)), "GET"),
@@ -123,6 +128,7 @@ func (s *Server) handleUpdateMCPTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
+		GroupName       *string `json:"groupName"`
 		Name            *string `json:"name"`
 		Description     *string `json:"description"`
 		Method          *string `json:"method"`
@@ -137,6 +143,11 @@ func (s *Server) handleUpdateMCPTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updates := map[string]any{}
+	if in.GroupName != nil && strings.TrimSpace(*in.GroupName) != "" {
+		slug := normalizeGroupSlug(*in.GroupName)
+		updates["group_name"] = slug
+		s.ensureMCPHttpGroup(slug, existing.URLTemplate)
+	}
 	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
 		updates["name"] = strings.TrimSpace(*in.Name)
 	}
@@ -401,6 +412,7 @@ func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request
 		BaseURL           string   `json:"baseUrl"`
 		HeadersJSON       string   `json:"headersJson"`
 		Prefix            string   `json:"prefix"`
+		GroupName         string   `json:"groupName"`
 		SpecJSON          string   `json:"specJson"`
 		SpecURL           string   `json:"specUrl"`
 		SelectedNames     []string `json:"selectedNames"`
@@ -429,6 +441,9 @@ func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request
 		overwrite = *in.OverwriteExisting
 	}
 
+	groupSlug := normalizeGroupSlug(fallback(strings.TrimSpace(in.GroupName), fallback(strings.TrimSpace(in.Prefix), parsed.SpecTitle)))
+	s.ensureMCPHttpGroup(groupSlug, parsed.SuggestedBaseURL)
+
 	imported := make([]domain.MCPTool, 0)
 	skipped := 0
 	for _, cand := range parsed.Tools {
@@ -442,6 +457,7 @@ func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request
 				continue
 			}
 			_ = s.db.Model(&existing).Updates(map[string]any{
+				"group_name":        groupSlug,
 				"description":       cand.Description,
 				"method":            cand.Method,
 				"url_template":      cand.URLTemplate,
@@ -455,6 +471,7 @@ func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request
 				UID:             "mcp_" + uuid.NewString()[:8],
 				SpaceUID:        "spc_team_default",
 				Scope:           domain.ScopeTeam,
+				GroupName:       groupSlug,
 				Name:            cand.ToolName,
 				Description:     cand.Description,
 				Method:          cand.Method,

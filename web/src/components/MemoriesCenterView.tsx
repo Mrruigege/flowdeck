@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { BookOpen, FolderGit2, Globe, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { BookOpen, FolderGit2, Globe, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { fetchAPI } from '../api';
 import type { MemoryItem, Project } from '../types';
 
@@ -18,6 +18,8 @@ const CATEGORIES = [
 
 export function MemoriesCenterView({ memories, projects, onDataChanged }: MemoriesCenterViewProps) {
   const [filterKey, setFilterKey] = useState<string>('ALL'); // ALL | GLOBAL | <projectUid>
+  const [catFilter, setCatFilter] = useState<string>('ALL');
+  const [query, setQuery] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<MemoryItem | null>(null);
   const [title, setTitle] = useState('');
@@ -42,10 +44,17 @@ export function MemoriesCenterView({ memories, projects, onDataChanged }: Memori
   }, [projects]);
 
   const filtered = useMemo(() => {
-    if (filterKey === 'ALL') return memories;
-    if (filterKey === 'GLOBAL') return memories.filter((m) => !m.projectUid);
-    return memories.filter((m) => m.projectUid === filterKey);
-  }, [memories, filterKey]);
+    const q = query.trim().toLowerCase();
+    return memories.filter((m) => {
+      if (filterKey === 'GLOBAL' && m.projectUid) return false;
+      if (filterKey !== 'ALL' && filterKey !== 'GLOBAL' && m.projectUid !== filterKey) return false;
+      if (catFilter !== 'ALL' && m.category !== catFilter) return false;
+      if (!q) return true;
+      return m.title.toLowerCase().includes(q) || m.content.toLowerCase().includes(q);
+    });
+  }, [memories, filterKey, catFilter, query]);
+
+  const globalCount = useMemo(() => memories.filter((m) => !m.projectUid).length, [memories]);
 
   const openCreate = () => {
     setEditing(null);
@@ -141,27 +150,53 @@ export function MemoriesCenterView({ memories, projects, onDataChanged }: Memori
         </button>
       </div>
 
-      {/* Filter Bar */}
-      <div className="ws-subbar" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-        <button type="button" className={`mention-pill ${filterKey === 'ALL' ? 'active' : ''}`} onClick={() => setFilterKey('ALL')}>
-          全部 ({memories.length})
-        </button>
-        <button type="button" className={`mention-pill ${filterKey === 'GLOBAL' ? 'active' : ''}`} onClick={() => setFilterKey('GLOBAL')}>
-          <Globe size={11} /> 全局个人规范 ({memories.filter((m) => !m.projectUid).length})
-        </button>
-        {projects.map((p) => {
-          const cnt = memories.filter((m) => m.projectUid === p.uid).length;
-          return (
-            <button
-              key={p.uid}
-              type="button"
-              className={`mention-pill ${filterKey === p.uid ? 'active' : ''}`}
-              onClick={() => setFilterKey(p.uid)}
-            >
-              <FolderGit2 size={11} /> {p.name} ({cnt})
-            </button>
-          );
-        })}
+      {/* Properly left-aligned Filter Bar (no space-between stretching!) */}
+      <div className="ws-filterbar">
+        <div className="ws-filterbar-left">
+          <button type="button" className={`ws-tab ${filterKey === 'ALL' ? 'active' : ''}`} onClick={() => setFilterKey('ALL')}>
+            全部 ({memories.length})
+          </button>
+          <button type="button" className={`ws-tab ${filterKey === 'GLOBAL' ? 'active' : ''}`} onClick={() => setFilterKey('GLOBAL')}>
+            <Globe size={12} /> 全局个人规范 ({globalCount})
+          </button>
+          {projects.map((p) => {
+            const cnt = memories.filter((m) => m.projectUid === p.uid).length;
+            return (
+              <button
+                key={p.uid}
+                type="button"
+                className={`ws-tab ${filterKey === p.uid ? 'active' : ''}`}
+                onClick={() => setFilterKey(p.uid)}
+              >
+                <FolderGit2 size={12} /> {p.name} ({cnt})
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="ws-filterbar-right">
+          <select
+            className="select"
+            style={{ height: 28, fontSize: 12, width: 112 }}
+            value={catFilter}
+            onChange={(e) => setCatFilter(e.target.value)}
+          >
+            <option value="ALL">全部分类</option>
+            {CATEGORIES.map((c) => (
+              <option key={c.id} value={c.id}>{c.label}</option>
+            ))}
+          </select>
+          <div style={{ position: 'relative', width: 200 }}>
+            <Search size={12} style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+            <input
+              className="input"
+              style={{ paddingLeft: 27, height: 28, fontSize: 12 }}
+              placeholder="搜索标题或规范..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+        </div>
       </div>
 
       {toast && <div className="toast-strip">{toast}</div>}
@@ -171,24 +206,28 @@ export function MemoriesCenterView({ memories, projects, onDataChanged }: Memori
         {filtered.length === 0 ? (
           <div className="group-empty-state">
             <div className="empty-state-icon"><BookOpen size={22} /></div>
-            <strong>当前分组暂无规范记忆</strong>
+            <strong>当前筛选条件下暂无规范记忆</strong>
             <p className="muted" style={{ maxWidth: 420, textAlign: 'center', margin: 0 }}>
-              记录你的个人编码习惯（全局生效）或某个项目的踩坑经验（仅在该项目生效），Bot 执行时会自动遵守。
+              记录你的编码习惯（全局生效）或某个项目的踩坑经验（仅在该项目生效），Bot 执行时会自动注入遵守。
             </p>
             <button type="button" className="btn btn-ink" onClick={openCreate}>
-              <Plus size={13} /> 新增第一条规范记忆
+              <Plus size={13} /> 新增规范记忆
             </button>
           </div>
         ) : (
-          <div className="catalog-grid">
+          <div className="memory-grid">
             {filtered.map((m) => {
               const proj = m.projectUid ? projectMap.get(m.projectUid) : null;
               const catLabel = CATEGORIES.find((c) => c.id === m.category)?.label || m.category;
               return (
-                <article key={m.uid} className="catalog-card" onClick={() => openEdit(m)}>
+                <article
+                  key={m.uid}
+                  className={`catalog-card memory-card ${!m.pinned ? 'is-dimmed' : ''}`}
+                  onClick={() => openEdit(m)}
+                >
                   <div className="catalog-card-top">
-                    <strong style={{ fontSize: 13.5 }}>{m.title}</strong>
-                    <span className={`pill ${proj ? 'is-cyan' : 'is-violet'}`}>
+                    <strong style={{ fontSize: 13.5, lineHeight: 1.35, minWidth: 0 }}>{m.title}</strong>
+                    <span className={`pill ${proj ? 'is-cyan' : 'is-violet'}`} style={{ flexShrink: 0 }}>
                       {proj ? (
                         <><FolderGit2 size={10} /> {proj.name}</>
                       ) : (
@@ -197,9 +236,7 @@ export function MemoriesCenterView({ memories, projects, onDataChanged }: Memori
                     </span>
                   </div>
 
-                  <p className="catalog-desc" style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
-                    {m.content}
-                  </p>
+                  <p className="memory-body">{m.content}</p>
 
                   <div className="catalog-card-foot" onClick={(e) => e.stopPropagation()}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -210,14 +247,15 @@ export function MemoriesCenterView({ memories, projects, onDataChanged }: Memori
                         style={{ cursor: 'pointer' }}
                         onClick={() => togglePinned(m)}
                       >
+                        <span className={`dot ${m.pinned ? 'is-done' : ''}`} style={{ width: 6, height: 6 }} />
                         {m.pinned ? '已启用注入' : '已停用'}
                       </button>
                     </div>
                     <div style={{ display: 'flex', gap: 5 }}>
-                      <button type="button" className="btn btn-xs" onClick={() => openEdit(m)}>
+                      <button type="button" className="btn btn-xs" title="编辑" onClick={() => openEdit(m)}>
                         <Pencil size={11} />
                       </button>
-                      <button type="button" className="btn btn-xs btn-danger" onClick={() => handleDelete(m)}>
+                      <button type="button" className="btn btn-xs btn-danger" title="删除" onClick={() => handleDelete(m)}>
                         <Trash2 size={11} />
                       </button>
                     </div>

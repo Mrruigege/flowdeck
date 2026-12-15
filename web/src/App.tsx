@@ -70,6 +70,7 @@ export function App() {
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [tools, setTools] = useState<LocalTool[]>([]);
+  const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   // Launch Requirement Group Modal
@@ -107,7 +108,7 @@ export function App() {
         fetchAPI<WorkflowTemplate[]>('/api/v1/templates'),
         fetchAPI<WorkflowRun[]>('/api/v1/runs'),
         fetchAPI<MemoryItem[]>('/api/v1/memories'),
-        fetchAPI<{ tools: LocalTool[] }>('/api/v1/capabilities/local'),
+        fetchAPI<{ tools: LocalTool[]; ollamaModels?: string[] }>('/api/v1/capabilities/local'),
       ]);
       setProjects(prjs);
       setRequirements(reqs);
@@ -116,6 +117,7 @@ export function App() {
       setRuns(rns);
       setMemories(mems);
       setTools(caps.tools || []);
+      setOllamaModels(caps.ollamaModels || []);
     } catch (e) {
       setError(e instanceof Error ? e.message : '无法连接本地 flowdeck-core');
     }
@@ -324,7 +326,7 @@ export function App() {
           )}
 
           {activeTab === 'bots' && (
-            <BotsCenterView bots={bots} tools={tools} onDataChanged={loadAll} />
+            <BotsCenterView bots={bots} tools={tools} ollamaModels={ollamaModels} onDataChanged={loadAll} />
           )}
 
           {activeTab === 'pipelines' && (
@@ -357,7 +359,7 @@ export function App() {
           <span className="status-chip">FlowDeck · 个人本地空间</span>
         </div>
         <div className="status-group mono">
-          {tools.map((t) => (
+          {tools.filter((t) => t.category !== 'runtime' || t.command === 'git').map((t) => (
             <span key={t.command} className="status-chip" title={t.path || `${t.name} 未安装`}>
               <span className={`dot ${t.available ? 'is-done' : ''}`} style={{ width: 6, height: 6 }} />
               {t.command}

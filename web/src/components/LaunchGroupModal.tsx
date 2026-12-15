@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bot, FolderGit2, Play, Sparkles, Users, Workflow, X } from 'lucide-react';
+import { ArrowRight, Bot, FolderGit2, GitBranch, Play, ShieldCheck, Sparkles, Workflow, X } from 'lucide-react';
 import { fetchAPI } from '../api';
 import type { BotAgent, Project, Requirement, WorkflowRun, WorkflowTemplate } from '../types';
-import { executorMeta, flattenAINodes, parseTemplateGraph, resolveBotForNode } from '../utils/workflow';
+import { parseTemplateGraph, resolveBotForNode } from '../utils/workflow';
 
 interface LaunchGroupModalProps {
   open: boolean;
@@ -17,7 +17,7 @@ interface LaunchGroupModalProps {
 
 export function LaunchGroupModal({
   open,
-  activeScope = 'TEAM',
+  activeScope = 'PERSONAL',
   defaultProjectUid,
   projects,
   templates,
@@ -30,11 +30,7 @@ export function LaunchGroupModal({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState<'HIGH' | 'MEDIUM' | 'LOW'>('MEDIUM');
-  const [repoPath, setRepoPath] = useState('');
-  const [dryRun, setDryRun] = useState(true);
-  const [autoStart, setAutoStart] = useState(true);
-  const [nodeOverrides, setNodeOverrides] = useState<Record<string, string>>({});
-  const [submitting, setSubmitting] = useState(false);
+  const [submitting, setSubmitting] = useState<'run' | 'draft' | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -42,7 +38,6 @@ export function LaunchGroupModal({
     setErr(null);
     setProjectUid(defaultProjectUid || projects[0]?.uid || '');
     setTemplateUid((prev) => (prev && templates.some((t) => t.uid === prev) ? prev : templates[0]?.uid || ''));
-    setNodeOverrides({});
   }, [open, defaultProjectUid, projects, templates]);
 
   const selectedProject = useMemo(
@@ -50,54 +45,36 @@ export function LaunchGroupModal({
     [projects, projectUid],
   );
 
-  useEffect(() => {
-    if (!open) return;
-    const primaryRepo =
+  const primaryRepoPath = useMemo(
+    () =>
       selectedProject?.repositories?.find((r) => r.primaryRepo)?.repoPath ||
       selectedProject?.repositories?.[0]?.repoPath ||
       selectedProject?.repoPath ||
-      '';
-    setRepoPath(primaryRepo);
-  }, [open, selectedProject]);
+      '',
+    [selectedProject],
+  );
 
   const selectedTemplate = useMemo(
     () => templates.find((t) => t.uid === templateUid) || templates[0] || null,
     [templates, templateUid],
   );
 
-  const aiNodes = useMemo(
-    () => flattenAINodes(parseTemplateGraph(selectedTemplate?.graphJson)),
+  const templateNodes = useMemo(
+    () => parseTemplateGraph(selectedTemplate?.graphJson),
     [selectedTemplate],
   );
 
-  const uniqueGroupBots = useMemo(() => {
-    const seen = new Set<string>();
-    const result: BotAgent[] = [];
-    for (const node of aiNodes) {
-      const b = resolveBotForNode(node, bots, nodeOverrides);
-      if (b && !seen.has(b.uid)) {
-        seen.add(b.uid);
-        result.push(b);
-      }
-    }
-    return result;
-  }, [aiNodes, bots, nodeOverrides]);
-
   if (!open) return null;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitLaunch = async (autoStart: boolean) => {
     if (!title.trim() && !description.trim()) {
       setErr('请填写需求标题或需求描述');
       return;
     }
-    setSubmitting(true);
+    if (submitting) return;
+    setSubmitting(autoStart ? 'run' : 'draft');
     setErr(null);
     try {
-      const cleanedOverrides: Record<string, string> = {};
-      for (const [k, v] of Object.entries(nodeOverrides)) {
-        if (v.trim()) cleanedOverrides[k] = v.trim();
-      }
       const res = await fetchAPI<{ requirement: Requirement; run?: WorkflowRun | null }>(
         '/api/v1/requirements/launch-group',
         {
@@ -108,33 +85,36 @@ export function LaunchGroupModal({
             title: title.trim(),
             description: description.trim(),
             priority,
-            repoPath: repoPath.trim(),
+            repoPath: primaryRepoPath,
             templateUid: selectedTemplate?.uid || '',
-            nodeBotOverrides: cleanedOverrides,
             autoStart,
-            dryRun,
+            dryRun: false,
           }),
         },
       );
       setTitle('');
       setDescription('');
-      setNodeOverrides({});
       onLaunched(res.requirement, res.run);
       onClose();
     } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : '发起需求群聊失败');
+      setErr(e2 instanceof Error ? e2.message : '创建需求失败');
     } finally {
-      setSubmitting(false);
+      setSubmitting(null);
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    submitLaunch(true);
   };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-sheet modal-sheet-lg" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-sheet" onClick={(e) => e.stopPropagation()}>
         <div className="dialog-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Users size={16} />
-            <strong>拉群发起需求（多 Agent 协同）</strong>
+            <Sparkles size={15} />
+            <strong>新建需求</strong>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
             <X size={15} />
@@ -146,7 +126,7 @@ export function LaunchGroupModal({
 
           <div className="field-row">
             <label className="field">
-              <span><FolderGit2 size={12} style={{ verticalAlign: '-2px' }} /> 所属项目 (Project)</span>
+              <span>所属项目</span>
               <select className="select" value={projectUid} onChange={(e) => setProjectUid(e.target.value)}>
                 {projects.map((p) => (
                   <option key={p.uid} value={p.uid}>
@@ -156,15 +136,67 @@ export function LaunchGroupModal({
               </select>
             </label>
 
+            <label className="field" style={{ flex: 0.55 }}>
+              <span>优先级</span>
+              <select
+                className="select"
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as 'HIGH' | 'MEDIUM' | 'LOW')}
+              >
+                <option value="HIGH">高</option>
+                <option value="MEDIUM">中</option>
+                <option value="LOW">低</option>
+              </select>
+            </label>
+          </div>
+
+          {primaryRepoPath && (
+            <div className="launch-repo-badge">
+              <FolderGit2 size={12} />
+              <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {primaryRepoPath}
+              </span>
+              {selectedProject?.baseBranch && (
+                <span className="pill mono" style={{ marginLeft: 'auto', flexShrink: 0 }}>
+                  <GitBranch size={10} /> {selectedProject.baseBranch}
+                </span>
+              )}
+            </div>
+          )}
+
+          <label className="field">
+            <span>需求标题</span>
+            <input
+              className="input"
+              placeholder="例如：新增用户欢迎语接口并补充单元测试"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              required
+              autoFocus
+            />
+          </label>
+
+          <label className="field">
+            <span>需求描述（将直接发给流程中的 Bot 执行）</span>
+            <textarea
+              className="textarea"
+              rows={3}
+              placeholder="写清目标接口、验收条件、边界情况或希望改动的模块..."
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </label>
+
+          {/* Clean Template Picker + Read-only Flow Preview (no redundant bot dropdowns!) */}
+          <div className="launch-template-card">
             <label className="field">
-              <span><Workflow size={12} style={{ verticalAlign: '-2px' }} /> 流程编排模板</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Workflow size={12} /> 流程模版（按模版内置的节点与 Bot 依次执行）
+              </span>
               <select
                 className="select"
                 value={templateUid}
-                onChange={(e) => {
-                  setTemplateUid(e.target.value);
-                  setNodeOverrides({});
-                }}
+                onChange={(e) => setTemplateUid(e.target.value)}
               >
                 {templates.map((t) => (
                   <option key={t.uid} value={t.uid}>
@@ -173,144 +205,57 @@ export function LaunchGroupModal({
                 ))}
               </select>
             </label>
-          </div>
 
-          <div className="field-row">
-            <label className="field" style={{ flex: 2 }}>
-              <span>需求标题</span>
-              <input
-                className="input"
-                placeholder="例如：订单下单接口增加 Redis 滑动窗口限流与告警"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                required
-              />
-            </label>
-            <label className="field" style={{ flex: 0.7 }}>
-              <span>优先级</span>
-              <select className="select" value={priority} onChange={(e) => setPriority(e.target.value as 'HIGH' | 'MEDIUM' | 'LOW')}>
-                <option value="HIGH">高 (HIGH)</option>
-                <option value="MEDIUM">中 (MEDIUM)</option>
-                <option value="LOW">低 (LOW)</option>
-              </select>
-            </label>
-          </div>
-
-          <label className="field">
-            <span>需求描述（将作为建群首条消息发给群内所有 Agent）</span>
-            <textarea
-              className="textarea"
-              rows={3}
-              placeholder="描述目标接口、验收标准、需要避开的坑或部署环境..."
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-            />
-          </label>
-
-          {/* Per-node flexible Bot mounting */}
-          <div className="launch-roster-box">
-            <div className="launch-roster-head">
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12.5 }}>
-                  <Bot size={14} /> 群成员机器人挂载（按节点灵活调整云端 / 本地）
-                </div>
-                <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-                  模板默认挂载以下机器人；你可以针对本次需求把任意节点替换成云端 API 或本机 CLI 机器人，不影响团队原模板。
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                {uniqueGroupBots.map((b) => {
-                  const meta = executorMeta(b.executorKind);
+            {templateNodes.length > 0 && (
+              <div className="launch-flow-preview">
+                {templateNodes.map((node, idx) => {
+                  const boundBot = node.type === 'ai' ? resolveBotForNode(node, bots) : null;
                   return (
-                    <span key={b.uid} className={`pill ${meta.cls}`}>
-                      @{b.name} · {meta.short}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-
-            {aiNodes.length === 0 ? (
-              <div className="muted" style={{ fontSize: 12 }}>当前模板无 AI 执行节点</div>
-            ) : (
-              <div className="launch-node-list">
-                {aiNodes.map((node, idx) => {
-                  const effectiveBot = resolveBotForNode(node, bots, nodeOverrides);
-                  const meta = executorMeta(effectiveBot?.executorKind);
-                  const currentVal = nodeOverrides[node.key] ?? '';
-                  return (
-                    <div key={node.key} className="launch-node-row">
-                      <div className="launch-node-meta">
-                        <span className="pill mono">{idx + 1}</span>
-                        <div>
-                          <div style={{ fontWeight: 600, fontSize: 12.5 }}>{node.name}</div>
-                          <div className="muted mono" style={{ fontSize: 11 }}>
-                            节点: {node.key} {node.role ? `· 默认角色 ${node.role}` : ''}
+                    <React.Fragment key={node.key}>
+                      <div className={`launch-flow-step is-${node.type}`}>
+                        <span className="launch-step-num">{idx + 1}</span>
+                        <div style={{ minWidth: 0 }}>
+                          <div className="launch-step-name">{node.name}</div>
+                          <div className="launch-step-sub">
+                            {node.type === 'ai' ? (
+                              <>
+                                <Bot size={10} /> {boundBot?.name || node.role || 'AI'}
+                              </>
+                            ) : node.type === 'human_gate' ? (
+                              <>
+                                <ShieldCheck size={10} /> 人工确认
+                              </>
+                            ) : node.type === 'parallel' ? (
+                              <span>并行 {node.branches?.length || 0} 分支</span>
+                            ) : (
+                              <span>自动门禁</span>
+                            )}
                           </div>
                         </div>
                       </div>
-                      <div className="launch-node-picker">
-                        <span className={`pill ${meta.cls}`}>{meta.label}</span>
-                        <select
-                          className="select"
-                          value={currentVal}
-                          onChange={(e) =>
-                            setNodeOverrides((prev) => ({
-                              ...prev,
-                              [node.key]: e.target.value,
-                            }))
-                          }
-                        >
-                          <option value="">
-                            跟随模板默认（{effectiveBot ? `${effectiveBot.name} · ${meta.short}` : '自动匹配'}）
-                          </option>
-                          {bots.map((b) => {
-                            const bm = executorMeta(b.executorKind);
-                            return (
-                              <option key={b.uid} value={b.uid}>
-                                {b.name} [{bm.label} · {b.provider || b.roleKey}]
-                              </option>
-                            );
-                          })}
-                        </select>
-                      </div>
-                    </div>
+                      {idx < templateNodes.length - 1 && <ArrowRight size={12} className="muted" style={{ flexShrink: 0 }} />}
+                    </React.Fragment>
                   );
                 })}
               </div>
             )}
           </div>
 
-          <div className="field-row" style={{ alignItems: 'center' }}>
-            <label className="field">
-              <span>代码仓库路径（可选，默认取 Project 主仓库）</span>
-              <input
-                className="input mono"
-                placeholder="留空时 DryRun 会自动创建隔离沙箱仓库"
-                value={repoPath}
-                onChange={(e) => setRepoPath(e.target.value)}
-              />
-            </label>
-          </div>
-
-          <div className="launch-options-bar">
-            <label className="checkbox-inline">
-              <input type="checkbox" checked={autoStart} onChange={(e) => setAutoStart(e.target.checked)} />
-              <span>建群后立即按流程模板启动接力</span>
-            </label>
-            <label className="checkbox-inline">
-              <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
-              <span>模拟运行（DryRun，无需真实 API Key 快速演练完整卡点与 Diff）</span>
-            </label>
-          </div>
-
           <div className="dialog-foot">
-            <button type="button" className="btn" onClick={onClose}>
+            <button type="button" className="btn" onClick={onClose} disabled={submitting !== null}>
               取消
             </button>
-            <button type="submit" className="btn btn-ink" disabled={submitting}>
-              {autoStart ? <Play size={13} /> : <Sparkles size={13} />}
-              {submitting ? '正在拉群并启动...' : autoStart ? '拉群并启动多 Agent 流程' : '仅建立需求群聊'}
+            <button
+              type="button"
+              className="btn"
+              disabled={submitting !== null}
+              onClick={() => submitLaunch(false)}
+            >
+              {submitting === 'draft' ? '创建中...' : '仅建群暂不运行'}
+            </button>
+            <button type="submit" className="btn btn-ink" disabled={submitting !== null}>
+              <Play size={12} />
+              {submitting === 'run' ? '正在启动...' : '创建并启动流程'}
             </button>
           </div>
         </form>

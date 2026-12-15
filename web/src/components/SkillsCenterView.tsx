@@ -260,7 +260,7 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
         });
         flash('Skill 已更新');
       } else {
-        const created = await fetchAPI<SkillDefinition>('/api/v1/skills', {
+        await fetchAPI<SkillDefinition>('/api/v1/skills', {
           method: 'POST',
           body: JSON.stringify({
             name: fName.trim(),
@@ -270,10 +270,10 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
             contentMd: fContent.trim(),
           }),
         });
-        setSelectedUid(created.uid);
         flash('Skill 创建成功');
       }
       formRef.current?.close();
+      setSelectedUid(null);
       await load();
       onDataChanged();
     } catch (e) {

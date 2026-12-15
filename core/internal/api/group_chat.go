@@ -60,6 +60,54 @@ func (s *Server) handlePostRequirementMessage(w http.ResponseWriter, r *http.Req
 	writeOK(w, res)
 }
 
+// POST /api/v1/requirements/{uid}/messages/stream — SSE streaming group message + live @Bot card updates.
+func (s *Server) handlePostRequirementMessageStream(w http.ResponseWriter, r *http.Request) {
+	reqUID := r.PathValue("uid")
+	var in struct {
+		Content       string `json:"content"`
+		MentionBotUID string `json:"mentionBotUid"`
+		DryRun        bool   `json:"dryRun"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	sender := "你"
+	if u := auth.UserFromContext(r.Context()); u != nil {
+		sender = fallback(u.DisplayName, u.Username)
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	sendSSE := func(eventType string, payload any) {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, string(b))
+		flusher.Flush()
+	}
+
+	_, err := s.workflow.PostGroupMessageStream(r.Context(), service.PostGroupMessageInput{
+		RequirementUID: reqUID,
+		SenderName:     sender,
+		Content:        in.Content,
+		MentionBotUID:  in.MentionBotUID,
+		DryRun:         in.DryRun,
+	}, sendSSE)
+	if err != nil {
+		sendSSE("error", map[string]any{"error": err.Error()})
+	}
+}
+
 // handleLaunchRequirementGroup creates a Requirement inside a Project, posts the opening requirement brief
 // & participant roster into its Group Chat room, and optionally launches the selected WorkflowTemplate
 // immediately with per-node BotAgent overrides.

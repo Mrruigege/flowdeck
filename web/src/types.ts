@@ -131,6 +131,7 @@ export interface BotAgent {
   systemPrompt?: string;
   runnerTag?: string;
   skillUidsCsv?: string;
+  mcpServerUidsCsv?: string;
   mcpToolUidsCsv?: string;
   enabled: boolean;
 }
@@ -139,6 +140,9 @@ export interface GraphNode {
   key: string;
   name: string;
   type: 'ai' | 'auto_gate' | 'human_gate' | 'parallel';
+  taskKind?: 'design' | 'implement' | 'review' | 'test' | 'custom' | string;
+  stagePrompt?: string;
+  allowWrite?: boolean;
   role?: string;
   botUid?: string;
   artifactKind?: string;
@@ -172,11 +176,22 @@ export interface WorkflowRun {
   worktreePath?: string;
   branchName?: string;
   baseCommit?: string;
+  mergedCommit?: string;
   nodeBotOverridesJson?: string;
   dryRun: boolean;
   errorMsg?: string;
   startedAt: string;
   finishedAt?: string;
+}
+
+export interface ToolStep {
+  id?: string;
+  kind: 'mcp' | 'tool' | string;
+  server?: string;
+  name: string;
+  summary?: string;
+  status: 'running' | 'done' | 'error' | string;
+  output?: string;
 }
 
 export interface RequirementMessage {
@@ -287,8 +302,41 @@ export interface MemoryItem {
 export interface LocalTool {
   name: string;
   command: string;
+  category?: 'cli_agent' | 'local_llm' | 'runtime' | string;
   available: boolean;
   path?: string;
+}
+
+export interface DiscoveredMCPTool {
+  name: string;
+  description?: string;
+  inputSchema?: {
+    type?: string;
+    properties?: Record<string, { type?: string; description?: string; enum?: unknown[] }>;
+    required?: string[];
+  };
+}
+
+export interface MCPServer {
+  uid: string;
+  spaceUid: string;
+  scope: Scope;
+  name: string;
+  description: string;
+  transport: 'stdio' | 'http' | 'sse' | string;
+  command?: string;
+  argsJson?: string;
+  envJson?: string;
+  url?: string;
+  headersJson?: string;
+  enabled: boolean;
+  status: 'idle' | 'connected' | 'error' | string;
+  lastError?: string;
+  serverInfoJson?: string;
+  discoveredToolsJson?: string;
+  toolCount: number;
+  lastSyncedAt?: string;
+  createdAt?: string;
 }
 
 export interface UserProfile {
@@ -334,10 +382,33 @@ export interface SkillDefinition {
   enabled: boolean;
 }
 
+export interface MCPHttpGroup {
+  uid: string;
+  slug: string;
+  displayName: string;
+  description?: string;
+  baseUrl?: string;
+  authType: 'none' | 'bearer' | 'basic' | 'api_key' | string;
+  authHeaderName?: string;
+  authUsername?: string;
+  hasAuthSecret: boolean;
+  authSecretHint?: string;
+  headersJson?: string;
+  variableKeys: string[];
+  variableHints: Record<string, string>;
+  requiredVariables: string[];
+  missingVariables: string[];
+  toolCount: number;
+  authReady: boolean;
+  mcpRpcUrl: string;
+  enabled: boolean;
+}
+
 export interface MCPTool {
   uid: string;
   spaceUid: string;
   scope: Scope;
+  groupName?: string;
   name: string;
   description: string;
   method: string;

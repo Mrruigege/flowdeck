@@ -31,6 +31,7 @@ type Server struct {
 	chat       *service.ChatService
 	autopilot  *service.AutopilotService
 	mcpGateway *mcp.Gateway
+	mcpClient  *mcp.Client
 	mux        *http.ServeMux
 }
 
@@ -40,6 +41,7 @@ func NewServer(cfg *config.Config, db *gorm.DB) *Server {
 	reg.Register(&runner.RemoteExecutor{Hub: hub})
 
 	wf := service.NewWorkflowService(db, cfg.DataDir, reg, service.NewEventBroker())
+	wf.SetLocalGatewayRPCURL(mcp.ResolveLocalGatewayRPCURL(cfg.Addr))
 	s := &Server{
 		cfg:        cfg,
 		db:         db,
@@ -52,6 +54,7 @@ func NewServer(cfg *config.Config, db *gorm.DB) *Server {
 		chat:       service.NewChatService(db, reg),
 		autopilot:  service.NewAutopilotService(db, reg),
 		mcpGateway: mcp.NewGateway(db, nil),
+		mcpClient:  mcp.NewClient(nil),
 		mux:        http.NewServeMux(),
 	}
 	s.routes()
@@ -112,6 +115,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/runs", s.requireRole(domain.RoleMember, s.handleStartRun))
 	s.mux.HandleFunc("GET /api/v1/requirements/{uid}/messages", s.requireRole(domain.RoleViewer, s.handleListRequirementMessages))
 	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/messages", s.requireRole(domain.RoleMember, s.handlePostRequirementMessage))
+	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/messages/stream", s.requireRole(domain.RoleMember, s.handlePostRequirementMessageStream))
 
 	// Bots, Templates, Memories, Artifacts
 	s.mux.HandleFunc("GET /api/v1/bots", s.requireRole(domain.RoleViewer, s.handleListBots))
@@ -119,6 +123,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /api/v1/bots/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateBot))
 	s.mux.HandleFunc("DELETE /api/v1/bots/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteBot))
 	s.mux.HandleFunc("POST /api/v1/bots/{uid}/test", s.requireRole(domain.RoleMember, s.handleTestBot))
+	s.mux.HandleFunc("POST /api/v1/bots/{uid}/test/stream", s.requireRole(domain.RoleMember, s.handleTestBotStream))
 	s.mux.HandleFunc("GET /api/v1/templates", s.requireRole(domain.RoleViewer, s.handleListTemplates))
 	s.mux.HandleFunc("GET /api/v1/memories", s.requireRole(domain.RoleViewer, s.handleListMemories))
 	s.mux.HandleFunc("POST /api/v1/memories", s.requireRole(domain.RoleMember, s.handleCreateMemory))
@@ -135,6 +140,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/runs/{uid}/comments/{commentUid}/resolve", s.requireRole(domain.RoleMember, s.handleToggleDiffComment))
 	s.mux.HandleFunc("POST /api/v1/runs/{uid}/decision", s.requireRole(domain.RoleMember, s.handleDecideHumanGate))
 	s.mux.HandleFunc("POST /api/v1/runs/{uid}/diff/refresh", s.requireRole(domain.RoleMember, s.handleRefreshDiff))
+	s.mux.HandleFunc("POST /api/v1/runs/{uid}/apply", s.requireRole(domain.RoleMember, s.handleApplyRunToRepo))
 
 	// Runner Hub & Local-to-Remote Bridge
 	s.mux.HandleFunc("GET /api/v1/runners", s.requireRole(domain.RoleViewer, s.handleListRunners))
@@ -146,7 +152,22 @@ func (s *Server) routes() {
 	// M3: Workflow Packs, HTTP->MCP Zero-Code Gateway, Pluggable Notification Channels
 	s.mux.HandleFunc("GET /api/v1/packs/export", s.requireRole(domain.RoleViewer, s.handleExportPack))
 	s.mux.HandleFunc("POST /api/v1/packs/import", s.requireRole(domain.RoleMember, s.handleImportPack))
+	// Standard MCP Servers (stdio / Streamable HTTP / SSE)
+	s.mux.HandleFunc("GET /api/v1/mcp/servers", s.requireRole(domain.RoleViewer, s.handleListMCPServers))
+	s.mux.HandleFunc("POST /api/v1/mcp/servers", s.requireRole(domain.RoleMember, s.handleCreateMCPServer))
+	s.mux.HandleFunc("POST /api/v1/mcp/servers/import-json", s.requireRole(domain.RoleMember, s.handleImportMCPServersJSON))
+	s.mux.HandleFunc("GET /api/v1/mcp/servers/export-config", s.requireRole(domain.RoleViewer, s.handleExportMCPServersConfig))
+	s.mux.HandleFunc("PATCH /api/v1/mcp/servers/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateMCPServer))
+	s.mux.HandleFunc("DELETE /api/v1/mcp/servers/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteMCPServer))
+	s.mux.HandleFunc("POST /api/v1/mcp/servers/{uid}/sync", s.requireRole(domain.RoleMember, s.handleSyncMCPServer))
+	s.mux.HandleFunc("POST /api/v1/mcp/servers/{uid}/call", s.requireRole(domain.RoleMember, s.handleCallMCPServerTool))
+
+	// HTTP->MCP Zero-Code Gateway & Service Groups
 	s.mux.HandleFunc("POST /api/v1/mcp/rpc", s.requireRole(domain.RoleViewer, s.handleMCPRPC))
+	s.mux.HandleFunc("GET /api/v1/mcp/http-groups", s.requireRole(domain.RoleViewer, s.handleListMCPHttpGroups))
+	s.mux.HandleFunc("POST /api/v1/mcp/http-groups", s.requireRole(domain.RoleMember, s.handleCreateMCPHttpGroup))
+	s.mux.HandleFunc("PUT /api/v1/mcp/http-groups/{slug}", s.requireRole(domain.RoleMember, s.handleUpdateMCPHttpGroup))
+	s.mux.HandleFunc("DELETE /api/v1/mcp/http-groups/{slug}", s.requireRole(domain.RoleMember, s.handleDeleteMCPHttpGroup))
 	s.mux.HandleFunc("GET /api/v1/mcp/tools", s.requireRole(domain.RoleViewer, s.handleListMCPTools))
 	s.mux.HandleFunc("POST /api/v1/mcp/tools", s.requireRole(domain.RoleMember, s.handleCreateMCPTool))
 	s.mux.HandleFunc("PATCH /api/v1/mcp/tools/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateMCPTool))
@@ -577,10 +598,11 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		Model        string              `json:"model"`
 		BaseURL      string              `json:"baseUrl"`
 		APIKeyEnv    string              `json:"apiKeyEnv"`
-		SystemPrompt   string              `json:"systemPrompt"`
-		RunnerTag      string              `json:"runnerTag"`
-		SkillUIDsCSV   string              `json:"skillUidsCsv"`
-		MCPToolUIDsCSV string              `json:"mcpToolUidsCsv"`
+		SystemPrompt     string              `json:"systemPrompt"`
+		RunnerTag        string              `json:"runnerTag"`
+		SkillUIDsCSV     string              `json:"skillUidsCsv"`
+		MCPServerUIDsCSV string              `json:"mcpServerUidsCsv"`
+		MCPToolUIDsCSV   string              `json:"mcpToolUidsCsv"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
@@ -624,11 +646,12 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		Model:        strings.TrimSpace(in.Model),
 		BaseURL:      strings.TrimSpace(in.BaseURL),
 		APIKeyEnv:    strings.TrimSpace(in.APIKeyEnv),
-		SystemPrompt:   strings.TrimSpace(in.SystemPrompt),
-		RunnerTag:      strings.TrimSpace(in.RunnerTag),
-		SkillUIDsCSV:   strings.TrimSpace(in.SkillUIDsCSV),
-		MCPToolUIDsCSV: strings.TrimSpace(in.MCPToolUIDsCSV),
-		Enabled:        true,
+		SystemPrompt:     strings.TrimSpace(in.SystemPrompt),
+		RunnerTag:        strings.TrimSpace(in.RunnerTag),
+		SkillUIDsCSV:     strings.TrimSpace(in.SkillUIDsCSV),
+		MCPServerUIDsCSV: strings.TrimSpace(in.MCPServerUIDsCSV),
+		MCPToolUIDsCSV:   strings.TrimSpace(in.MCPToolUIDsCSV),
+		Enabled:          true,
 	}
 	if err := s.db.Create(&bot).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -659,10 +682,11 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		Model          *string              `json:"model"`
 		BaseURL        *string              `json:"baseUrl"`
 		APIKeyEnv      *string              `json:"apiKeyEnv"`
-		SystemPrompt   *string              `json:"systemPrompt"`
-		SkillUIDsCSV   *string              `json:"skillUidsCsv"`
-		MCPToolUIDsCSV *string              `json:"mcpToolUidsCsv"`
-		Enabled        *bool                `json:"enabled"`
+		SystemPrompt     *string              `json:"systemPrompt"`
+		SkillUIDsCSV     *string              `json:"skillUidsCsv"`
+		MCPServerUIDsCSV *string              `json:"mcpServerUidsCsv"`
+		MCPToolUIDsCSV   *string              `json:"mcpToolUidsCsv"`
+		Enabled          *bool                `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
@@ -698,6 +722,9 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.SkillUIDsCSV != nil {
 		updates["skill_uids_csv"] = strings.TrimSpace(*in.SkillUIDsCSV)
+	}
+	if in.MCPServerUIDsCSV != nil {
+		updates["mcp_server_uids_csv"] = strings.TrimSpace(*in.MCPServerUIDsCSV)
 	}
 	if in.MCPToolUIDsCSV != nil {
 		updates["mcp_tool_uids_csv"] = strings.TrimSpace(*in.MCPToolUIDsCSV)

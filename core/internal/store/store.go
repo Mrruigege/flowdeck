@@ -130,6 +130,8 @@ func migrateAndSeed(db *gorm.DB) error {
 		&domain.User{},
 		&domain.AuthToken{},
 		&domain.RunnerNode{},
+		&domain.MCPServer{},
+		&domain.MCPHttpGroup{},
 		&domain.MCPTool{},
 		&domain.MCPToolCallLog{},
 		&domain.NotificationChannel{},
@@ -420,6 +422,7 @@ func ensureMVPDefaults(db *gorm.DB) error {
 			UID:             "mcp_github_repo_info",
 			SpaceUID:        "spc_team_default",
 			Scope:           domain.ScopeTeam,
+			GroupName:       "github",
 			Name:            "github_repo_info",
 			Description:     "通过 GitHub REST API 查询指定仓库的元信息（示范零代码 HTTP→MCP 映射）",
 			Method:          "GET",
@@ -565,6 +568,91 @@ func ensureMVPDefaults(db *gorm.DB) error {
 				return err
 			}
 		}
+	}
+	if err := backfillMCPHttpGroups(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+func inferToolGroupSlug(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return "default"
+	}
+	for _, sep := range []string{"_", "-", ".", "/"} {
+		if idx := strings.Index(n, sep); idx > 0 {
+			cand := n[:idx]
+			if len(cand) >= 2 && len(cand) <= 32 {
+				return cand
+			}
+		}
+	}
+	return "default"
+}
+
+func defaultGroupDisplayName(slug string) string {
+	switch strings.ToLower(strings.TrimSpace(slug)) {
+	case "jenkins":
+		return "Jenkins CI/CD"
+	case "github":
+		return "GitHub REST API"
+	case "gitlab":
+		return "GitLab API"
+	case "jira":
+		return "Jira"
+	case "feishu", "lark":
+		return "飞书开放平台"
+	case "default":
+		return "默认接口分组"
+	default:
+		if len(slug) == 0 {
+			return "默认接口分组"
+		}
+		return strings.ToUpper(slug[:1]) + slug[1:]
+	}
+}
+
+func backfillMCPHttpGroups(db *gorm.DB) error {
+	var tools []domain.MCPTool
+	if err := db.Order("id ASC").Find(&tools).Error; err != nil {
+		return err
+	}
+	seenSlugs := map[string]string{}
+	for _, tl := range tools {
+		slug := strings.ToLower(strings.TrimSpace(tl.GroupName))
+		if slug == "" {
+			slug = inferToolGroupSlug(tl.Name)
+			_ = db.Model(&domain.MCPTool{}).Where("id = ?", tl.ID).Update("group_name", slug).Error
+		}
+		if _, exists := seenSlugs[slug]; !exists {
+			seenSlugs[slug] = tl.URLTemplate
+		}
+	}
+	for slug, sampleURL := range seenSlugs {
+		var cnt int64
+		db.Model(&domain.MCPHttpGroup{}).Where("slug = ?", slug).Count(&cnt)
+		if cnt > 0 {
+			continue
+		}
+		baseURL := ""
+		if strings.HasPrefix(sampleURL, "http://") || strings.HasPrefix(sampleURL, "https://") {
+			if idx := strings.Index(sampleURL, "://"); idx > 0 {
+				rest := sampleURL[idx+3:]
+				if slash := strings.Index(rest, "/"); slash > 0 {
+					baseURL = sampleURL[:idx+3+slash]
+				}
+			}
+		}
+		grp := domain.MCPHttpGroup{
+			UID:         "mhg_" + uuid.NewString()[:8],
+			Slug:        slug,
+			DisplayName: defaultGroupDisplayName(slug),
+			BaseURL:     baseURL,
+			AuthType:    "none",
+			Enabled:     true,
+		}
+		_ = db.Create(&grp).Error
 	}
 	return nil
 }
