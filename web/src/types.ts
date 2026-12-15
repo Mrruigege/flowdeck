@@ -272,6 +272,7 @@ export interface RunEvent {
 export interface MemoryItem {
   uid: string;
   spaceUid: string;
+  projectUid?: string;
   scope: Scope;
   layer?: 'TEAM_GLOBAL' | 'TEAM_PROJECT' | 'PERSONAL' | string;
   category: string;

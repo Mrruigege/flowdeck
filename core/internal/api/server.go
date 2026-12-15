@@ -117,9 +117,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/bots", s.requireRole(domain.RoleViewer, s.handleListBots))
 	s.mux.HandleFunc("POST /api/v1/bots", s.requireRole(domain.RoleMember, s.handleCreateBot))
 	s.mux.HandleFunc("PATCH /api/v1/bots/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateBot))
+	s.mux.HandleFunc("DELETE /api/v1/bots/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteBot))
+	s.mux.HandleFunc("POST /api/v1/bots/{uid}/test", s.requireRole(domain.RoleMember, s.handleTestBot))
 	s.mux.HandleFunc("GET /api/v1/templates", s.requireRole(domain.RoleViewer, s.handleListTemplates))
 	s.mux.HandleFunc("GET /api/v1/memories", s.requireRole(domain.RoleViewer, s.handleListMemories))
 	s.mux.HandleFunc("POST /api/v1/memories", s.requireRole(domain.RoleMember, s.handleCreateMemory))
+	s.mux.HandleFunc("PATCH /api/v1/memories/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateMemory))
+	s.mux.HandleFunc("DELETE /api/v1/memories/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteMemory))
 	s.mux.HandleFunc("POST /api/v1/memories/{uid}/promote", s.requireRole(domain.RoleMember, s.handlePromoteMemory))
 	s.mux.HandleFunc("GET /api/v1/artifacts", s.requireRole(domain.RoleViewer, s.handleListArtifacts))
 
@@ -647,12 +651,14 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var in struct {
-		Name         *string              `json:"name"`
-		ExecutorKind *domain.ExecutorKind `json:"executorKind"`
-		Provider     *string              `json:"provider"`
-		Model        *string              `json:"model"`
-		BaseURL      *string              `json:"baseUrl"`
-		APIKeyEnv    *string              `json:"apiKeyEnv"`
+		Name           *string              `json:"name"`
+		RoleKey        *string              `json:"roleKey"`
+		Description    *string              `json:"description"`
+		ExecutorKind   *domain.ExecutorKind `json:"executorKind"`
+		Provider       *string              `json:"provider"`
+		Model          *string              `json:"model"`
+		BaseURL        *string              `json:"baseUrl"`
+		APIKeyEnv      *string              `json:"apiKeyEnv"`
 		SystemPrompt   *string              `json:"systemPrompt"`
 		SkillUIDsCSV   *string              `json:"skillUidsCsv"`
 		MCPToolUIDsCSV *string              `json:"mcpToolUidsCsv"`
@@ -665,6 +671,12 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	updates := map[string]any{}
 	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
 		updates["name"] = strings.TrimSpace(*in.Name)
+	}
+	if in.RoleKey != nil && strings.TrimSpace(*in.RoleKey) != "" {
+		updates["role_key"] = strings.TrimSpace(*in.RoleKey)
+	}
+	if in.Description != nil {
+		updates["description"] = strings.TrimSpace(*in.Description)
 	}
 	if in.ExecutorKind != nil {
 		updates["executor_kind"] = *in.ExecutorKind
@@ -727,13 +739,14 @@ func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateMemory(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		SpaceUID string       `json:"spaceUid"`
-		Scope    domain.Scope `json:"scope"`
-		Layer    string       `json:"layer"`
-		Category string       `json:"category"`
-		Title    string       `json:"title"`
-		Content  string       `json:"content"`
-		Pinned   *bool        `json:"pinned"`
+		SpaceUID   string       `json:"spaceUid"`
+		ProjectUID string       `json:"projectUid"`
+		Scope      domain.Scope `json:"scope"`
+		Layer      string       `json:"layer"`
+		Category   string       `json:"category"`
+		Title      string       `json:"title"`
+		Content    string       `json:"content"`
+		Pinned     *bool        `json:"pinned"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
@@ -770,14 +783,15 @@ func (s *Server) handleCreateMemory(w http.ResponseWriter, r *http.Request) {
 		pinned = *in.Pinned
 	}
 	item := domain.MemoryItem{
-		UID:      "mem_" + uuid.NewString()[:8],
-		SpaceUID: spaceUID,
-		Scope:    scope,
-		Layer:    layer,
-		Category: fallback(strings.ToUpper(strings.TrimSpace(in.Category)), "GUIDELINE"),
-		Title:    strings.TrimSpace(in.Title),
-		Content:  strings.TrimSpace(in.Content),
-		Pinned:   pinned,
+		UID:        "mem_" + uuid.NewString()[:8],
+		SpaceUID:   spaceUID,
+		ProjectUID: strings.TrimSpace(in.ProjectUID),
+		Scope:      scope,
+		Layer:      layer,
+		Category:   fallback(strings.ToUpper(strings.TrimSpace(in.Category)), "GUIDELINE"),
+		Title:      strings.TrimSpace(in.Title),
+		Content:    strings.TrimSpace(in.Content),
+		Pinned:     pinned,
 	}
 	if err := s.db.Create(&item).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

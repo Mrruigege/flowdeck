@@ -1261,14 +1261,21 @@ func (s *WorkflowService) buildStagePrompt(run *domain.WorkflowRun, req *domain.
 	}
 
 	var memories []domain.MemoryItem
-	_ = s.db.Where("pinned = ?", true).
-		Order("CASE WHEN layer = 'TEAM_GLOBAL' THEN 0 WHEN layer = 'TEAM_PROJECT' THEN 1 ELSE 2 END, id ASC").
-		Find(&memories).Error
+	memQ := s.db.Where("pinned = ?", true)
+	if req.ProjectUID != "" {
+		memQ = memQ.Where("project_uid = '' OR project_uid = ?", req.ProjectUID)
+	} else {
+		memQ = memQ.Where("project_uid = ''")
+	}
+	_ = memQ.Order("id ASC").Find(&memories).Error
 	if len(memories) > 0 {
-		b.WriteString("\n## 三层记忆上下文（TEAM_GLOBAL → TEAM_PROJECT → PERSONAL）\n")
+		b.WriteString("\n## 规范记忆上下文（全局规范 + 项目专属避坑）\n")
 		for _, m := range memories {
-			layer := fallback(m.Layer, string(m.Scope))
-			b.WriteString(fmt.Sprintf("- [%s/%s] %s: %s\n", layer, m.Category, m.Title, m.Content))
+			scopeTag := "全局"
+			if m.ProjectUID != "" {
+				scopeTag = "项目专属"
+			}
+			b.WriteString(fmt.Sprintf("- [%s/%s] %s: %s\n", scopeTag, m.Category, m.Title, m.Content))
 		}
 	}
 

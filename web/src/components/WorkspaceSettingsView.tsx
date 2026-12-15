@@ -24,8 +24,9 @@ import type {
 } from '../types';
 import { AnalyticsView } from './AnalyticsView';
 import { AutopilotsView } from './AutopilotsView';
-import type { WorkspaceMode } from './HomeOverview';
 import { MarketplaceView } from './MarketplaceView';
+
+type WorkspaceMode = 'personal' | 'team';
 
 type SettingsTab = 'general' | 'autopilots' | 'packs_channels' | 'members_analytics';
 
