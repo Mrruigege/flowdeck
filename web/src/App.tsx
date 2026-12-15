@@ -1,33 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
-  BookOpen,
-  Bot,
+  Building2,
+  Check,
   ChevronDown,
   ChevronRight,
+  ChevronsUpDown,
   Cloud,
   Database,
   FolderGit2,
+  Home,
   Inbox,
   Laptop,
   Layers,
-  Lock,
-  LogOut,
-  MessageSquare,
   Moon,
-  Package,
   PanelLeftClose,
   PanelLeftOpen,
-  Plug,
   Plus,
   Radio,
   RefreshCw,
+  Settings,
   Settings2,
   Sparkles,
   Sun,
-  Users,
   Workflow,
-  Zap,
 } from 'lucide-react';
 import {
   fetchAPI,
@@ -39,17 +34,15 @@ import {
   saveRemoteProfile,
   setActiveConnection,
 } from './api';
-import { AnalyticsView } from './components/AnalyticsView';
-import { AutopilotsView } from './components/AutopilotsView';
+import { AiCapabilitiesHub, type CapabilitySubTab } from './components/AiCapabilitiesHub';
+import { HomeOverview, type WorkspaceMode } from './components/HomeOverview';
 import { InboxView } from './components/InboxView';
 import { LaunchGroupModal } from './components/LaunchGroupModal';
 import { LocalWorkbench } from './components/LocalWorkbench';
-import { MarketplaceView } from './components/MarketplaceView';
-import { McpCenterView } from './components/McpCenterView';
 import { PipelinesView } from './components/PipelinesView';
 import { ProjectsManageModal } from './components/ProjectsManageModal';
 import { RequirementGroupRoom } from './components/RequirementGroupRoom';
-import { SkillsCenterView } from './components/SkillsCenterView';
+import { WorkspaceSettingsView } from './components/WorkspaceSettingsView';
 import type {
   BotAgent,
   LocalTool,
@@ -64,23 +57,13 @@ import type {
 } from './types';
 
 type ActiveView =
+  | 'home'
   | 'group_room'
   | 'local_worktree'
   | 'inbox'
-  | 'skills'
-  | 'mcp'
   | 'pipelines'
-  | 'bots'
-  | 'memories'
-  | 'autopilots'
-  | 'packs_channels'
-  | 'members_analytics';
-
-const ADMIN_ONLY_VIEWS: ReadonlySet<ActiveView> = new Set([
-  'autopilots',
-  'packs_channels',
-  'members_analytics',
-]);
+  | 'capabilities'
+  | 'settings';
 
 function resolveInitialTheme(): 'dark' | 'light' {
   try {
@@ -98,6 +81,17 @@ function resolveInitialSidebarCollapsed(): boolean {
   } catch {
     return false;
   }
+}
+
+function resolveInitialWorkspace(hasRemote: boolean): WorkspaceMode {
+  try {
+    const saved = localStorage.getItem('flowdeck.workspaceMode');
+    if (saved === 'team' && hasRemote) return 'team';
+    if (saved === 'personal') return 'personal';
+  } catch {
+    // ignore
+  }
+  return hasRemote ? 'team' : 'personal';
 }
 
 function reqStatusDot(status?: string): string {
@@ -120,12 +114,18 @@ function reqStatusDot(status?: string): string {
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => resolveInitialTheme());
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => resolveInitialSidebarCollapsed());
-  const [activeView, setActiveView] = useState<ActiveView>('group_room');
+  const [remoteProfile, setRemoteProfile] = useState<RemoteProfile | null>(() => loadRemoteProfile());
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() =>
+    resolveInitialWorkspace(Boolean(loadRemoteProfile())),
+  );
+  const [spaceMenuOpen, setSpaceMenuOpen] = useState(false);
+
+  const [activeView, setActiveView] = useState<ActiveView>('home');
+  const [capSubTab, setCapSubTab] = useState<CapabilitySubTab>('bots');
   const [selectedReqUid, setSelectedReqUid] = useState<string | null>(null);
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [localSubTab, setLocalSubTab] = useState<'workspaces' | 'capabilities' | 'team_hub'>('workspaces');
 
-  const [remoteProfile, setRemoteProfile] = useState<RemoteProfile | null>(() => loadRemoteProfile());
   const [bridgeStatus, setBridgeStatus] = useState<RemoteBridgeStatus>({ connected: false });
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [coreMode, setCoreMode] = useState<string>('local');
@@ -143,11 +143,6 @@ export function App() {
   const [tools, setTools] = useState<LocalTool[]>([]);
   const [unreadInbox, setUnreadInbox] = useState<number>(0);
 
-  // Admin RBAC Users
-  const [users, setUsers] = useState<UserProfile[]>([]);
-  const [roleMsg, setRoleMsg] = useState<string | null>(null);
-  const [roleErr, setRoleErr] = useState<string | null>(null);
-
   // Modals
   const [launchModalOpen, setLaunchModalOpen] = useState(false);
   const [launchDefaultProjUid, setLaunchDefaultProjUid] = useState<string | undefined>(undefined);
@@ -155,6 +150,7 @@ export function App() {
 
   // Team Connect / Login Dialog
   const teamDialogRef = useRef<HTMLDialogElement | null>(null);
+  const switcherRef = useRef<HTMLDivElement | null>(null);
   const [teamUrl, setTeamUrl] = useState(() => remoteProfile?.serverUrl || 'http://127.0.0.1:18421');
   const [teamUsername, setTeamUsername] = useState(() => remoteProfile?.username || 'admin');
   const [teamPassword, setTeamPassword] = useState('flowdeck-admin');
@@ -178,6 +174,25 @@ export function App() {
     }
   }, [sidebarCollapsed]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('flowdeck.workspaceMode', workspaceMode);
+    } catch {
+      // ignore
+    }
+  }, [workspaceMode]);
+
+  useEffect(() => {
+    if (!spaceMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setSpaceMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [spaceMenuOpen]);
+
   const loadInboxCount = async () => {
     try {
       const res = await fetchAPI<{ unreadCount: number }>('/api/v1/inbox/unread-count');
@@ -187,22 +202,20 @@ export function App() {
     }
   };
 
-  const loadUsers = async () => {
-    try {
-      const list = await fetchAPI<UserProfile[]>('/api/v1/users');
-      setUsers(list);
-    } catch {
-      setUsers([]);
-    }
-  };
-
-  const loadAll = async (prof: RemoteProfile | null = remoteProfile) => {
+  const loadAll = async (
+    targetMode: WorkspaceMode = workspaceMode,
+    prof: RemoteProfile | null = remoteProfile,
+  ) => {
     setError(null);
     setAuthRequired(false);
 
-    // Unified rule: if connected to a remote Team Server (e.g. MySQL server), talk to it directly across the workspace.
-    if (prof) {
+    // Strict space isolation:
+    // - Team Space with remote profile -> talks directly to remote Team Server (MySQL)
+    // - Personal Space -> always talks to local sidecar/origin (SQLite)
+    if (targetMode === 'team' && prof) {
       setActiveConnection(prof.serverUrl, prof.token);
+    } else if (prof && coreMode === 'server') {
+      setActiveConnection(LOCAL_API_BASE, prof.token);
     } else {
       setActiveConnection(LOCAL_API_BASE, '');
     }
@@ -211,6 +224,10 @@ export function App() {
       const health = await fetchAPI<{ mode: string; dbDriver?: string }>('/api/v1/health');
       setCoreMode(health.mode);
       setDbDriver(health.dbDriver || 'sqlite');
+
+      if (health.mode === 'server' && targetMode !== 'team') {
+        setWorkspaceMode('team');
+      }
 
       const [me, prjs, reqs, bt, tpls, rns, mems, rnrList, caps, ibx] = await Promise.all([
         fetchAPI<UserProfile>('/api/v1/auth/me'),
@@ -258,8 +275,9 @@ export function App() {
       for (let attempt = 0; attempt < 8; attempt++) {
         if (cancelled) return;
         try {
-          const target = remoteProfile?.serverUrl || LOCAL_API_BASE;
-          await fetchAt<{ mode: string }>(target, remoteProfile?.token || '', '/api/v1/health');
+          const target = workspaceMode === 'team' && remoteProfile ? remoteProfile.serverUrl : LOCAL_API_BASE;
+          const token = workspaceMode === 'team' && remoteProfile ? remoteProfile.token : '';
+          await fetchAt<{ mode: string }>(target, token, '/api/v1/health');
           break;
         } catch {
           if (attempt < 7) await new Promise((r) => setTimeout(r, 350));
@@ -273,11 +291,22 @@ export function App() {
     };
   }, []);
 
-  useEffect(() => {
-    if (activeView === 'members_analytics') {
-      loadUsers();
+  const switchWorkspace = async (next: WorkspaceMode) => {
+    setSpaceMenuOpen(false);
+    if (next === 'team' && !remoteProfile && coreMode !== 'server') {
+      // Prompt user to connect to Team MySQL server first
+      teamDialogRef.current?.showModal();
+      return;
     }
-  }, [activeView]);
+    setWorkspaceMode(next);
+    if (next === 'team' && activeView === 'local_worktree') {
+      setActiveView('home');
+    }
+    if (next === 'personal' && activeView === 'inbox') {
+      setActiveView('home');
+    }
+    await loadAll(next, remoteProfile);
+  };
 
   const handleConnectTeam = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -316,7 +345,9 @@ export function App() {
       }
 
       teamDialogRef.current?.close();
-      await loadAll(prof);
+      setWorkspaceMode('team');
+      setActiveView('home');
+      await loadAll('team', prof);
     } catch (err) {
       setError(err instanceof Error ? err.message : '登录团队服务器失败');
     } finally {
@@ -333,34 +364,36 @@ export function App() {
     } catch {
       setBridgeStatus({ connected: false });
     }
-    await loadAll(null);
+    setWorkspaceMode('personal');
+    setActiveView('home');
+    await loadAll('personal', null);
   };
 
-  const handleChangeRole = async (userUid: string, nextRole: string) => {
-    setRoleErr(null);
-    setRoleMsg(null);
-    try {
-      await fetchAPI(`/api/v1/users/${userUid}/role`, {
-        method: 'PATCH',
-        body: JSON.stringify({ role: nextRole }),
-      });
-      setRoleMsg('成员角色已更新');
-      await loadUsers();
-    } catch (e) {
-      setRoleErr(e instanceof Error ? e.message : '更新角色失败');
-    }
-  };
-
+  const isTeam = workspaceMode === 'team';
   const role = currentUser?.role || 'ADMIN';
-  const isAdmin = role === 'ADMIN';
-  const isMaintainer = role === 'ADMIN' || role === 'MAINTAINER';
-  const isLockedView = ADMIN_ONLY_VIEWS.has(activeView) && !isMaintainer;
+  const isMaintainer = !isTeam || role === 'ADMIN' || role === 'MAINTAINER';
+
+  // Filter projects & requirements cleanly by active space so Personal and Team NEVER mix
+  const scopedProjects = useMemo(() => {
+    if (isTeam) {
+      const teamOnly = projects.filter((p) => p.scope === 'TEAM');
+      return teamOnly.length > 0 ? teamOnly : projects;
+    }
+    const personalOnly = projects.filter((p) => p.scope === 'PERSONAL');
+    return personalOnly.length > 0 ? personalOnly : projects;
+  }, [projects, isTeam]);
+
+  const scopedRequirements = useMemo(() => {
+    if (isTeam) return requirements.filter((r) => r.scope === 'TEAM');
+    const personalOnly = requirements.filter((r) => r.scope === 'PERSONAL');
+    return personalOnly;
+  }, [requirements, isTeam]);
 
   const projectGroups = useMemo(() => {
     const byProj = new Map<string, Requirement[]>();
     const orphans: Requirement[] = [];
-    const projIds = new Set(projects.map((p) => p.uid));
-    for (const r of requirements) {
+    const projIds = new Set(scopedProjects.map((p) => p.uid));
+    for (const r of scopedRequirements) {
       if (r.projectUid && projIds.has(r.projectUid)) {
         const list = byProj.get(r.projectUid) || [];
         list.push(r);
@@ -370,11 +403,15 @@ export function App() {
       }
     }
     return { byProj, orphans };
-  }, [projects, requirements]);
+  }, [scopedProjects, scopedRequirements]);
 
   const selectedRequirement = useMemo(
-    () => requirements.find((r) => r.uid === selectedReqUid) || requirements[0] || null,
-    [requirements, selectedReqUid],
+    () =>
+      scopedRequirements.find((r) => r.uid === selectedReqUid) ||
+      requirements.find((r) => r.uid === selectedReqUid) ||
+      scopedRequirements[0] ||
+      null,
+    [scopedRequirements, requirements, selectedReqUid],
   );
 
   const selectedProject = useMemo(
@@ -383,11 +420,11 @@ export function App() {
   );
 
   const openLaunchForProject = (projUid?: string) => {
-    setLaunchDefaultProjUid(projUid);
+    setLaunchDefaultProjUid(projUid || scopedProjects[0]?.uid);
     setLaunchModalOpen(true);
   };
 
-  // Dedicated Login Gate when browsing a remote --mode=server without token
+  // Dedicated Login Gate when browsing a remote --mode=server directly without token
   if (authRequired) {
     return (
       <div className="ide-root" style={{ alignItems: 'center', justifyContent: 'center' }}>
@@ -398,7 +435,7 @@ export function App() {
             </div>
             <div>
               <h2 style={{ margin: 0, fontSize: 16 }}>登录 FlowDeck 团队空间</h2>
-              <div className="muted">所有团队成员可登录协同；管理员额外解锁治理中心</div>
+              <div className="muted">登录后进入团队协作空间（MySQL）</div>
             </div>
           </div>
           {error && <div className="alert-strip">{error}</div>}
@@ -411,23 +448,12 @@ export function App() {
             <input className="input" type="password" value={teamPassword} onChange={(e) => setTeamPassword(e.target.value)} required />
           </label>
           <button type="submit" className="btn btn-ink" disabled={connecting}>
-            {connecting ? '登录中...' : '登录 FlowDeck'}
+            {connecting ? '登录中...' : '登录团队空间'}
           </button>
         </form>
       </div>
     );
   }
-
-  const navItems: Array<{ key: ActiveView; label: string; icon: React.ComponentType<{ size?: number | string }>; badge?: number; lock?: boolean }> = [
-    { key: 'skills', label: 'Skills 技能集市', icon: Sparkles },
-    { key: 'mcp', label: 'MCP 能力中心', icon: Plug },
-    { key: 'pipelines', label: '流程模板编排', icon: Workflow, badge: templates.length },
-    { key: 'bots', label: '混合机器人池', icon: Bot, badge: bots.length },
-    { key: 'memories', label: '三层记忆库', icon: BookOpen, badge: memories.length },
-    { key: 'autopilots', label: '自动化巡检', icon: Zap, lock: !isMaintainer },
-    { key: 'packs_channels', label: 'Pack 与通知渠道', icon: Package, lock: !isMaintainer },
-    { key: 'members_analytics', label: '成员 RBAC 与效能', icon: Activity, lock: !isMaintainer },
-  ];
 
   return (
     <div className="ide-root">
@@ -439,27 +465,100 @@ export function App() {
       )}
 
       <div className="ide-body">
-        {/* Collapsible Unified Navigation Sidebar */}
+        {/* Clean, Collapsible, Space-Isolated Sidebar (5 core items, zero admin clutter) */}
         <aside className={`app-sidebar ${sidebarCollapsed ? 'is-collapsed' : ''}`} aria-label="主导航栏">
-          {/* Brand + Collapse Toggle */}
-          <div className="app-sidebar-head">
-            <div
-              className="app-brand-group"
-              onClick={() => setActiveView('group_room')}
-              title="FlowDeck 多 Agent 研发工作台"
-            >
-              <div className="rail-brand" style={{ marginBottom: 0 }}>
-                <Layers size={15} />
-              </div>
-              {!sidebarCollapsed && (
-                <div className="app-brand-text">
-                  <strong>FlowDeck</strong>
-                  <span className={`pill mono ${dbDriver === 'mysql' ? 'is-green' : ''}`} style={{ padding: '0 6px', fontSize: 10 }}>
-                    <Database size={9} /> {dbDriver}
+          {/* Top First-Class Workspace Switcher (Personal Local vs Team MySQL) */}
+          <div className="app-sidebar-head" ref={switcherRef}>
+            {!sidebarCollapsed ? (
+              <div className="ws-switcher-wrap">
+                <button
+                  type="button"
+                  className={`ws-switcher-btn ${isTeam ? 'is-team' : 'is-personal'}`}
+                  onClick={() => setSpaceMenuOpen((v) => !v)}
+                  title="切换个人本地空间 / 团队协作空间"
+                >
+                  <span className={`ws-switcher-badge ${isTeam ? 'is-team' : 'is-personal'}`}>
+                    {isTeam ? <Building2 size={14} /> : <Laptop size={14} />}
                   </span>
-                </div>
-              )}
-            </div>
+                  <span className="ws-switcher-label">
+                    <strong>{isTeam ? '团队空间' : '个人空间'}</strong>
+                    <span>
+                      {isTeam
+                        ? `${dbDriver.toUpperCase()} · ${remoteProfile?.username || currentUser?.username || 'team'}`
+                        : `本机 ${dbDriver.toUpperCase()} · 私有离线`}
+                    </span>
+                  </span>
+                  <ChevronsUpDown size={13} className="muted" />
+                </button>
+
+                {spaceMenuOpen && (
+                  <div className="ws-switcher-popover">
+                    <div className="ws-switcher-pop-title">切换工作空间（数据严格隔离）</div>
+
+                    {coreMode !== 'server' && (
+                      <button
+                        type="button"
+                        className={`ws-switcher-option ${!isTeam ? 'active' : ''}`}
+                        onClick={() => switchWorkspace('personal')}
+                      >
+                        <span className="ws-switcher-badge is-personal"><Laptop size={14} /></span>
+                        <span className="ws-switcher-opt-text">
+                          <strong>个人本地空间</strong>
+                          <span>本机 SQLite · 隔离 Worktree 与个人实验，离线可用</span>
+                        </span>
+                        {!isTeam && <Check size={14} color="var(--accent)" />}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className={`ws-switcher-option ${isTeam ? 'active' : ''}`}
+                      onClick={() => switchWorkspace('team')}
+                    >
+                      <span className="ws-switcher-badge is-team"><Building2 size={14} /></span>
+                      <span className="ws-switcher-opt-text">
+                        <strong>团队协作空间</strong>
+                        <span>
+                          {remoteProfile
+                            ? `已连 ${remoteProfile.serverUrl} (${remoteProfile.username})`
+                            : coreMode === 'server'
+                              ? `团队服务端 (${dbDriver.toUpperCase()})`
+                              : '点击连接团队 MySQL 服务端，共享项目与 AI 资产'}
+                        </span>
+                      </span>
+                      {isTeam && <Check size={14} color="var(--green)" />}
+                    </button>
+
+                    {coreMode !== 'server' && (
+                      <div className="ws-switcher-pop-foot">
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          style={{ width: '100%' }}
+                          onClick={() => {
+                            setSpaceMenuOpen(false);
+                            teamDialogRef.current?.showModal();
+                          }}
+                        >
+                          <Cloud size={11} /> {remoteProfile ? '切换团队服务器地址 / 账号' : '配置团队 MySQL 服务端'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                className={`ws-switcher-badge ${isTeam ? 'is-team' : 'is-personal'}`}
+                style={{ border: 0, cursor: 'pointer' }}
+                title={isTeam ? '当前：团队空间（点击切回个人空间）' : '当前：个人空间（点击进入团队空间）'}
+                onClick={() => switchWorkspace(isTeam ? 'personal' : 'team')}
+              >
+                {isTeam ? <Building2 size={15} /> : <Laptop size={15} />}
+              </button>
+            )}
+
             <button
               type="button"
               className="icon-btn"
@@ -470,40 +569,78 @@ export function App() {
             </button>
           </div>
 
-          {/* Primary CTA: Launch Requirement Group Chat */}
+          {/* Primary Single Action CTA */}
           <div className="app-sidebar-cta">
             <button
               type="button"
               className="btn btn-ink app-launch-btn"
               title="拉群发起新需求（多 Agent 协同）"
-              onClick={() => openLaunchForProject(selectedProject?.uid || projects[0]?.uid)}
+              onClick={() => openLaunchForProject(selectedProject?.uid || scopedProjects[0]?.uid)}
             >
               <Plus size={14} />
               {!sidebarCollapsed && <span>拉群发起需求</span>}
             </button>
           </div>
 
-          {/* Scrollable Nav Body */}
+          {/* Scrollable 3-Tier Navigation Body */}
           <div className="app-sidebar-scroll">
-            {/* Section 1: Projects -> Requirement Group Rooms */}
+            {/* Tier 1: Core Daily Work (Home + Worktree/Inbox) */}
+            <div className={`nav-section ${sidebarCollapsed ? 'is-collapsed' : ''}`}>
+              <button
+                type="button"
+                className={`nav-item ${activeView === 'home' ? 'active' : ''}`}
+                title="工作台概览"
+                onClick={() => setActiveView('home')}
+              >
+                <Home size={15} />
+                {!sidebarCollapsed && <span>{isTeam ? '团队概览' : '个人概览'}</span>}
+              </button>
+
+              {!isTeam && coreMode !== 'server' && (
+                <button
+                  type="button"
+                  className={`nav-item ${activeView === 'local_worktree' ? 'active' : ''}`}
+                  title="本地自由 Worktree & PTY 终端"
+                  onClick={() => setActiveView('local_worktree')}
+                >
+                  <Laptop size={15} />
+                  {!sidebarCollapsed && <span>本地 Worktree</span>}
+                </button>
+              )}
+
+              {isTeam && (
+                <button
+                  type="button"
+                  className={`nav-item ${activeView === 'inbox' ? 'active' : ''}`}
+                  title="待审批与收件箱"
+                  onClick={() => setActiveView('inbox')}
+                >
+                  <Inbox size={15} />
+                  {!sidebarCollapsed && <span>待办收件箱</span>}
+                  {unreadInbox > 0 && (
+                    <span className="nav-badge">{unreadInbox > 99 ? '99+' : unreadInbox}</span>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {/* Tier 2: Projects -> Requirement Group Chats (strictly filtered by active space) */}
             {!sidebarCollapsed ? (
               <div className="nav-section">
                 <div className="nav-section-head">
-                  <span>项目空间 ({projects.length})</span>
-                  <div style={{ display: 'flex', gap: 2 }}>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      style={{ width: 22, height: 22 }}
-                      title="管理项目与仓库"
-                      onClick={() => setProjectsModalOpen(true)}
-                    >
-                      <Settings2 size={12} />
-                    </button>
-                  </div>
+                  <span>{isTeam ? '团队项目' : '我的项目'} ({scopedProjects.length})</span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 22, height: 22 }}
+                    title="管理项目与代码仓库"
+                    onClick={() => setProjectsModalOpen(true)}
+                  >
+                    <Settings2 size={12} />
+                  </button>
                 </div>
 
-                {projects.map((proj) => {
+                {scopedProjects.map((proj) => {
                   const list = projectGroups.byProj.get(proj.uid) || [];
                   const isClosed = Boolean(collapsedProjects[proj.uid]);
                   return (
@@ -539,7 +676,7 @@ export function App() {
                               className="proj-req-empty"
                               onClick={() => openLaunchForProject(proj.uid)}
                             >
-                              + 发起首个需求群聊
+                              + 发起需求群聊
                             </button>
                           ) : (
                             list.map((r) => {
@@ -570,7 +707,7 @@ export function App() {
                 {projectGroups.orphans.length > 0 && (
                   <div className="proj-tree-group">
                     <div className="nav-section-head" style={{ marginTop: 4 }}>
-                      <span>其他需求 ({projectGroups.orphans.length})</span>
+                      <span>未归类需求 ({projectGroups.orphans.length})</span>
                     </div>
                     <div className="proj-req-list">
                       {projectGroups.orphans.map((r) => {
@@ -600,128 +737,55 @@ export function App() {
                 <button
                   type="button"
                   className={`nav-item ${activeView === 'group_room' ? 'active' : ''}`}
-                  title="需求群聊室"
-                  onClick={() => setActiveView('group_room')}
+                  title="项目与需求群聊"
+                  onClick={() => setActiveView(selectedRequirement ? 'group_room' : 'home')}
                 >
-                  <MessageSquare size={16} />
-                </button>
-                <button
-                  type="button"
-                  className="nav-item"
-                  title="管理项目空间"
-                  onClick={() => setProjectsModalOpen(true)}
-                >
-                  <FolderGit2 size={16} />
+                  <FolderGit2 size={15} />
                 </button>
               </div>
             )}
 
-            {/* Section 2: Quick Collaboration */}
-            <div className={`nav-section ${sidebarCollapsed ? 'is-collapsed' : ''}`}>
-              {!sidebarCollapsed && <div className="nav-section-head"><span>工作区</span></div>}
-              {coreMode !== 'server' && (
-                <button
-                  type="button"
-                  className={`nav-item ${activeView === 'local_worktree' ? 'active' : ''}`}
-                  title="本地自由 Worktree & PTY 终端"
-                  onClick={() => setActiveView('local_worktree')}
-                >
-                  <Laptop size={15} />
-                  {!sidebarCollapsed && <span>本地自由 Worktree</span>}
-                </button>
-              )}
-              <button
-                type="button"
-                className={`nav-item ${activeView === 'inbox' ? 'active' : ''}`}
-                title="统一收件箱"
-                onClick={() => setActiveView('inbox')}
-              >
-                <Inbox size={15} />
-                {!sidebarCollapsed && <span>统一收件箱</span>}
-                {unreadInbox > 0 && (
-                  <span className="nav-badge">{unreadInbox > 99 ? '99+' : unreadInbox}</span>
-                )}
-              </button>
-            </div>
-
-            {/* Section 3: Capabilities & Governance */}
+            {/* Tier 3: AI Orchestration & Capabilities (Collapsed from 5 menus into 2 clean items!) */}
             <div className={`nav-section ${sidebarCollapsed ? 'is-collapsed' : ''}`}>
               {!sidebarCollapsed && (
                 <div className="nav-section-head">
-                  <span>能力中心与治理{isMaintainer ? '' : ' (只读)'}</span>
+                  <span>{isTeam ? '团队 AI 资产' : '我的 AI 装备'}</span>
                 </div>
               )}
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    className={`nav-item ${activeView === item.key ? 'active' : ''}`}
-                    title={item.label}
-                    onClick={() => setActiveView(item.key)}
-                  >
-                    <Icon size={15} />
-                    {!sidebarCollapsed && <span>{item.label}</span>}
-                    {!sidebarCollapsed && item.lock && <Lock size={11} className="muted" style={{ marginLeft: 'auto' }} />}
-                    {!sidebarCollapsed && !item.lock && item.badge !== undefined && (
-                      <span className="nav-count">{item.badge}</span>
-                    )}
-                  </button>
-                );
-              })}
+              <button
+                type="button"
+                className={`nav-item ${activeView === 'pipelines' ? 'active' : ''}`}
+                title="流程模板编排（串联机器人与卡点）"
+                onClick={() => setActiveView('pipelines')}
+              >
+                <Workflow size={15} />
+                {!sidebarCollapsed && <span>流程模板</span>}
+                {!sidebarCollapsed && <span className="nav-count">{templates.length}</span>}
+              </button>
+              <button
+                type="button"
+                className={`nav-item ${activeView === 'capabilities' ? 'active' : ''}`}
+                title="AI 能力装配（机器人 · Skills · MCP · 记忆）"
+                onClick={() => setActiveView('capabilities')}
+              >
+                <Sparkles size={15} />
+                {!sidebarCollapsed && <span>AI 能力装配</span>}
+                {!sidebarCollapsed && <span className="nav-count">{bots.length}</span>}
+              </button>
             </div>
           </div>
 
-          {/* Sidebar Footer: Team MySQL Server Connection + Theme/Refresh */}
+          {/* Bottom Low-Frequency Settings & Theme */}
           <div className="app-sidebar-foot">
-            {!sidebarCollapsed ? (
-              <div className={`server-status-card ${dbDriver === 'mysql' ? 'is-mysql' : ''}`}>
-                <div className="server-status-row">
-                  <Cloud size={13} />
-                  <span style={{ fontWeight: 600, fontSize: 12, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {remoteProfile
-                      ? `已连团队 · ${remoteProfile.username}`
-                      : dbDriver === 'mysql'
-                        ? 'MySQL 团队服务端'
-                        : '本机内置 SQLite'}
-                  </span>
-                  <span className={`pill mono ${dbDriver === 'mysql' ? 'is-green' : ''}`} style={{ fontSize: 10 }}>
-                    {dbDriver}
-                  </span>
-                </div>
-                <div className="server-status-actions">
-                  {remoteProfile ? (
-                    <>
-                      <button type="button" className="btn btn-xs" style={{ flex: 1 }} onClick={() => teamDialogRef.current?.showModal()}>
-                        切换服务器
-                      </button>
-                      <button type="button" className="btn btn-xs" title="断开团队连接" onClick={handleDisconnectTeam}>
-                        <LogOut size={11} />
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-ink btn-xs"
-                      style={{ width: '100%' }}
-                      onClick={() => teamDialogRef.current?.showModal()}
-                    >
-                      <Cloud size={11} /> 连接团队 MySQL 服务端
-                    </button>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className={`nav-item ${remoteProfile || dbDriver === 'mysql' ? 'active' : ''}`}
-                title={remoteProfile ? `已连团队：${remoteProfile.serverUrl}` : '连接团队 MySQL 服务端'}
-                onClick={() => teamDialogRef.current?.showModal()}
-              >
-                <Cloud size={15} />
-              </button>
-            )}
+            <button
+              type="button"
+              className={`nav-item ${activeView === 'settings' ? 'active' : ''}`}
+              title={isTeam ? '团队设置与运维治理' : '个人设置与团队连接'}
+              onClick={() => setActiveView('settings')}
+            >
+              <Settings size={15} />
+              {!sidebarCollapsed && <span>{isTeam ? '团队设置与治理' : '空间设置'}</span>}
+            </button>
 
             <div className="sidebar-util-row">
               <button
@@ -732,7 +796,7 @@ export function App() {
               >
                 {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
               </button>
-              <button type="button" className="icon-btn" title="刷新全部数据" onClick={() => loadAll()}>
+              <button type="button" className="icon-btn" title="刷新当前空间数据" onClick={() => loadAll()}>
                 <RefreshCw size={14} />
               </button>
             </div>
@@ -741,6 +805,34 @@ export function App() {
 
         {/* Main Workspace Surface */}
         <main className="app-main-surface">
+          {activeView === 'home' && (
+            <HomeOverview
+              workspaceMode={workspaceMode}
+              dbDriver={dbDriver}
+              coreMode={coreMode}
+              remoteConnected={Boolean(remoteProfile)}
+              remoteServerUrl={remoteProfile?.serverUrl}
+              projects={scopedProjects}
+              requirements={scopedRequirements}
+              runs={runs}
+              templates={templates}
+              bots={bots}
+              onOpenRequirement={(reqUid) => {
+                setSelectedReqUid(reqUid);
+                setActiveView('group_room');
+              }}
+              onLaunchGroup={(projUid) => openLaunchForProject(projUid)}
+              onOpenLocalWorktree={() => setActiveView('local_worktree')}
+              onOpenPipelines={() => setActiveView('pipelines')}
+              onOpenCapabilities={(sub) => {
+                if (sub) setCapSubTab(sub);
+                setActiveView('capabilities');
+              }}
+              onManageProjects={() => setProjectsModalOpen(true)}
+              onConnectTeam={() => teamDialogRef.current?.showModal()}
+            />
+          )}
+
           {activeView === 'group_room' && (
             selectedRequirement ? (
               <RequirementGroupRoom
@@ -755,17 +847,11 @@ export function App() {
               />
             ) : (
               <div className="group-empty-state" style={{ flex: 1 }}>
-                <div className="empty-state-icon">
-                  <Users size={24} />
-                </div>
-                <strong style={{ fontSize: 15 }}>还没有需求群聊室</strong>
-                <p className="muted" style={{ maxWidth: 440, textAlign: 'center', margin: 0 }}>
-                  按 Project 组织需求，拉入云端与本地机器人共同完成方案设计、编码实现、自动单测与卡点审批。
-                </p>
+                <strong>当前空间还没有需求群聊</strong>
                 <button
                   type="button"
                   className="btn btn-ink"
-                  onClick={() => openLaunchForProject(projects[0]?.uid)}
+                  onClick={() => openLaunchForProject(scopedProjects[0]?.uid)}
                 >
                   <Plus size={14} /> 拉群发起第一个需求
                 </button>
@@ -780,7 +866,7 @@ export function App() {
               remoteProfile={remoteProfile}
               bots={bots}
               teamTasks={requirements.filter((r) => r.scope === 'TEAM')}
-              onSwitchToConsole={() => setActiveView('group_room')}
+              onSwitchToConsole={() => switchWorkspace('team')}
               onOpenTeamConnect={() => teamDialogRef.current?.showModal()}
               onGlobalRefresh={() => loadAll()}
               onChangeSubTab={setLocalSubTab}
@@ -801,122 +887,58 @@ export function App() {
             />
           )}
 
-          {activeView === 'skills' && (
-            <SkillsCenterView bots={bots} canWrite={isMaintainer} onDataChanged={() => loadAll()} />
-          )}
-
-          {activeView === 'mcp' && (
-            <McpCenterView canWrite={isMaintainer} onDataChanged={() => loadAll()} />
-          )}
-
           {activeView === 'pipelines' && (
             <PipelinesView templates={templates} bots={bots} canWrite={isMaintainer} onChanged={() => loadAll()} />
           )}
 
-          {activeView === 'bots' && (
-            <MarketplaceView section="bots" bots={bots} memories={memories} canWrite={isMaintainer} onDataChanged={() => loadAll()} />
+          {activeView === 'capabilities' && (
+            <AiCapabilitiesHub
+              activeTab={capSubTab}
+              onChangeTab={setCapSubTab}
+              bots={bots}
+              memories={memories}
+              canWrite={isMaintainer}
+              onDataChanged={() => loadAll()}
+              onGoPipelines={() => setActiveView('pipelines')}
+            />
           )}
 
-          {activeView === 'memories' && (
-            <MarketplaceView section="memories" bots={bots} memories={memories} canWrite={isMaintainer} onDataChanged={() => loadAll()} />
-          )}
-
-          {isLockedView ? (
-            <div className="group-empty-state" style={{ flex: 1 }}>
-              <Lock size={28} className="muted" />
-              <strong>运维与权限区仅对 ADMIN / MAINTAINER 开放</strong>
-              <span className="muted">当前登录角色为 <code className="mono">{role}</code>。</span>
-            </div>
-          ) : (
-            <>
-              {activeView === 'autopilots' && (
-                <AutopilotsView bots={bots} projects={projects} canWrite={isMaintainer} onInboxChanged={loadInboxCount} />
-              )}
-              {activeView === 'packs_channels' && (
-                <MarketplaceView section="packs_channels" bots={bots} memories={memories} canWrite={isMaintainer} onDataChanged={() => loadAll()} />
-              )}
-              {activeView === 'members_analytics' && (
-                <div className="page-shell">
-                  <div className="ws-topbar">
-                    <div className="ws-topbar-left">
-                      <Activity size={15} />
-                      <h2 className="ws-title">成员 RBAC 权限 · 存储引擎 · 交付效能监控</h2>
-                    </div>
-                    <span className={`pill mono ${dbDriver === 'mysql' ? 'is-green' : 'is-cyan'}`}>
-                      <Database size={11} /> {dbDriver} · {coreMode}
-                    </span>
-                  </div>
-                  <div className="page-scroll">
-                    <div className="panel-box">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                        <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <Users size={14} /> 团队成员与 RBAC 权限管理（{users.length}）
-                        </strong>
-                        <span className="muted">ADMIN 可调整成员角色（ADMIN / MAINTAINER / MEMBER / VIEWER）</span>
-                      </div>
-                      {roleErr && <div className="alert-strip">{roleErr}</div>}
-                      {roleMsg && <div style={{ color: 'var(--green)', fontSize: 12 }}>{roleMsg}</div>}
-                      <table className="data-table">
-                        <thead>
-                          <tr>
-                            <th>用户名</th>
-                            <th>显示名</th>
-                            <th>邮箱</th>
-                            <th>当前角色</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {users.map((u) => (
-                            <tr key={u.uid}>
-                              <td className="mono" style={{ fontWeight: 600 }}>{u.username}</td>
-                              <td>{u.displayName}</td>
-                              <td className="muted">{u.email || '-'}</td>
-                              <td>
-                                {isAdmin ? (
-                                  <select
-                                    className="select"
-                                    style={{ height: 28, padding: '0 26px 0 8px', fontSize: 11.5 }}
-                                    value={u.role}
-                                    onChange={(e) => handleChangeRole(u.uid, e.target.value)}
-                                  >
-                                    <option value="ADMIN">ADMIN</option>
-                                    <option value="MAINTAINER">MAINTAINER</option>
-                                    <option value="MEMBER">MEMBER</option>
-                                    <option value="VIEWER">VIEWER</option>
-                                  </select>
-                                ) : (
-                                  <span className="pill">{u.role}</span>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                    <AnalyticsView runners={runners} tools={tools} embedded />
-                  </div>
-                </div>
-              )}
-            </>
+          {activeView === 'settings' && (
+            <WorkspaceSettingsView
+              workspaceMode={workspaceMode}
+              coreMode={coreMode}
+              dbDriver={dbDriver}
+              currentUser={currentUser}
+              remoteProfile={remoteProfile}
+              bridgeStatus={bridgeStatus}
+              projects={scopedProjects}
+              bots={bots}
+              memories={memories}
+              runners={runners}
+              tools={tools}
+              onOpenTeamConnect={() => teamDialogRef.current?.showModal()}
+              onDisconnectTeam={handleDisconnectTeam}
+              onRefreshGlobal={() => loadAll()}
+              onRefreshInbox={loadInboxCount}
+            />
           )}
         </main>
       </div>
 
-      {/* Bottom 26px Native IDE Status Bar */}
+      {/* Bottom 26px Clean Status Bar */}
       <footer className="ide-statusbar">
         <div className="status-group">
-          <span className="status-chip">
-            <Database size={11} /> {dbDriver.toUpperCase()} ({coreMode})
+          <span
+            className="status-chip clickable"
+            onClick={() => switchWorkspace(isTeam ? 'personal' : 'team')}
+            title="点击切换 个人本地空间 / 团队协作空间"
+          >
+            {isTeam ? <Building2 size={11} /> : <Laptop size={11} />}
+            <span>{isTeam ? '团队空间' : '个人空间'}</span>
           </span>
-          {remoteProfile ? (
-            <span className="status-chip clickable" onClick={() => teamDialogRef.current?.showModal()} title="点击切换或管理团队服务器">
-              <Cloud size={11} /> {remoteProfile.serverUrl} ({remoteProfile.username} · {remoteProfile.role})
-            </span>
-          ) : (
-            <span className="status-chip clickable" onClick={() => teamDialogRef.current?.showModal()}>
-              <Cloud size={11} /> 未连接远程 MySQL 团队服务端（点击连接）
-            </span>
-          )}
+          <span className="status-chip mono">
+            <Database size={11} /> {dbDriver.toUpperCase()}
+          </span>
           {bridgeStatus.connected && (
             <span className="status-chip" style={{ color: 'var(--green)' }}>
               <Radio size={11} /> Local Runner 在线
@@ -941,7 +963,7 @@ export function App() {
       <LaunchGroupModal
         open={launchModalOpen}
         defaultProjectUid={launchDefaultProjUid}
-        projects={projects}
+        projects={scopedProjects}
         templates={templates}
         bots={bots}
         onClose={() => setLaunchModalOpen(false)}
@@ -955,22 +977,23 @@ export function App() {
       {/* Manage Projects Modal */}
       <ProjectsManageModal
         open={projectsModalOpen}
-        projects={projects}
+        defaultScope={isTeam ? 'TEAM' : 'PERSONAL'}
+        projects={scopedProjects}
         canWrite={isMaintainer}
         onClose={() => setProjectsModalOpen(false)}
         onChanged={() => loadAll()}
       />
 
-      {/* Connect Team Server Dialog */}
+      {/* Connect Team MySQL Server Dialog */}
       <dialog
         ref={teamDialogRef}
         className="ide-dialog"
         onClick={(e) => e.target === teamDialogRef.current && teamDialogRef.current?.close()}
       >
         <form className="dialog-body" onSubmit={handleConnectTeam}>
-          <h3>连接团队服务器（MySQL 团队空间）</h3>
+          <h3>连接团队空间（MySQL 团队服务端）</h3>
           <p className="muted" style={{ margin: 0 }}>
-            连接后，整个工作台的 Project、需求群聊、Skills、MCP 与流程模板将直连团队 MySQL 服务端，并自动把本机注册为 Local Runner。
+            登录成功后将自动切入「团队空间」，查看团队 MySQL 中的项目、需求群聊与共享 AI 资产；随时可在左上角切回「个人本地空间」。
           </p>
           <p className="muted mono" style={{ margin: 0, fontSize: 11 }}>
             测试账号：admin / flowdeck-admin · developer / flowdeck-dev · viewer / flowdeck-viewer
@@ -994,13 +1017,13 @@ export function App() {
           {coreMode !== 'server' && (
             <label className="checkbox-inline">
               <input type="checkbox" checked={autoRegisterRunner} onChange={(e) => setAutoRegisterRunner(e.target.checked)} />
-              <span>同时将本机 Sidecar 注册为个人 Local Runner（供流程节点挂载本地机器人时执行）</span>
+              <span>同时将本机注册为个人 Local Runner（供流程节点挂载本地机器人时执行）</span>
             </label>
           )}
           <div className="dialog-foot">
             <button type="button" className="btn" onClick={() => teamDialogRef.current?.close()}>取消</button>
             <button type="submit" className="btn btn-ink" disabled={connecting}>
-              {connecting ? '连接中...' : '登录并连接'}
+              {connecting ? '连接中...' : '登录并进入团队空间'}
             </button>
           </div>
         </form>

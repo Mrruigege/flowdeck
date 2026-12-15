@@ -5,6 +5,7 @@ import type { Project } from '../types';
 
 interface ProjectsManageModalProps {
   open: boolean;
+  defaultScope?: 'PERSONAL' | 'TEAM';
   projects: Project[];
   canWrite: boolean;
   onClose: () => void;
@@ -13,6 +14,7 @@ interface ProjectsManageModalProps {
 
 export function ProjectsManageModal({
   open,
+  defaultScope = 'TEAM',
   projects,
   canWrite,
   onClose,
@@ -38,7 +40,7 @@ export function ProjectsManageModal({
       await fetchAPI('/api/v1/projects', {
         method: 'POST',
         body: JSON.stringify({
-          scope: 'TEAM',
+          scope: defaultScope,
           name: name.trim(),
           code: code.trim(),
           description: description.trim(),
