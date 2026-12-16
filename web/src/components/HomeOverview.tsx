@@ -26,7 +26,9 @@ import type {
 
 export type PersonalNavTab =
   | 'overview'
+  | 'chat'
   | 'projects'
+  | 'automations'
   | 'bots'
   | 'pipelines'
   | 'mcp'
@@ -80,6 +82,14 @@ export function HomeOverview({
     return map;
   }, [requirements]);
 
+  const cliAgents = useMemo(() => tools.filter((t) => t.category === 'cli_agent'), [tools]);
+  const readyCliAgents = useMemo(() => cliAgents.filter((t) => t.available), [cliAgents]);
+  const acpAgentCount = useMemo(() => cliAgents.filter((t) => t.protocol === 'acp').length, [cliAgents]);
+  const readyRuntimes = useMemo(
+    () => tools.filter((t) => t.category !== 'cli_agent' && t.available),
+    [tools],
+  );
+
   return (
     <div className="page-shell">
       {/* Top Bar */}
@@ -101,25 +111,49 @@ export function HomeOverview({
       <div className="page-scroll">
         {/* Local CLI Engine Readiness Strip */}
         <section className="local-engine-strip">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <Terminal size={14} color="var(--accent)" />
             <strong style={{ fontSize: 12.5 }}>本机引擎检测</strong>
-            <span className="muted" style={{ fontSize: 11.5 }}>绿色表示已就绪，可直接挂载到「我的 BOTS」</span>
+            <span className="muted" style={{ fontSize: 11.5 }}>
+              已就绪 {readyCliAgents.length} / {cliAgents.length || 25} 款 Coding Agent（含 {acpAgentCount || 19} 款 ACP 协议引擎）
+            </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             {tools.length === 0 ? (
               <span className="muted" style={{ fontSize: 12 }}>检测中...</span>
             ) : (
-              tools.map((t) => (
-                <span
-                  key={t.command}
-                  className={`pill mono ${t.available ? 'is-green' : ''}`}
-                  title={t.path || `${t.command} 未检测到`}
+              <>
+                {readyCliAgents.map((t) => (
+                  <span
+                    key={t.id || t.command}
+                    className="pill mono is-green"
+                    title={`${t.name} (${t.path || t.command})${t.protocol === 'acp' ? ' · ACP 协议' : ''}`}
+                  >
+                    <span className="dot is-done" style={{ width: 6, height: 6 }} />
+                    {t.command}
+                    {t.protocol === 'acp' ? ' · ACP' : ''}
+                  </span>
+                ))}
+                {readyRuntimes.map((t) => (
+                  <span key={t.command} className="pill mono" title={t.path || t.command}>
+                    <span className="dot is-done" style={{ width: 6, height: 6 }} />
+                    {t.command}
+                  </span>
+                ))}
+                {readyCliAgents.length === 0 && (
+                  <span className="muted" style={{ fontSize: 11.5 }}>
+                    暂未检测到本机 CLI Agent，可安装 Claude / Codex / Gemini / OpenCode 等
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => onNavigate('bots')}
+                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
                 >
-                  <span className={`dot ${t.available ? 'is-done' : ''}`} style={{ width: 6, height: 6 }} />
-                  {t.command} {t.available ? '已就绪' : '未安装'}
-                </span>
-              ))
+                  查看全部 {cliAgents.length || 25} 款引擎 <ArrowRight size={11} />
+                </button>
+              </>
             )}
           </div>
         </section>
@@ -137,7 +171,7 @@ export function HomeOverview({
             <Bot size={16} color="var(--violet)" />
             <div>
               <strong>{bots.length} 个 BOTS</strong>
-              <span>Claude / Codex / Ollama / API</span>
+              <span>25+ CLI / ACP / Ollama / API</span>
             </div>
           </button>
           <button type="button" className="home-cap-tile" onClick={() => onNavigate('pipelines')}>

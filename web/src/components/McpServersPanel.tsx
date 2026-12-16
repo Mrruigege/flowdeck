@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -22,10 +22,17 @@ import {
 import { fetchAPI } from '../api';
 import type { DiscoveredMCPTool, MCPServer } from '../types';
 
+export interface McpServersPanelHandle {
+  openCreateForm: () => void;
+  openImportJson: () => void;
+  openExport: () => void;
+}
+
 interface McpServersPanelProps {
   canWrite: boolean;
   onDataChanged: () => void;
   onCountChange?: (count: number) => void;
+  onDetailModeChange?: (isDetail: boolean) => void;
 }
 
 interface KvRow {
@@ -168,10 +175,12 @@ function serverEndpointPreview(s: MCPServer): string {
   return s.url || '-';
 }
 
-export function McpServersPanel({ canWrite, onDataChanged, onCountChange }: McpServersPanelProps) {
+export const McpServersPanel = forwardRef<McpServersPanelHandle, McpServersPanelProps>(
+  function McpServersPanel({ canWrite, onDataChanged, onCountChange, onDetailModeChange }, ref) {
   const [servers, setServers] = useState<MCPServer[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
+  const [transportFilter, setTransportFilter] = useState<'ALL' | 'stdio' | 'remote'>('ALL');
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [syncingUid, setSyncingUid] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -229,6 +238,14 @@ export function McpServersPanel({ canWrite, onDataChanged, onCountChange }: McpS
   }, []);
 
   const active = useMemo(() => servers.find((s) => s.uid === selectedUid) || null, [servers, selectedUid]);
+
+  useEffect(() => {
+    onDetailModeChange?.(Boolean(active));
+    return () => {
+      onDetailModeChange?.(false);
+    };
+  }, [active, onDetailModeChange]);
+
   const activeTools = useMemo(() => (active ? parseDiscoveredTools(active.discoveredToolsJson) : []), [active]);
   const activeTool = useMemo(
     () => activeTools.find((t) => t.name === selectedToolName) || activeTools[0] || null,
@@ -246,14 +263,25 @@ export function McpServersPanel({ canWrite, onDataChanged, onCountChange }: McpS
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return servers;
-    return servers.filter(
-      (s) =>
+    return servers.filter((s) => {
+      if (transportFilter === 'stdio' && (s.transport || 'stdio') !== 'stdio') return false;
+      if (transportFilter === 'remote' && (s.transport || 'stdio') === 'stdio') return false;
+      if (!q) return true;
+      return (
         s.name.toLowerCase().includes(q) ||
         (s.description || '').toLowerCase().includes(q) ||
-        serverEndpointPreview(s).toLowerCase().includes(q),
-    );
-  }, [servers, query]);
+        serverEndpointPreview(s).toLowerCase().includes(q)
+      );
+    });
+  }, [servers, query, transportFilter]);
+
+  const serverStats = useMemo(() => {
+    const connected = servers.filter((s) => s.status === 'connected').length;
+    const totalTools = servers.reduce((acc, s) => acc + (s.toolCount || 0), 0);
+    const stdioCount = servers.filter((s) => (s.transport || 'stdio') === 'stdio').length;
+    const remoteCount = servers.length - stdioCount;
+    return { connected, totalTools, stdioCount, remoteCount };
+  }, [servers]);
 
   const openCreate = (mode: 'form' | 'json') => {
     setEditing(null);
@@ -462,6 +490,14 @@ export function McpServersPanel({ canWrite, onDataChanged, onCountChange }: McpS
     }
   };
 
+  useImperativeHandle(ref, () => ({
+    openCreateForm: () => openCreate('form'),
+    openImportJson: () => openCreate('json'),
+    openExport: () => {
+      void openExportModal();
+    },
+  }));
+
   // ==================== Detail View: Inspect Discovered Tools & Live Call ====================
   if (active) {
     const tb = transportBadge(active.transport);
@@ -663,64 +699,114 @@ export function McpServersPanel({ canWrite, onDataChanged, onCountChange }: McpS
 
   // ==================== List View: Standard MCP Servers ====================
   return (
-    <div className="page-shell">
-      <div className="ws-filterbar">
-        <div className="ws-filterbar-left">
-          <div style={{ position: 'relative', width: 260 }}>
-            <Search size={13} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
-            <input
-              className="input"
-              style={{ paddingLeft: 30, height: 30 }}
-              placeholder="搜索 MCP 服务名、命令或地址..."
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
-          <span className="muted" style={{ fontSize: 12 }}>
-            支持标准 Stdio 本地进程（npx / uvx / node）与 Streamable HTTP / SSE 远程 MCP 服务
-          </span>
-        </div>
-        <div className="ws-filterbar-right">
-          <button type="button" className="btn btn-xs" onClick={openExportModal}>
-            <Code2 size={12} /> 导出 mcp.json
-          </button>
-          {canWrite && (
-            <>
-              <button type="button" className="btn btn-xs" onClick={() => openCreate('json')}>
-                <FileJson2 size={12} /> 粘贴 JSON 导入
-              </button>
-              <button type="button" className="btn btn-ink btn-xs" onClick={() => openCreate('form')}>
-                <Plus size={12} /> 接入 MCP 服务
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-
+    <>
       {toast && <div className="toast-strip">{toast}</div>}
       {err && <div className="alert-strip">{err}</div>}
 
       <div className="page-scroll">
+        <div className="catalog-toolbar">
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div className="sidebar-search" style={{ width: 260 }}>
+              <Search size={13} />
+              <input
+                placeholder="搜索 MCP 服务名、命令或地址..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+            <div className="ws-pane-tabs">
+              <button
+                type="button"
+                className={`ws-tab ${transportFilter === 'ALL' ? 'active' : ''}`}
+                onClick={() => setTransportFilter('ALL')}
+              >
+                全部 ({servers.length})
+              </button>
+              <button
+                type="button"
+                className={`ws-tab ${transportFilter === 'stdio' ? 'active' : ''}`}
+                onClick={() => setTransportFilter('stdio')}
+              >
+                <Terminal size={11} /> Stdio 本地 ({serverStats.stdioCount})
+              </button>
+              <button
+                type="button"
+                className={`ws-tab ${transportFilter === 'remote' ? 'active' : ''}`}
+                onClick={() => setTransportFilter('remote')}
+              >
+                <Globe size={11} /> HTTP / SSE ({serverStats.remoteCount})
+              </button>
+            </div>
+          </div>
+
+          <span className={`pill ${serverStats.connected > 0 ? 'is-green' : 'is-cyan'} mono`}>
+            {servers.length > 0
+              ? `已连接 ${serverStats.connected}/${servers.length} · ${serverStats.totalTools} 个工具`
+              : '支持 Stdio / Streamable HTTP / SSE'}
+          </span>
+        </div>
+
         {loading ? (
           <div className="empty-state">加载中...</div>
-        ) : filtered.length === 0 ? (
-          <div className="group-empty-state">
+        ) : servers.length === 0 ? (
+          <div className="mcp-empty-shell">
             <div className="empty-state-icon"><Server size={22} /></div>
             <strong>尚未接入标准 MCP 服务</strong>
-            <p className="muted" style={{ maxWidth: 480, textAlign: 'center', margin: 0 }}>
-              直接粘贴 Cursor / Claude Desktop 的 <code>mcpServers</code> JSON，或通过表单添加 <code>npx</code> / <code>uvx</code> 本地命令与远程 Streamable HTTP / SSE MCP 服务。
-              接入后自动通过 MCP 协议发现真实工具清单，并可挂载给任意 Bot。
+            <p className="muted" style={{ maxWidth: 500, textAlign: 'center', margin: 0, lineHeight: 1.55 }}>
+              支持直接粘贴 Cursor / Claude Desktop 的 <code>mcpServers</code> JSON，或通过表单接入本地 <code>npx</code> / <code>uvx</code> 与远程 Streamable HTTP / SSE MCP 服务。
+              接入后自动探测真实工具清单，并可一键挂载给任意 Bot。
             </p>
             {canWrite && (
-              <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                <button type="button" className="btn" onClick={() => openCreate('json')}>
-                  <FileJson2 size={13} /> 粘贴 mcpServers JSON
-                </button>
-                <button type="button" className="btn btn-ink" onClick={() => openCreate('form')}>
-                  <Plus size={13} /> 接入第一个 MCP 服务
-                </button>
-              </div>
+              <>
+                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                  <button type="button" className="btn btn-ink" onClick={() => openCreate('form')}>
+                    <Plus size={13} /> 接入 MCP 服务
+                  </button>
+                  <button type="button" className="btn" onClick={() => openCreate('json')}>
+                    <FileJson2 size={13} /> 导入 mcpServers JSON
+                  </button>
+                </div>
+                <div className="mcp-quick-presets">
+                  <div className="muted" style={{ fontSize: 11.5, marginBottom: 6 }}>常用官方预设（点击快速填充）：</div>
+                  <div className="mcp-quick-preset-grid">
+                    {SERVER_PRESETS.map((p) => (
+                      <button
+                        key={p.name}
+                        type="button"
+                        className="mcp-preset-card"
+                        onClick={() => {
+                          openCreate('form');
+                          applyPreset(p);
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                          <strong style={{ fontSize: 12.5 }}>{p.label}</strong>
+                          <span className={`pill ${transportBadge(p.transport).cls}`} style={{ fontSize: 10 }}>
+                            {p.transport.toUpperCase()}
+                          </span>
+                        </div>
+                        <span className="muted" style={{ fontSize: 11.5 }}>{p.description}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
             )}
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="empty-state">
+            <Server size={24} />
+            <span>没有匹配当前筛选条件的 MCP 服务</span>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => {
+                setQuery('');
+                setTransportFilter('ALL');
+              }}
+            >
+              清空筛选
+            </button>
           </div>
         ) : (
           <div className="catalog-grid">
@@ -1047,6 +1133,6 @@ export function McpServersPanel({ canWrite, onDataChanged, onCountChange }: McpS
           </div>
         </div>
       )}
-    </div>
+    </>
   );
-}
+});

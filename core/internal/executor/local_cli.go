@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 
@@ -37,9 +38,19 @@ func (e *LocalCLIExecutor) Execute(ctx context.Context, req ExecutionRequest, em
 		provider = "claude"
 	}
 
+	if spec, ok := LookupAgentSpec(provider); ok {
+		if spec.Protocol == ProtocolACP {
+			return e.executeACP(ctx, spec, req, emit)
+		}
+		provider = spec.ID
+	}
+
 	binName, args := e.buildCommand(provider, req)
 	resolvedBin, err := exec.LookPath(binName)
 	if err != nil {
+		if spec, ok := LookupAgentSpec(provider); ok && spec.InstallHint != "" {
+			return fmt.Errorf("未在本机 PATH 中找到 %s 命令 %q（安装命令：%s）: %w", spec.Name, binName, spec.InstallHint, err)
+		}
 		return fmt.Errorf("未在本机 PATH 中找到命令 %q（请先安装 %s 或检查环境变量）: %w", binName, provider, err)
 	}
 
@@ -135,27 +146,47 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 		bin = override
 	}
 
-	fullPrompt := req.Prompt
+	promptWithAtt := appendAttachmentsToPrompt(req.Prompt, req.Attachments)
+	fullPrompt := promptWithAtt
 	if strings.TrimSpace(req.SystemPrompt) != "" {
-		fullPrompt = req.SystemPrompt + "\n\n" + req.Prompt
+		fullPrompt = req.SystemPrompt + "\n\n" + promptWithAtt
 	}
 
 	switch provider {
 	case "claude":
-		args := []string{"-p", fullPrompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
+		args := []string{"-p", promptWithAtt, "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
+		if resumeID := strings.TrimSpace(req.ResumeSessionID); resumeID != "" {
+			args = append(args, "--resume", resumeID)
+		}
+		if strings.TrimSpace(req.SystemPrompt) != "" {
+			args = append(args, "--append-system-prompt", strings.TrimSpace(req.SystemPrompt))
+		}
 		if req.ReadOnly {
 			args = append(args, "--permission-mode", "plan")
-		} else if strings.TrimSpace(req.WorkDir) != "" {
-			args = append(args, "--permission-mode", "acceptEdits")
+		} else {
+			// Non-interactive `-p` mode cannot show terminal approval prompts; allow Bash/git/Edit/MCP
+			// execution cleanly in writable stages and direct @Bot group commands.
+			args = append(args, "--permission-mode", "bypassPermissions")
 		}
 		if strings.TrimSpace(req.Model) != "" {
 			args = append(args, "--model", req.Model)
 		}
 		if strings.TrimSpace(req.MCPConfigPath) != "" {
 			args = append(args, "--mcp-config", req.MCPConfigPath)
+			if allowed := extractMCPAllowedTools(req.MCPConfigPath); len(allowed) > 0 {
+				args = append(args, "--allowedTools", strings.Join(allowed, ","))
+			}
 		}
 		return bin, args
 	case "codex":
+		if resumeID := strings.TrimSpace(req.ResumeSessionID); resumeID != "" {
+			args := []string{"exec", "resume", "--json"}
+			if !isGitDir(req.WorkDir) {
+				args = append(args, "--skip-git-repo-check")
+			}
+			args = append(args, resumeID, promptWithAtt)
+			return bin, args
+		}
 		args := []string{"exec", "--json"}
 		if req.ReadOnly {
 			args = append(args, "-s", "read-only")
@@ -182,10 +213,21 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 			args = append(args, "--model", req.Model)
 		}
 		return bin, args
-	case "opencode":
-		args := []string{"run", fullPrompt}
+	case "amp":
+		args := []string{"-x", fullPrompt}
 		if strings.TrimSpace(req.Model) != "" {
-			args = append(args, "-m", req.Model)
+			args = append(args, "--model", req.Model)
+		}
+		return bin, args
+	case "trae", "traecli":
+		if _, ok := e.BinaryOverrides[provider]; !ok {
+			bin = "traecli"
+		}
+		return bin, []string{"--", fullPrompt}
+	case "pi":
+		args := []string{"-p", fullPrompt}
+		if strings.TrimSpace(req.Model) != "" {
+			args = append(args, "--model", req.Model)
 		}
 		return bin, args
 	default:
@@ -212,17 +254,54 @@ func isGitDir(dir string) bool {
 	return err == nil
 }
 
+// extractMCPAllowedTools reads the Bot's temporary mcpServers JSON file and returns
+// Claude CLI `--allowedTools` patterns (e.g. `ToolSearch`, `mcp__flowdeck-jenkins__*`)
+// so MCP servers explicitly mounted on the Bot can be invoked in non-interactive `-p` mode
+// without being blocked by interactive permission prompts.
+func extractMCPAllowedTools(mcpConfigPath string) []string {
+	raw, err := os.ReadFile(strings.TrimSpace(mcpConfigPath))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var cfg struct {
+		MCPServers map[string]any `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil || len(cfg.MCPServers) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.MCPServers))
+	for name := range cfg.MCPServers {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	patterns := make([]string, 0, len(names)+1)
+	patterns = append(patterns, "ToolSearch")
+	for _, name := range names {
+		patterns = append(patterns, fmt.Sprintf("mcp__%s__*", name))
+	}
+	return patterns
+}
+
 // ==================== Claude Code stream-json + partial-messages Parser ====================
 
 type claudeStreamParser struct {
-	streamedMsgIDs map[string]bool
-	seenToolIDs    map[string]bool
+	streamedMsgIDs      map[string]bool
+	streamedThinkingIDs map[string]bool
+	seenToolIDs         map[string]bool
+	emittedSessionID    bool
 }
 
 func newClaudeStreamParser() *claudeStreamParser {
 	return &claudeStreamParser{
-		streamedMsgIDs: make(map[string]bool),
-		seenToolIDs:    make(map[string]bool),
+		streamedMsgIDs:      make(map[string]bool),
+		streamedThinkingIDs: make(map[string]bool),
+		seenToolIDs:         make(map[string]bool),
 	}
 }
 
@@ -234,6 +313,7 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 	var envelope struct {
 		Type         string          `json:"type"`
 		Subtype      string          `json:"subtype"`
+		SessionID    string          `json:"session_id"`
 		Result       string          `json:"result"`
 		ToolName     string          `json:"tool_name"`
 		APIMessageID string          `json:"api_message_id"`
@@ -246,6 +326,14 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 	}
 	if err := json.Unmarshal([]byte(trimmed), &envelope); err != nil || envelope.Type == "" {
 		return false
+	}
+	if !p.emittedSessionID && strings.TrimSpace(envelope.SessionID) != "" {
+		p.emittedSessionID = true
+		emit(StreamEvent{
+			Type:    "session_id",
+			Content: strings.TrimSpace(envelope.SessionID),
+			Meta:    map[string]any{"provider": "claude"},
+		})
 	}
 
 	switch envelope.Type {
@@ -294,6 +382,9 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 					}
 					emit(StreamEvent{Type: "text", Content: ev.Delta.Text})
 				} else if ev.Delta.Type == "thinking_delta" && ev.Delta.Thinking != "" {
+					if envelope.APIMessageID != "" {
+						p.streamedThinkingIDs[envelope.APIMessageID] = true
+					}
 					emit(StreamEvent{Type: "thinking", Content: ev.Delta.Thinking})
 				}
 			}
@@ -318,10 +409,11 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 		}
 		if len(envelope.Message) > 0 && json.Unmarshal(envelope.Message, &msg) == nil {
 			alreadyStreamed := msg.ID != "" && p.streamedMsgIDs[msg.ID]
+			alreadyStreamedThinking := msg.ID != "" && p.streamedThinkingIDs[msg.ID]
 			for _, block := range msg.Content {
 				switch block.Type {
 				case "thinking":
-					if !alreadyStreamed && block.Thinking != "" {
+					if !alreadyStreamedThinking && block.Thinking != "" {
 						emit(StreamEvent{Type: "thinking", Content: block.Thinking})
 					}
 				case "tool_use":
@@ -432,8 +524,9 @@ func parseCodexStreamLine(line string, emit func(StreamEvent)) bool {
 		return false
 	}
 	var ev struct {
-		Type  string `json:"type"`
-		Item  *struct {
+		Type     string `json:"type"`
+		ThreadID string `json:"thread_id"`
+		Item     *struct {
 			ID               string `json:"id"`
 			Type             string `json:"type"`
 			Text             string `json:"text"`
@@ -585,7 +678,17 @@ func parseCodexStreamLine(line string, emit func(StreamEvent)) bool {
 		}
 		return true
 
-	case "thread.started", "turn.started", "item.updated":
+	case "thread.started":
+		if strings.TrimSpace(ev.ThreadID) != "" {
+			emit(StreamEvent{
+				Type:    "session_id",
+				Content: strings.TrimSpace(ev.ThreadID),
+				Meta:    map[string]any{"provider": "codex"},
+			})
+		}
+		return true
+
+	case "turn.started", "item.updated":
 		return true
 
 	default:
@@ -685,4 +788,21 @@ func fallbackStr(v, def string) string {
 		return def
 	}
 	return v
+}
+
+func appendAttachmentsToPrompt(prompt string, attachments []AttachmentRef) string {
+	if len(attachments) == 0 {
+		return prompt
+	}
+	var b strings.Builder
+	b.WriteString(prompt)
+	b.WriteString("\n\n## 用户附加文件 / 图片\n请直接读取并参考以下本机附件路径（支持使用 Read / 查看工具读取图片与文件）：\n")
+	for _, att := range attachments {
+		kind := "文件"
+		if att.IsImage {
+			kind = "图片"
+		}
+		b.WriteString(fmt.Sprintf("- [%s] %s (%s): `%s`\n", kind, att.Name, fallbackStr(att.Mime, "application/octet-stream"), att.Path))
+	}
+	return b.String()
 }

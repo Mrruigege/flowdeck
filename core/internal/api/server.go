@@ -4,6 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,7 +45,12 @@ func NewServer(cfg *config.Config, db *gorm.DB) *Server {
 	reg.Register(&runner.RemoteExecutor{Hub: hub})
 
 	wf := service.NewWorkflowService(db, cfg.DataDir, reg, service.NewEventBroker())
-	wf.SetLocalGatewayRPCURL(mcp.ResolveLocalGatewayRPCURL(cfg.Addr))
+	rpcURL := mcp.ResolveLocalGatewayRPCURL(cfg.Addr)
+	wf.SetLocalGatewayRPCURL(rpcURL)
+	chatSvc := service.NewChatService(db, reg)
+	chatSvc.SetLocalGatewayRPCURL(rpcURL)
+	autopilotSvc := service.NewAutopilotService(db, reg)
+	autopilotSvc.SetLocalGatewayRPCURL(rpcURL)
 	s := &Server{
 		cfg:        cfg,
 		db:         db,
@@ -51,8 +60,8 @@ func NewServer(cfg *config.Config, db *gorm.DB) *Server {
 		ptyMgr:     ptyterm.NewManager(),
 		workspace:  service.NewWorkspaceService(db, cfg.DataDir, reg),
 		workflow:   wf,
-		chat:       service.NewChatService(db, reg),
-		autopilot:  service.NewAutopilotService(db, reg),
+		chat:       chatSvc,
+		autopilot:  autopilotSvc,
 		mcpGateway: mcp.NewGateway(db, nil),
 		mcpClient:  mcp.NewClient(nil),
 		mux:        http.NewServeMux(),
@@ -116,6 +125,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/requirements/{uid}/messages", s.requireRole(domain.RoleViewer, s.handleListRequirementMessages))
 	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/messages", s.requireRole(domain.RoleMember, s.handlePostRequirementMessage))
 	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/messages/stream", s.requireRole(domain.RoleMember, s.handlePostRequirementMessageStream))
+	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/messages/async", s.requireRole(domain.RoleMember, s.handlePostRequirementMessageAsync))
+	s.mux.HandleFunc("GET /api/v1/requirements/{uid}/active-mention", s.requireRole(domain.RoleViewer, s.handleGetActiveMention))
+	s.mux.HandleFunc("GET /api/v1/mentions/{streamId}/stream", s.requireRole(domain.RoleViewer, s.handleStreamMention))
 
 	// Bots, Templates, Memories, Artifacts
 	s.mux.HandleFunc("GET /api/v1/bots", s.requireRole(domain.RoleViewer, s.handleListBots))
@@ -131,6 +143,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/memories/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteMemory))
 	s.mux.HandleFunc("POST /api/v1/memories/{uid}/promote", s.requireRole(domain.RoleMember, s.handlePromoteMemory))
 	s.mux.HandleFunc("GET /api/v1/artifacts", s.requireRole(domain.RoleViewer, s.handleListArtifacts))
+	s.mux.HandleFunc("POST /api/v1/artifacts/{uid}/reveal", s.requireRole(domain.RoleViewer, s.handleRevealArtifact))
 
 	// Workflow Runs, SSE Stream, Diff Review & Human Gate Decisions
 	s.mux.HandleFunc("GET /api/v1/runs", s.requireRole(domain.RoleViewer, s.handleListRuns))
@@ -138,9 +151,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/runs/{uid}/stream", s.requireRole(domain.RoleViewer, s.handleStreamRun))
 	s.mux.HandleFunc("POST /api/v1/runs/{uid}/comments", s.requireRole(domain.RoleMember, s.handleAddDiffComment))
 	s.mux.HandleFunc("POST /api/v1/runs/{uid}/comments/{commentUid}/resolve", s.requireRole(domain.RoleMember, s.handleToggleDiffComment))
+	s.mux.HandleFunc("DELETE /api/v1/runs/{uid}/comments/{commentUid}", s.requireRole(domain.RoleMember, s.handleDeleteDiffComment))
 	s.mux.HandleFunc("POST /api/v1/runs/{uid}/decision", s.requireRole(domain.RoleMember, s.handleDecideHumanGate))
 	s.mux.HandleFunc("POST /api/v1/runs/{uid}/diff/refresh", s.requireRole(domain.RoleMember, s.handleRefreshDiff))
 	s.mux.HandleFunc("POST /api/v1/runs/{uid}/apply", s.requireRole(domain.RoleMember, s.handleApplyRunToRepo))
+	s.mux.HandleFunc("POST /api/v1/runs/{uid}/git/commit-draft", s.requireRole(domain.RoleMember, s.handleRunGitCommitDraft))
+	s.mux.HandleFunc("POST /api/v1/runs/{uid}/git/commit-push", s.requireRole(domain.RoleMember, s.handleRunGitCommitPush))
+
+	// File & Screenshot Attachments
+	s.mux.HandleFunc("POST /api/v1/attachments", s.requireRole(domain.RoleMember, s.handleUploadAttachment))
+	s.mux.HandleFunc("GET /api/v1/attachments/{uid}", s.requireRole(domain.RoleViewer, s.handleGetAttachment))
 
 	// Runner Hub & Local-to-Remote Bridge
 	s.mux.HandleFunc("GET /api/v1/runners", s.requireRole(domain.RoleViewer, s.handleListRunners))
@@ -201,9 +221,15 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("GET /api/v1/chat/sessions", s.requireRole(domain.RoleViewer, s.handleListChatSessions))
 	s.mux.HandleFunc("POST /api/v1/chat/sessions", s.requireRole(domain.RoleMember, s.handleCreateChatSession))
+	s.mux.HandleFunc("PATCH /api/v1/chat/sessions/{uid}", s.requireRole(domain.RoleMember, s.handleUpdateChatSession))
 	s.mux.HandleFunc("DELETE /api/v1/chat/sessions/{uid}", s.requireRole(domain.RoleMember, s.handleDeleteChatSession))
 	s.mux.HandleFunc("GET /api/v1/chat/sessions/{uid}/messages", s.requireRole(domain.RoleViewer, s.handleListChatMessages))
 	s.mux.HandleFunc("POST /api/v1/chat/sessions/{uid}/messages", s.requireRole(domain.RoleMember, s.handleSendChatMessage))
+	s.mux.HandleFunc("POST /api/v1/chat/sessions/{uid}/messages/async", s.requireRole(domain.RoleMember, s.handleSendChatMessageAsync))
+	s.mux.HandleFunc("GET /api/v1/chat/sessions/{uid}/active-stream", s.requireRole(domain.RoleViewer, s.handleGetActiveChatStream))
+	s.mux.HandleFunc("GET /api/v1/chat/streams/{streamId}/stream", s.requireRole(domain.RoleViewer, s.handleStreamChat))
+	s.mux.HandleFunc("POST /api/v1/chat/sessions/{uid}/reset-native", s.requireRole(domain.RoleMember, s.handleResetChatNativeSession))
+	s.mux.HandleFunc("GET /api/v1/chat/sessions/{uid}/terminal/ws", s.requireRole(domain.RoleMember, s.handleChatTerminalWS))
 
 	s.mux.HandleFunc("GET /api/v1/autopilots", s.requireRole(domain.RoleViewer, s.handleListAutopilots))
 	s.mux.HandleFunc("POST /api/v1/autopilots", s.requireRole(domain.RoleMember, s.handleCreateAutopilot))
@@ -592,6 +618,7 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		Scope        domain.Scope        `json:"scope"`
 		RoleKey      string              `json:"roleKey"`
 		Name         string              `json:"name"`
+		Avatar       string              `json:"avatar"`
 		Description  string              `json:"description"`
 		ExecutorKind domain.ExecutorKind `json:"executorKind"`
 		Provider     string              `json:"provider"`
@@ -634,12 +661,17 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = domain.ExecutorBuiltinAPI
 	}
+	if len(in.Avatar) > 400*1024 {
+		writeErr(w, http.StatusBadRequest, "avatar image is too large (max 400KB)")
+		return
+	}
 	bot := domain.BotAgent{
 		UID:          "bot_" + uuid.NewString()[:8],
 		SpaceUID:     spaceUID,
 		Scope:        scope,
 		RoleKey:      strings.TrimSpace(in.RoleKey),
 		Name:         strings.TrimSpace(in.Name),
+		Avatar:       strings.TrimSpace(in.Avatar),
 		Description:  strings.TrimSpace(in.Description),
 		ExecutorKind: kind,
 		Provider:     strings.TrimSpace(in.Provider),
@@ -675,6 +707,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		Name           *string              `json:"name"`
+		Avatar         *string              `json:"avatar"`
 		RoleKey        *string              `json:"roleKey"`
 		Description    *string              `json:"description"`
 		ExecutorKind   *domain.ExecutorKind `json:"executorKind"`
@@ -695,6 +728,14 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	updates := map[string]any{}
 	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
 		updates["name"] = strings.TrimSpace(*in.Name)
+	}
+	if in.Avatar != nil {
+		av := strings.TrimSpace(*in.Avatar)
+		if len(av) > 400*1024 {
+			writeErr(w, http.StatusBadRequest, "avatar image is too large (max 400KB)")
+			return
+		}
+		updates["avatar"] = av
 	}
 	if in.RoleKey != nil && strings.TrimSpace(*in.RoleKey) != "" {
 		updates["role_key"] = strings.TrimSpace(*in.RoleKey)
@@ -857,6 +898,35 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, list)
 }
 
+func (s *Server) handleRevealArtifact(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	filePath, art, err := s.workflow.EnsureArtifactFile(uid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	revealed := false
+	if s.cfg.Mode != "server" {
+		var cmd *exec.Cmd
+		switch runtime.GOOS {
+		case "darwin":
+			cmd = exec.Command("open", "-R", filePath)
+		case "windows":
+			cmd = exec.Command("explorer", "/select,"+filePath)
+		default:
+			cmd = exec.Command("xdg-open", filepath.Dir(filePath))
+		}
+		if cmd != nil && cmd.Start() == nil {
+			revealed = true
+		}
+	}
+	writeOK(w, map[string]any{
+		"uid":      art.UID,
+		"filePath": filePath,
+		"revealed": revealed,
+	})
+}
+
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	q := s.db.Model(&domain.WorkflowRun{}).Order("id DESC")
 	if reqUID := strings.TrimSpace(r.URL.Query().Get("requirementUid")); reqUID != "" {
@@ -929,6 +999,18 @@ func (s *Server) handleStreamRun(w http.ResponseWriter, r *http.Request) {
 	history, ch, unsub := s.workflow.Broker().Subscribe(uid)
 	defer unsub()
 
+	var afterSeq int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("afterSeq")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			afterSeq = n
+		}
+	} else if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			afterSeq = n
+		}
+	}
+	liveOnly := r.URL.Query().Get("liveOnly") == "1"
+
 	sendEvent := func(ev service.RunEvent) {
 		raw, err := json.Marshal(ev)
 		if err != nil {
@@ -938,8 +1020,13 @@ func (s *Server) handleStreamRun(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
-	for _, ev := range history {
-		sendEvent(ev)
+	if !liveOnly {
+		for _, ev := range history {
+			if ev.Seq <= afterSeq {
+				continue
+			}
+			sendEvent(ev)
+		}
 	}
 
 	if r.URL.Query().Get("once") == "1" {
@@ -999,6 +1086,15 @@ func (s *Server) handleToggleDiffComment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeOK(w, c)
+}
+
+func (s *Server) handleDeleteDiffComment(w http.ResponseWriter, r *http.Request) {
+	commentUID := r.PathValue("commentUid")
+	if err := s.workflow.DeleteDiffComment(commentUID); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"deleted": commentUID})
 }
 
 func (s *Server) handleDecideHumanGate(w http.ResponseWriter, r *http.Request) {

@@ -35,6 +35,7 @@ type PostGroupMessageInput struct {
 	SenderName     string
 	Content        string
 	MentionBotUID  string
+	Attachments    []executor.AttachmentRef
 	DryRun         bool
 }
 
@@ -42,6 +43,60 @@ type PostGroupMessageInput struct {
 type PostGroupMessageResult struct {
 	UserMessage  domain.RequirementMessage  `json:"userMessage"`
 	AgentMessage *domain.RequirementMessage `json:"agentMessage,omitempty"`
+}
+
+// AsyncGroupMessageResult returns immediately after persisting the user message and launching
+// the @Bot execution in the background, allowing clients to subscribe via native EventSource.
+type AsyncGroupMessageResult struct {
+	UserMessage domain.RequirementMessage `json:"userMessage"`
+	StreamID    string                    `json:"streamId,omitempty"`
+	TargetBot   *MentionTargetBotInfo     `json:"targetBot,omitempty"`
+}
+
+type MentionTargetBotInfo struct {
+	UID          string `json:"uid"`
+	Name         string `json:"name"`
+	RoleKey      string `json:"roleKey,omitempty"`
+	ExecutorKind string `json:"executorKind,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	Model        string `json:"model,omitempty"`
+}
+
+// ActiveMentionStream describes an in-flight @Bot background execution for a Requirement room
+// so switching tabs/views and returning can immediately re-attach to the live EventSource stream.
+type ActiveMentionStream struct {
+	StreamID       string               `json:"streamId"`
+	RequirementUID string               `json:"requirementUid"`
+	TargetBot      MentionTargetBotInfo `json:"targetBot"`
+	StartedAt      time.Time            `json:"startedAt"`
+}
+
+func (s *WorkflowService) GetActiveMention(reqUID string) *ActiveMentionStream {
+	s.activeMentionsMu.RLock()
+	defer s.activeMentionsMu.RUnlock()
+	cur := s.activeMentions[strings.TrimSpace(reqUID)]
+	if cur == nil {
+		return nil
+	}
+	cp := *cur
+	return &cp
+}
+
+func (s *WorkflowService) setActiveMention(reqUID string, info *ActiveMentionStream) {
+	s.activeMentionsMu.Lock()
+	defer s.activeMentionsMu.Unlock()
+	if s.activeMentions == nil {
+		s.activeMentions = make(map[string]*ActiveMentionStream)
+	}
+	s.activeMentions[strings.TrimSpace(reqUID)] = info
+}
+
+func (s *WorkflowService) clearActiveMention(reqUID, streamID string) {
+	s.activeMentionsMu.Lock()
+	defer s.activeMentionsMu.Unlock()
+	if cur, ok := s.activeMentions[strings.TrimSpace(reqUID)]; ok && cur.StreamID == streamID {
+		delete(s.activeMentions, strings.TrimSpace(reqUID))
+	}
 }
 
 func (s *WorkflowService) AppendGroupMessage(in GroupMessageInput) (*domain.RequirementMessage, error) {
@@ -135,6 +190,9 @@ func (s *WorkflowService) PostGroupMessageStream(
 		userMeta["mentionBotUid"] = targetBot.UID
 		userMeta["mentionBotName"] = targetBot.Name
 	}
+	if len(in.Attachments) > 0 {
+		userMeta["attachments"] = in.Attachments
+	}
 
 	userMsg, err := s.AppendGroupMessage(GroupMessageInput{
 		RequirementUID: req.UID,
@@ -156,6 +214,143 @@ func (s *WorkflowService) PostGroupMessageStream(
 		return res, nil
 	}
 
+	agentMsg, err := s.executeGroupMention(ctx, &req, &latestRun, targetBot, in.SenderName, content, in.Attachments, in.DryRun, emit)
+	if err != nil {
+		return res, err
+	}
+	res.AgentMessage = agentMsg
+	emit("done", res)
+	return res, nil
+}
+
+// StartGroupMessageAsync persists the user message synchronously and, if a Bot is mentioned,
+// starts streaming its response into EventBroker under a unique streamId so native EventSource
+// clients (including Tauri WKWebView) receive every thinking/tool/text delta immediately with zero buffering.
+func (s *WorkflowService) StartGroupMessageAsync(in PostGroupMessageInput) (*AsyncGroupMessageResult, error) {
+	content := strings.TrimSpace(in.Content)
+	if content == "" {
+		return nil, fmt.Errorf("message content is required")
+	}
+	var req domain.Requirement
+	if err := s.db.Where("uid = ?", in.RequirementUID).First(&req).Error; err != nil {
+		return nil, fmt.Errorf("requirement not found")
+	}
+
+	var latestRun domain.WorkflowRun
+	_ = s.db.Where("requirement_uid = ?", req.UID).Order("id DESC").First(&latestRun).Error
+
+	targetBot := s.resolveMentionedBot(in.MentionBotUID, content)
+	userMeta := map[string]any{}
+	if targetBot != nil {
+		userMeta["mentionBotUid"] = targetBot.UID
+		userMeta["mentionBotName"] = targetBot.Name
+	}
+	if len(in.Attachments) > 0 {
+		userMeta["attachments"] = in.Attachments
+	}
+
+	userMsg, err := s.AppendGroupMessage(GroupMessageInput{
+		RequirementUID: req.UID,
+		RunUID:         latestRun.UID,
+		MsgKind:        "text",
+		SenderType:     "user",
+		SenderName:     fallback(strings.TrimSpace(in.SenderName), "你"),
+		Content:        content,
+		Meta:           userMeta,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := &AsyncGroupMessageResult{UserMessage: *userMsg}
+	if targetBot == nil {
+		return out, nil
+	}
+
+	streamID := "mstr_" + uuid.NewString()[:10]
+	out.StreamID = streamID
+	out.TargetBot = &MentionTargetBotInfo{
+		UID:          targetBot.UID,
+		Name:         targetBot.Name,
+		RoleKey:      targetBot.RoleKey,
+		ExecutorKind: string(targetBot.ExecutorKind),
+		Provider:     targetBot.Provider,
+		Model:        targetBot.Model,
+	}
+
+	publishEvent := func(eventType string, payload any) {
+		meta, _ := payload.(map[string]any)
+		if meta == nil && payload != nil {
+			if raw, mErr := json.Marshal(payload); mErr == nil {
+				_ = json.Unmarshal(raw, &meta)
+			}
+		}
+		s.broker.Publish(streamID, RunEvent{
+			Type: eventType,
+			Meta: meta,
+		})
+	}
+
+	// Publish agent_start before returning so even a late EventSource subscriber gets it immediately via history.
+	publishEvent("agent_start", map[string]any{
+		"botUid":       targetBot.UID,
+		"botName":      targetBot.Name,
+		"roleKey":      targetBot.RoleKey,
+		"executorKind": string(targetBot.ExecutorKind),
+		"provider":     targetBot.Provider,
+		"model":        targetBot.Model,
+	})
+
+	// Register active mention stream BEFORE launching goroutine so switching tabs immediately sees it.
+	s.setActiveMention(req.UID, &ActiveMentionStream{
+		StreamID:       streamID,
+		RequirementUID: req.UID,
+		TargetBot:      *out.TargetBot,
+		StartedAt:      time.Now().UTC(),
+	})
+
+	reqCopy := req
+	runCopy := latestRun
+	botCopy := *targetBot
+	userMsgCopy := *userMsg
+	senderName := in.SenderName
+	dryRun := in.DryRun
+	attCopy := append([]executor.AttachmentRef(nil), in.Attachments...)
+
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		defer s.clearActiveMention(reqCopy.UID, streamID)
+		agentMsg, execErr := s.executeGroupMention(context.Background(), &reqCopy, &runCopy, &botCopy, senderName, content, attCopy, dryRun, func(eventType string, payload any) {
+			if eventType == "agent_start" {
+				return // already emitted synchronously above
+			}
+			publishEvent(eventType, payload)
+		})
+		if execErr != nil {
+			publishEvent("error", map[string]any{"error": execErr.Error()})
+			return
+		}
+		publishEvent("done", &PostGroupMessageResult{
+			UserMessage:  userMsgCopy,
+			AgentMessage: agentMsg,
+		})
+	}()
+
+	return out, nil
+}
+
+func (s *WorkflowService) executeGroupMention(
+	ctx context.Context,
+	req *domain.Requirement,
+	latestRun *domain.WorkflowRun,
+	targetBot *domain.BotAgent,
+	senderName string,
+	content string,
+	attachments []executor.AttachmentRef,
+	dryRun bool,
+	emit func(eventType string, payload any),
+) (*domain.RequirementMessage, error) {
 	emit("agent_start", map[string]any{
 		"botUid":       targetBot.UID,
 		"botName":      targetBot.Name,
@@ -166,8 +361,8 @@ func (s *WorkflowService) PostGroupMessageStream(
 	})
 
 	// Build rich group-aware prompt for the mentioned BotAgent.
-	prompt := s.buildGroupMentionPrompt(&req, &latestRun, targetBot, content)
-	useDryRun := in.DryRun
+	prompt := s.buildGroupMentionPrompt(req, latestRun, targetBot, content)
+	useDryRun := dryRun
 	execImpl, resolveErr := s.registry.Resolve(targetBot.ExecutorKind, useDryRun)
 	if resolveErr != nil {
 		agentMsg, _ := s.AppendGroupMessage(GroupMessageInput{
@@ -182,13 +377,11 @@ func (s *WorkflowService) PostGroupMessageStream(
 			Content:        fmt.Sprintf("执行器不可用：%v", resolveErr),
 			Meta:           map[string]any{"status": "FAILED"},
 		})
-		res.AgentMessage = agentMsg
-		emit("done", res)
-		return res, nil
+		return agentMsg, nil
 	}
 
 	env := map[string]string{
-		"FLOWDECK_OWNER_USER": fallback(req.Assignee, in.SenderName),
+		"FLOWDECK_OWNER_USER": fallback(req.Assignee, senderName),
 	}
 	if targetBot.RunnerTag != "" {
 		env["FLOWDECK_TARGET_RUNNER_TAG"] = targetBot.RunnerTag
@@ -205,13 +398,14 @@ func (s *WorkflowService) PostGroupMessageStream(
 		NodeKey:       "group_mention",
 		NodeName:      "群聊 @对话 — " + targetBot.Name,
 		Prompt:        prompt,
-		SystemPrompt:  composeBotSystemPrompt(s.db, targetBot),
+		SystemPrompt:  composeBotSystemPromptForProject(s.db, targetBot, req.ProjectUID),
 		WorkDir:       workDir,
 		Provider:      targetBot.Provider,
 		Model:         targetBot.Model,
 		BaseURL:       targetBot.BaseURL,
 		APIKeyEnv:     targetBot.APIKeyEnv,
 		MCPConfigPath: mcpConfigPath,
+		Attachments:   attachments,
 		DryRun:        useDryRun,
 		Attempt:       1,
 		Env:           env,
@@ -303,11 +497,9 @@ func (s *WorkflowService) PostGroupMessageStream(
 		},
 	})
 	if err != nil {
-		return res, err
+		return nil, err
 	}
-	res.AgentMessage = agentMsg
-	emit("done", res)
-	return res, nil
+	return agentMsg, nil
 }
 
 func (s *WorkflowService) resolveMentionedBot(explicitUID, content string) *domain.BotAgent {

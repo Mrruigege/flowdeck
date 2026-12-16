@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-const maxHistoryPerRun = 500
+const maxHistoryPerRun = 4000
 
 // RunEvent is streamed over SSE to connected clients watching a WorkflowRun.
 type RunEvent struct {

@@ -1,21 +1,27 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   BookOpen,
   Bot,
+  Clock,
   FolderGit2,
   Home,
   Layers,
+  MessageSquare,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Plug,
   RefreshCw,
+  Search,
   Sparkles,
   Sun,
   Workflow,
 } from 'lucide-react';
 import { fetchAPI, fetchAt, LOCAL_API_BASE, setActiveConnection } from './api';
+import { AgentChatView } from './components/AgentChatView';
+import { AutomationsView } from './components/AutomationsView';
 import { BotsCenterView } from './components/BotsCenterView';
+import { CommandPalette } from './components/CommandPalette';
 import { HomeOverview, type PersonalNavTab } from './components/HomeOverview';
 import { LaunchGroupModal } from './components/LaunchGroupModal';
 import { McpCenterView } from './components/McpCenterView';
@@ -25,6 +31,7 @@ import { ProjectsWorkspaceView } from './components/ProjectsWorkspaceView';
 import { SkillsCenterView } from './components/SkillsCenterView';
 import type {
   BotAgent,
+  ChatSession,
   LocalTool,
   MemoryItem,
   Project,
@@ -59,7 +66,10 @@ export function App() {
   // Deep-link into a specific project / requirement inside "我的项目"
   const [focusProjectUid, setFocusProjectUid] = useState<string | null>(null);
   const [focusReqUid, setFocusReqUid] = useState<string | null>(null);
+  const [focusChatUid, setFocusChatUid] = useState<string | null>(null);
+  const [focusChatSignal, setFocusChatSignal] = useState<number>(0);
   const [createProjectSignal, setCreateProjectSignal] = useState<number>(0);
+  const [cmdkOpen, setCmdkOpen] = useState<boolean>(false);
 
   // Core local data
   const [coreMode, setCoreMode] = useState<string>('local');
@@ -71,6 +81,9 @@ export function App() {
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [tools, setTools] = useState<LocalTool[]>([]);
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
+  const [chatSessions, setChatSessions] = useState<ChatSession[]>([]);
+  const [chatSessionCount, setChatSessionCount] = useState<number>(0);
+  const [automationCount, setAutomationCount] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
 
   // Launch Requirement Group Modal
@@ -94,14 +107,25 @@ export function App() {
     }
   }, [sidebarCollapsed]);
 
-  const loadAll = async () => {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdkOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const loadAll = useCallback(async () => {
     setError(null);
     setActiveConnection(LOCAL_API_BASE, '');
     try {
       const health = await fetchAPI<{ mode: string }>('/api/v1/health');
       setCoreMode(health.mode);
 
-      const [prjs, reqs, bt, tpls, rns, mems, caps] = await Promise.all([
+      const [prjs, reqs, bt, tpls, rns, mems, caps, chats, autos] = await Promise.all([
         fetchAPI<Project[]>('/api/v1/projects'),
         fetchAPI<Requirement[]>('/api/v1/requirements'),
         fetchAPI<BotAgent[]>('/api/v1/bots'),
@@ -109,6 +133,8 @@ export function App() {
         fetchAPI<WorkflowRun[]>('/api/v1/runs'),
         fetchAPI<MemoryItem[]>('/api/v1/memories'),
         fetchAPI<{ tools: LocalTool[]; ollamaModels?: string[] }>('/api/v1/capabilities/local'),
+        fetchAPI<ChatSession[]>('/api/v1/chat/sessions').catch(() => []),
+        fetchAPI<unknown[]>('/api/v1/autopilots').catch(() => []),
       ]);
       setProjects(prjs);
       setRequirements(reqs);
@@ -118,10 +144,13 @@ export function App() {
       setMemories(mems);
       setTools(caps.tools || []);
       setOllamaModels(caps.ollamaModels || []);
+      setChatSessions(chats);
+      setChatSessionCount(chats.length);
+      setAutomationCount(autos.length);
     } catch (e) {
       setError(e instanceof Error ? e.message : '无法连接本地 flowdeck-core');
     }
-  };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -160,6 +189,12 @@ export function App() {
     setCreateProjectSignal((n) => n + 1);
   };
 
+  const openChatSession = (sessionUid: string) => {
+    setFocusChatUid(sessionUid);
+    setFocusChatSignal((n) => n + 1);
+    setActiveTab('chat');
+  };
+
   const navGroups: Array<{
     title: string;
     items: Array<{
@@ -174,6 +209,8 @@ export function App() {
       items: [
         { key: 'overview', label: '个人概览', icon: Home },
         { key: 'projects', label: '我的项目', icon: FolderGit2, count: projects.length },
+        { key: 'chat', label: 'Agent 对话', icon: MessageSquare, count: chatSessionCount },
+        { key: 'automations', label: '定时任务', icon: Clock, count: automationCount },
       ],
     },
     {
@@ -228,6 +265,18 @@ export function App() {
           </div>
 
           <nav className="app-sidebar-scroll" style={{ paddingTop: 10 }}>
+            {!sidebarCollapsed && (
+              <button
+                type="button"
+                className="sidebar-cmdk-btn"
+                onClick={() => setCmdkOpen(true)}
+                title="快速跳转与搜索 (⌘K)"
+              >
+                <Search size={12} />
+                <span>快速跳转...</span>
+                <kbd className="cmdk-kbd">⌘K</kbd>
+              </button>
+            )}
             {navGroups.map((group, gIdx) => (
               <div key={group.title} className={`nav-section ${sidebarCollapsed ? 'is-collapsed' : ''}`}>
                 {!sidebarCollapsed ? (
@@ -308,6 +357,25 @@ export function App() {
             />
           )}
 
+          {activeTab === 'chat' && (
+            <AgentChatView
+              theme={theme}
+              bots={bots}
+              projects={projects}
+              focusSessionUid={focusChatUid}
+              focusSignal={focusChatSignal}
+              onSessionsCountChange={setChatSessionCount}
+            />
+          )}
+
+          {activeTab === 'automations' && (
+            <AutomationsView
+              bots={bots}
+              projects={projects}
+              onDataChanged={loadAll}
+            />
+          )}
+
           {activeTab === 'projects' && (
             <ProjectsWorkspaceView
               theme={theme}
@@ -357,19 +425,49 @@ export function App() {
       <footer className="ide-statusbar">
         <div className="status-group">
           <span className="status-chip">FlowDeck · 个人本地空间</span>
+          <span className="status-chip clickable mono" onClick={() => setCmdkOpen(true)} title="打开全局快速跳转面板">
+            ⌘K 快速跳转
+          </span>
         </div>
         <div className="status-group mono">
-          {tools.filter((t) => t.category !== 'runtime' || t.command === 'git').map((t) => (
-            <span key={t.command} className="status-chip" title={t.path || `${t.name} 未安装`}>
-              <span className={`dot ${t.available ? 'is-done' : ''}`} style={{ width: 6, height: 6 }} />
-              {t.command}
-            </span>
-          ))}
+          {tools
+            .filter((t) => t.available && (t.category === 'cli_agent' || t.category === 'local_llm' || t.command === 'git'))
+            .map((t) => (
+              <span key={t.id || t.command} className="status-chip" title={t.path || t.name}>
+                <span className="dot is-done" style={{ width: 6, height: 6 }} />
+                {t.command}
+              </span>
+            ))}
+          <span
+            className="status-chip clickable"
+            onClick={() => setActiveTab('bots')}
+            title="查看全部已支持的本机 Coding Agent 引擎"
+          >
+            {tools.filter((t) => t.category === 'cli_agent').length || 25} Engines
+          </span>
           <span className="status-chip clickable" onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}>
             {theme === 'dark' ? 'Dark' : 'Light'}
           </span>
         </div>
       </footer>
+
+      {/* Global Cmd+K Quick Jump Command Palette */}
+      <CommandPalette
+        open={cmdkOpen}
+        onClose={() => setCmdkOpen(false)}
+        theme={theme}
+        projects={projects}
+        requirements={requirements}
+        chatSessions={chatSessions}
+        bots={bots}
+        templates={templates}
+        onNavigate={setActiveTab}
+        onOpenProject={openProjectDetail}
+        onOpenChatSession={openChatSession}
+        onLaunchGroup={openLaunchModal}
+        onAddProject={openAddProject}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+      />
 
       {/* Launch Requirement Group Modal */}
       <LaunchGroupModal

@@ -105,7 +105,9 @@ func OpenSQLite(dsn string) (*gorm.DB, error) {
 	}
 	if dsn != ":memory:" {
 		db.Exec("PRAGMA journal_mode=WAL;")
+		db.Exec("PRAGMA synchronous=NORMAL;")
 		db.Exec("PRAGMA busy_timeout=5000;")
+		db.Exec("PRAGMA foreign_keys=ON;")
 	}
 	if err := migrateAndSeed(db); err != nil {
 		return nil, err

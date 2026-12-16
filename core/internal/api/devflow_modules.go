@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/auth"
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
@@ -432,6 +433,24 @@ func (s *Server) handleCreateChatSession(w http.ResponseWriter, r *http.Request)
 	writeOK(w, sess)
 }
 
+func (s *Server) handleUpdateChatSession(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var in struct {
+		Title      *string `json:"title"`
+		ProjectUID *string `json:"projectUid"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	sess, err := s.chat.UpdateSession(uid, in.Title, in.ProjectUID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeOK(w, sess)
+}
+
 func (s *Server) handleDeleteChatSession(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	if err := s.chat.DeleteSession(uid); err != nil {
@@ -439,6 +458,98 @@ func (s *Server) handleDeleteChatSession(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeOK(w, map[string]any{"deleted": uid})
+}
+
+func (s *Server) handleSendChatMessageAsync(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var in struct {
+		Content     string                   `json:"content"`
+		Attachments []executor.AttachmentRef `json:"attachments"`
+		DryRun      bool                     `json:"dryRun"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	res, err := s.chat.StartMessageAsyncWithAttachments(uid, in.Content, in.Attachments, in.DryRun)
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
+	writeOK(w, res)
+}
+
+func (s *Server) handleGetActiveChatStream(w http.ResponseWriter, r *http.Request) {
+	uid := strings.TrimSpace(r.PathValue("uid"))
+	writeOK(w, map[string]any{
+		"active": s.chat.GetActiveStream(uid),
+	})
+}
+
+func (s *Server) handleStreamChat(w http.ResponseWriter, r *http.Request) {
+	streamID := strings.TrimSpace(r.PathValue("streamId"))
+	if streamID == "" {
+		writeErr(w, http.StatusBadRequest, "streamId is required")
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	history, ch, unsub := s.chat.Broker().Subscribe(streamID)
+	defer unsub()
+
+	sendEv := func(ev service.RunEvent) bool {
+		payload := ev.Meta
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return false
+		}
+		_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, string(raw))
+		flusher.Flush()
+		return ev.Type == "done" || ev.Type == "error"
+	}
+
+	for _, ev := range history {
+		if sendEv(ev) {
+			return
+		}
+	}
+
+	ticker := time.NewTicker(12 * time.Second)
+	defer ticker.Stop()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-ch:
+			if sendEv(ev) {
+				return
+			}
+		case <-ticker.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 func (s *Server) handleListChatMessages(w http.ResponseWriter, r *http.Request) {
@@ -578,16 +689,40 @@ func (s *Server) handleUpdateAutopilot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Enabled  *bool   `json:"enabled"`
-		DryRun   *bool   `json:"dryRun"`
-		CronExpr *string `json:"cronExpr"`
-		Runbook  *string `json:"runbook"`
+		Name        *string `json:"name"`
+		Description *string `json:"description"`
+		BotUID      *string `json:"botUid"`
+		ProjectUID  *string `json:"projectUid"`
+		TriggerType *string `json:"triggerType"`
+		Enabled     *bool   `json:"enabled"`
+		DryRun      *bool   `json:"dryRun"`
+		CronExpr    *string `json:"cronExpr"`
+		Runbook     *string `json:"runbook"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
 	updates := map[string]any{}
+	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
+		updates["name"] = strings.TrimSpace(*in.Name)
+	}
+	if in.Description != nil {
+		updates["description"] = strings.TrimSpace(*in.Description)
+	}
+	if in.BotUID != nil && strings.TrimSpace(*in.BotUID) != "" {
+		var bot domain.BotAgent
+		if s.db.Where("uid = ?", strings.TrimSpace(*in.BotUID)).First(&bot).Error == nil {
+			updates["bot_uid"] = bot.UID
+			updates["bot_name"] = bot.Name
+		}
+	}
+	if in.ProjectUID != nil {
+		updates["project_uid"] = strings.TrimSpace(*in.ProjectUID)
+	}
+	if in.TriggerType != nil && strings.TrimSpace(*in.TriggerType) != "" {
+		updates["trigger_type"] = strings.ToUpper(strings.TrimSpace(*in.TriggerType))
+	}
 	if in.Enabled != nil {
 		updates["enabled"] = *in.Enabled
 	}

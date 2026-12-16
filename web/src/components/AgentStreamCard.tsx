@@ -7,18 +7,28 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileText,
+  FolderOpen,
   GitCompare,
   Loader2,
   Plug,
   Wrench,
 } from 'lucide-react';
 import type { ToolStep } from '../types';
-import { botAvatarColor } from '../utils/workflow';
+import { BotAvatar } from './BotAvatar';
 
 export type AgentCardStatus = 'thinking' | 'tool' | 'streaming' | 'done' | 'error';
 
+export interface AgentArtifactAttachment {
+  uid?: string;
+  title: string;
+  kind: string;
+  filePath?: string;
+}
+
 export interface AgentStreamCardProps {
   botName: string;
+  botAvatar?: string;
   roleKey?: string;
   stageName?: string;
   status: AgentCardStatus;
@@ -32,7 +42,32 @@ export interface AgentStreamCardProps {
   timeLabel?: string;
   diffTitle?: string;
   onOpenDiff?: () => void;
+  artifact?: AgentArtifactAttachment;
+  onOpenArtifact?: () => void;
+  onRevealArtifact?: () => void;
   compact?: boolean;
+}
+
+export function artifactKindMeta(kind?: string): { label: string; cls: string } {
+  switch ((kind || '').toUpperCase()) {
+    case 'TECH_PLAN':
+      return { label: '技术方案', cls: 'is-blue' };
+    case 'PRD':
+      return { label: 'PRD 文档', cls: 'is-violet' };
+    case 'TEST_REPORT':
+      return { label: '测试报告', cls: 'is-green' };
+    case 'REVIEW_REPORT':
+      return { label: '审查报告', cls: 'is-amber' };
+    case 'SUMMARY':
+      return { label: '阶段产物', cls: 'is-cyan' };
+    default:
+      return { label: kind || 'Markdown 产物', cls: '' };
+  }
+}
+
+export function shortenHomePath(p?: string): string {
+  if (!p) return '';
+  return p.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
 }
 
 /**
@@ -151,7 +186,11 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-function MarkdownBody({ content, streaming }: { content: string; streaming: boolean }) {
+export function MarkdownBody({ content, streaming = false }: { content: string; streaming?: boolean }) {
+  const cleanContent = useMemo(
+    () => content.replace(/\s*<!--\s*TITLE\s*:[\s\S]*?(?:-->|$)/gi, '').trimEnd(),
+    [content],
+  );
   const blocks = useMemo(() => {
     const out: Array<
       | { type: 'code'; lang: string; code: string }
@@ -160,7 +199,7 @@ function MarkdownBody({ content, streaming }: { content: string; streaming: bool
       | { type: 'para'; lines: string[] }
     > = [];
 
-    const lines = content.split(/\r?\n/);
+    const lines = cleanContent.split(/\r?\n/);
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
@@ -217,7 +256,7 @@ function MarkdownBody({ content, streaming }: { content: string; streaming: bool
       }
     }
     return out;
-  }, [content]);
+  }, [cleanContent]);
 
   return (
     <div className="md-body">
@@ -261,6 +300,7 @@ function MarkdownBody({ content, streaming }: { content: string; streaming: bool
 
 export function AgentStreamCard({
   botName,
+  botAvatar,
   roleKey,
   stageName,
   status,
@@ -274,6 +314,9 @@ export function AgentStreamCard({
   timeLabel,
   diffTitle,
   onOpenDiff,
+  artifact,
+  onOpenArtifact,
+  onRevealArtifact,
   compact = false,
 }: AgentStreamCardProps) {
   const isLive = status === 'thinking' || status === 'tool' || status === 'streaming';
@@ -354,12 +397,7 @@ export function AgentStreamCard({
       <div className="cc-card-head">
         <div className="cc-card-head-left">
           {!compact && (
-            <div
-              className="gmsg-avatar"
-              style={{ background: botAvatarColor(roleKey || botName), width: 26, height: 26, fontSize: 11, marginTop: 0 }}
-            >
-              {botName.slice(0, 1).toUpperCase()}
-            </div>
+            <BotAvatar name={botName} roleKey={roleKey} avatar={botAvatar} size={26} radius={7} />
           )}
           <strong className="cc-card-name">{botName}</strong>
           {stageName && <span className="pill">{stageName}</span>}
@@ -536,6 +574,42 @@ export function AgentStreamCard({
         >
           {bodyExpanded ? '收起内容 ▴' : '展开完整回复 ▾'}
         </button>
+      )}
+
+      {/* Stage Artifact Markdown Attachment Strip */}
+      {!isLive && artifact && (
+        <div className="cc-artifact-bar">
+          <div className="cc-artifact-info" onClick={onOpenArtifact} role="button" tabIndex={0}>
+            <div className="cc-artifact-icon">
+              <FileText size={14} />
+            </div>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span className={`pill ${artifactKindMeta(artifact.kind).cls}`} style={{ fontSize: 10.5 }}>
+                  {artifactKindMeta(artifact.kind).label}
+                </span>
+                <strong className="cc-artifact-title" title={artifact.title}>
+                  {artifact.filePath ? artifact.filePath.split('/').pop() : artifact.title}
+                </strong>
+              </div>
+              <div className="muted mono cc-artifact-path" title={artifact.filePath || artifact.title}>
+                {artifact.filePath ? shortenHomePath(artifact.filePath) : '已归档至阶段产物库（点击查看 Markdown 文档）'}
+              </div>
+            </div>
+          </div>
+          <div className="cc-artifact-actions">
+            {onOpenArtifact && (
+              <button type="button" className="btn btn-xs" onClick={onOpenArtifact}>
+                <FileText size={11} /> 查看产物
+              </button>
+            )}
+            {onRevealArtifact && (
+              <button type="button" className="btn btn-xs" title="在访达中定位 Markdown 文件" onClick={onRevealArtifact}>
+                <FolderOpen size={11} /> 访达
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Card Footer: Metrics & Quick Actions */}

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -10,22 +11,34 @@ import (
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/executor"
+	"github.com/Mrruigege/flowdeck/core/internal/mcp"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
 // AutopilotService manages Cron/Webhook/Manual AI Runbooks and writes execution receipts into the Inbox.
 type AutopilotService struct {
-	db       *gorm.DB
-	registry *executor.Registry
-	bgWG     sync.WaitGroup
+	db                 *gorm.DB
+	registry           *executor.Registry
+	localGatewayRPCURL string
+	bgWG               sync.WaitGroup
 }
 
 func NewAutopilotService(db *gorm.DB, reg *executor.Registry) *AutopilotService {
 	if reg == nil {
 		reg = executor.NewRegistry()
 	}
-	return &AutopilotService{db: db, registry: reg}
+	return &AutopilotService{
+		db:                 db,
+		registry:           reg,
+		localGatewayRPCURL: mcp.ResolveLocalGatewayRPCURL(os.Getenv("FLOWDECK_ADDR")),
+	}
+}
+
+func (a *AutopilotService) SetLocalGatewayRPCURL(rpcURL string) {
+	if strings.TrimSpace(rpcURL) != "" {
+		a.localGatewayRPCURL = strings.TrimSpace(rpcURL)
+	}
 }
 
 func (a *AutopilotService) WaitIdle() {
@@ -125,19 +138,25 @@ func (a *AutopilotService) executeJob(ctx context.Context, job domain.AutopilotJ
 	var textBuf, logBuf strings.Builder
 	var promptTokens, completionTokens int
 
+	mcpConfigPath := a.writeBotMCPConfig(&bot)
+	if mcpConfigPath != "" {
+		defer os.Remove(mcpConfigPath)
+	}
+
 	if err == nil {
 		err = execImpl.Execute(ctx, executor.ExecutionRequest{
-			RunUID:       runUID,
-			NodeKey:      "autopilot",
-			NodeName:     job.Name,
-			Prompt:       prompt,
-			WorkDir:      workDir,
-			SystemPrompt: composeBotSystemPrompt(a.db, &bot),
-			Provider:     bot.Provider,
-			Model:        bot.Model,
-			BaseURL:      bot.BaseURL,
-			APIKeyEnv:    bot.APIKeyEnv,
-			DryRun:       job.DryRun,
+			RunUID:        runUID,
+			NodeKey:       "autopilot",
+			NodeName:      job.Name,
+			Prompt:        prompt,
+			WorkDir:       workDir,
+			SystemPrompt:  composeBotSystemPromptForProject(a.db, &bot, job.ProjectUID),
+			Provider:      bot.Provider,
+			Model:         bot.Model,
+			BaseURL:       bot.BaseURL,
+			APIKeyEnv:     bot.APIKeyEnv,
+			MCPConfigPath: mcpConfigPath,
+			DryRun:        job.DryRun,
 		}, func(ev executor.StreamEvent) {
 			switch ev.Type {
 			case "text":
@@ -235,6 +254,44 @@ func matchField(spec string, val int) bool {
 		}
 	}
 	return false
+}
+
+func (a *AutopilotService) writeBotMCPConfig(bot *domain.BotAgent) string {
+	if bot == nil {
+		return ""
+	}
+	var servers []domain.MCPServer
+	if strings.TrimSpace(bot.MCPServerUIDsCSV) != "" {
+		var uids []string
+		for _, part := range strings.Split(bot.MCPServerUIDsCSV, ",") {
+			if u := strings.TrimSpace(part); u != "" {
+				uids = append(uids, u)
+			}
+		}
+		if len(uids) > 0 {
+			_ = a.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&servers).Error
+		}
+	}
+	var httpTools []domain.MCPTool
+	if strings.TrimSpace(bot.MCPToolUIDsCSV) != "" {
+		var uids []string
+		for _, part := range strings.Split(bot.MCPToolUIDsCSV, ",") {
+			if u := strings.TrimSpace(part); u != "" {
+				uids = append(uids, u)
+			}
+		}
+		if len(uids) > 0 {
+			_ = a.db.Where("uid IN ? AND enabled = ?", uids, true).Find(&httpTools).Error
+		}
+	}
+	if len(servers) == 0 && len(httpTools) == 0 {
+		return ""
+	}
+	cfgPath, err := mcp.WriteTempBotMCPConfig(servers, a.localGatewayRPCURL, httpTools)
+	if err != nil {
+		return ""
+	}
+	return cfgPath
 }
 
 func truncateStr(s string, maxLen int) string {

@@ -75,7 +75,9 @@ type WorkflowService struct {
 	broker             *EventBroker
 	notifier           *notify.Dispatcher
 
-	bgWG sync.WaitGroup
+	bgWG             sync.WaitGroup
+	activeMentionsMu sync.RWMutex
+	activeMentions   map[string]*ActiveMentionStream
 }
 
 func NewWorkflowService(db *gorm.DB, dataDir string, reg *executor.Registry, broker *EventBroker) *WorkflowService {
@@ -93,6 +95,7 @@ func NewWorkflowService(db *gorm.DB, dataDir string, reg *executor.Registry, bro
 		wtMgr:              worktree.NewManager(dataDir),
 		broker:             broker,
 		notifier:           notify.NewDispatcher(db, nil),
+		activeMentions:     make(map[string]*ActiveMentionStream),
 	}
 }
 
@@ -373,6 +376,16 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 				gateMeta["diffTitle"] = diffArt.Title
 				gateMeta["artifactUid"] = diffArt.UID
 			}
+			// Attach the latest stage document artifact (e.g. TECH_PLAN / PRD / SUMMARY) so the user can review it directly at the gate.
+			var latestDocArt domain.Artifact
+			if err := s.db.Where("run_uid = ? AND kind <> ?", run.UID, "GIT_DIFF").Order("id DESC").First(&latestDocArt).Error; err == nil && latestDocArt.UID != "" {
+				gateMeta["stageArtifactUid"] = latestDocArt.UID
+				gateMeta["stageArtifactTitle"] = latestDocArt.Title
+				gateMeta["stageArtifactKind"] = latestDocArt.Kind
+				if latestDocArt.FilePath != "" {
+					gateMeta["stageArtifactFilePath"] = latestDocArt.FilePath
+				}
+			}
 			gateContent := fmt.Sprintf("阶段「%s」等待人工确认：确认通过后将自动进入下一阶段「%s」，或打回「%s」重新修改。", nodeName, nextStageName, fallback(rejectTargetName, "上一阶段"))
 			if isFinalGate {
 				gateContent = fmt.Sprintf("最终阶段「%s」已就绪，请审阅产物与代码变更后决定确认完结需求，或打回「%s」继续修改。", nodeName, fallback(rejectTargetName, "上一阶段"))
@@ -630,7 +643,10 @@ func (s *WorkflowService) executeSingleNode(
 			"duration_ms":    durMs,
 			"finished_at":    &finished,
 		}).Error
-		_ = s.db.Create(&domain.Artifact{
+		gateArtTitle := fmt.Sprintf("%s（Attempt #%d）", nodeName, attempt)
+		gateArtContent := fallback(strings.TrimSpace(out), "PASS (no output)")
+		gateArtPath := s.writeStageArtifactMarkdown(run, req, &stage, "TEST_REPORT", gateArtTitle, gateArtContent, attempt)
+		gateArt := domain.Artifact{
 			UID:            "art_" + uuid.NewString()[:8],
 			RunUID:         run.UID,
 			StageUID:       stage.UID,
@@ -638,9 +654,11 @@ func (s *WorkflowService) executeSingleNode(
 			SpaceUID:       run.SpaceUID,
 			Scope:          run.Scope,
 			Kind:           "TEST_REPORT",
-			Title:          fmt.Sprintf("%s（Attempt #%d）", nodeName, attempt),
-			Content:        fallback(strings.TrimSpace(out), "PASS (no output)"),
-		}).Error
+			Title:          gateArtTitle,
+			Content:        gateArtContent,
+			FilePath:       gateArtPath,
+		}
+		_ = s.db.Create(&gateArt).Error
 		_, _ = s.AppendGroupMessage(GroupMessageInput{
 			RequirementUID: req.UID,
 			RunUID:         run.UID,
@@ -650,7 +668,14 @@ func (s *WorkflowService) executeSingleNode(
 			SenderType:     "system",
 			SenderName:     "自动门禁",
 			Content:        fmt.Sprintf("✅ 自动门禁「%s」检测通过（耗时 %dms · `%s`）", nodeName, durMs, node.Cmd),
-			Meta:           map[string]any{"durationMs": durMs, "cmd": node.Cmd},
+			Meta: map[string]any{
+				"durationMs":       durMs,
+				"cmd":              node.Cmd,
+				"artifactUid":      gateArt.UID,
+				"artifactTitle":    gateArt.Title,
+				"artifactKind":     gateArt.Kind,
+				"artifactFilePath": gateArt.FilePath,
+			},
 		})
 		s.broker.Publish(run.UID, RunEvent{
 			StageUID: stage.UID,
@@ -726,7 +751,7 @@ func (s *WorkflowService) executeSingleNode(
 		Env:      env,
 	}
 	if bot != nil {
-		execReq.SystemPrompt = composeBotSystemPrompt(s.db, bot)
+		execReq.SystemPrompt = composeBotSystemPromptForProject(s.db, bot, req.ProjectUID)
 		execReq.BaseURL = bot.BaseURL
 		execReq.APIKeyEnv = bot.APIKeyEnv
 		if cfgPath := s.writeBotMCPConfig(bot); cfgPath != "" {
@@ -811,7 +836,9 @@ func (s *WorkflowService) executeSingleNode(
 	}).Error
 
 	artKind := fallback(node.ArtifactKind, stagePolicy.DefaultArtifactKind)
-	_ = s.db.Create(&domain.Artifact{
+	artTitle := fmt.Sprintf("%s（Attempt #%d）", nodeName, attempt)
+	artFilePath := s.writeStageArtifactMarkdown(run, req, &stage, artKind, artTitle, outputText, attempt)
+	stageArt := domain.Artifact{
 		UID:            "art_" + uuid.NewString()[:8],
 		RunUID:         run.UID,
 		StageUID:       stage.UID,
@@ -819,9 +846,11 @@ func (s *WorkflowService) executeSingleNode(
 		SpaceUID:       run.SpaceUID,
 		Scope:          run.Scope,
 		Kind:           artKind,
-		Title:          fmt.Sprintf("%s（Attempt #%d）", nodeName, attempt),
+		Title:          artTitle,
 		Content:        outputText,
-	}).Error
+		FilePath:       artFilePath,
+	}
+	_ = s.db.Create(&stageArt).Error
 
 	var capturedDiffTitle string
 	if node.CaptureDiff && run.WorktreePath != "" {
@@ -862,7 +891,10 @@ func (s *WorkflowService) executeSingleNode(
 			"completionTokens": completionTokens,
 			"model":            stage.Model,
 			"provider":         stage.Provider,
+			"artifactUid":      stageArt.UID,
+			"artifactTitle":    stageArt.Title,
 			"artifactKind":     artKind,
+			"artifactFilePath": stageArt.FilePath,
 			"diffTitle":        capturedDiffTitle,
 			"toolSteps":        toolSteps,
 			"thinking":         thinkingText,
@@ -1096,6 +1128,17 @@ func (s *WorkflowService) ToggleDiffCommentResolved(commentUID string) (*domain.
 		return nil, err
 	}
 	return &c, nil
+}
+
+func (s *WorkflowService) DeleteDiffComment(commentUID string) error {
+	res := s.db.Where("uid = ?", commentUID).Delete(&domain.DiffComment{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("comment not found")
+	}
+	return nil
 }
 
 func (s *WorkflowService) RefreshDiff(ctx context.Context, runUID string) (*domain.Artifact, error) {
@@ -1474,9 +1517,9 @@ func (s *WorkflowService) buildStagePrompt(run *domain.WorkflowRun, req *domain.
 	var memories []domain.MemoryItem
 	memQ := s.db.Where("pinned = ?", true)
 	if req.ProjectUID != "" {
-		memQ = memQ.Where("project_uid = '' OR project_uid = ?", req.ProjectUID)
+		memQ = memQ.Where("(project_uid IS NULL OR project_uid = '' OR project_uid = ?)", req.ProjectUID)
 	} else {
-		memQ = memQ.Where("project_uid = ''")
+		memQ = memQ.Where("(project_uid IS NULL OR project_uid = '')")
 	}
 	_ = memQ.Order("id ASC").Find(&memories).Error
 	if len(memories) > 0 {

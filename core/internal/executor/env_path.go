@@ -79,6 +79,10 @@ func EnsureShellPATH() {
 		if home != "" {
 			common = append(common,
 				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".opencode", "bin"),
+				filepath.Join(home, ".kimi", "bin"),
+				filepath.Join(home, ".cursor", "bin"),
+				filepath.Join(home, ".kiro", "bin"),
 				filepath.Join(home, ".cargo", "bin"),
 				filepath.Join(home, ".volta", "bin"),
 				filepath.Join(home, ".bun", "bin"),

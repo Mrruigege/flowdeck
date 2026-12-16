@@ -20,14 +20,6 @@ export interface WorkspaceSession {
   createdAt: string;
 }
 
-export interface LocalRepo {
-  uid: string;
-  name: string;
-  repoPath: string;
-  baseBranch: string;
-  projectUid?: string;
-}
-
 export interface DiffSnapshot {
   unifiedDiff: string;
   filesChanged: number;
@@ -40,32 +32,6 @@ export interface SessionSnapshot {
   session: WorkspaceSession;
   diff: DiffSnapshot;
   comments: DiffComment[];
-}
-
-export interface ResolvedCapabilities {
-  teamServerUrl?: string;
-  skills: SkillDefinition[];
-  mcpTools: MCPTool[];
-  memories: MemoryItem[];
-  generatedContextMd: string;
-  generatedMcpJson: string;
-}
-
-export interface TeamSyncResult {
-  serverUrl: string;
-  syncedSkills: number;
-  syncedMcpTools: number;
-  syncedMemories: number;
-  syncedProjects: number;
-  syncedAt: string;
-}
-
-export interface Space {
-  uid: string;
-  scope: Scope;
-  name: string;
-  slug: string;
-  description: string;
 }
 
 export interface ProjectRepository {
@@ -122,6 +88,7 @@ export interface BotAgent {
   scope: Scope;
   roleKey: string;
   name: string;
+  avatar?: string;
   description: string;
   executorKind: 'builtin_api' | 'local_cli' | 'local_ollama' | 'remote_runner';
   provider: string;
@@ -246,6 +213,7 @@ export interface Artifact {
   kind: 'PRD' | 'TECH_PLAN' | 'GIT_DIFF' | 'TEST_REPORT' | 'SUMMARY' | string;
   title: string;
   content: string;
+  filePath?: string;
   metadataJson?: string;
   originUid?: string;
   createdAt: string;
@@ -273,17 +241,6 @@ export interface RunDetail {
   comments: DiffComment[];
 }
 
-export interface RunEvent {
-  seq: number;
-  runUid: string;
-  stageUid?: string;
-  nodeKey?: string;
-  type: string;
-  content?: string;
-  meta?: Record<string, unknown>;
-  timestamp: string;
-}
-
 export interface MemoryItem {
   uid: string;
   spaceUid: string;
@@ -300,9 +257,16 @@ export interface MemoryItem {
 }
 
 export interface LocalTool {
+  id?: string;
   name: string;
+  vendor?: string;
+  description?: string;
   command: string;
   category?: 'cli_agent' | 'local_llm' | 'runtime' | string;
+  protocol?: 'claude_stream' | 'codex_json' | 'acp' | 'cli_stdio' | string;
+  supportsMcp?: boolean;
+  supportsStreaming?: boolean;
+  installHint?: string;
   available: boolean;
   path?: string;
 }
@@ -337,35 +301,6 @@ export interface MCPServer {
   toolCount: number;
   lastSyncedAt?: string;
   createdAt?: string;
-}
-
-export interface UserProfile {
-  uid: string;
-  username: string;
-  displayName: string;
-  email?: string;
-  role: 'ADMIN' | 'MAINTAINER' | 'MEMBER' | 'VIEWER' | string;
-}
-
-export interface RunnerNode {
-  uid: string;
-  name: string;
-  ownerUserUid?: string;
-  ownerUsername?: string;
-  scope: Scope;
-  tagsCsv: string;
-  capabilitiesJson?: string;
-  status: 'ONLINE' | 'BUSY' | 'OFFLINE' | string;
-  lastHeartbeatAt: string;
-}
-
-export interface RemoteBridgeStatus {
-  connected: boolean;
-  serverUrl?: string;
-  runnerUid?: string;
-  name?: string;
-  tags?: string[];
-  lastError?: string;
 }
 
 export interface SkillDefinition {
@@ -436,16 +371,13 @@ export interface MCPToolCallLog {
   createdAt: string;
 }
 
-export interface NotificationChannel {
+export interface AttachmentRef {
   uid: string;
-  spaceUid: string;
-  scope: Scope;
   name: string;
-  provider: 'feishu' | 'wecom' | 'dingtalk' | 'slack' | 'webhook' | string;
-  webhookUrl: string;
-  secretEnv?: string;
-  eventsCsv: string;
-  enabled: boolean;
+  path: string;
+  mime: string;
+  size: number;
+  isImage: boolean;
 }
 
 export interface ChatSession {
@@ -456,6 +388,9 @@ export interface ChatSession {
   botName: string;
   projectUid?: string;
   title: string;
+  nativeSessionId?: string;
+  nativeSessionProvider?: string;
+  nativeSessionWorkDir?: string;
   messageCount: number;
   lastMessageAt?: string;
   createdAt: string;
@@ -482,7 +417,7 @@ export interface AutopilotJob {
   spaceUid: string;
   scope: Scope;
   name: string;
-  description: string;
+  description?: string;
   runbook: string;
   botUid: string;
   botName?: string;
@@ -494,15 +429,18 @@ export interface AutopilotJob {
   enabled: boolean;
   lastRunAt?: string;
   lastStatus?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface AutopilotRun {
   uid: string;
   jobUid: string;
   triggerSource: string;
-  status: string;
+  status: 'RUNNING' | 'COMPLETED' | 'FAILED' | string;
   triggerPayload?: string;
   outputSummary?: string;
+  logsText?: string;
   errorMessage?: string;
   promptTokens: number;
   completionTokens: number;
@@ -511,61 +449,24 @@ export interface AutopilotRun {
   finishedAt?: string;
 }
 
-export interface InboxItem {
-  uid: string;
-  spaceUid: string;
-  scope: Scope;
-  category: 'APPROVAL' | 'ERROR' | 'DONE' | 'AUTOPILOT' | 'SYSTEM' | string;
-  severity: 'INFO' | 'WARNING' | 'ERROR' | string;
-  title: string;
-  body: string;
-  refType?: string;
-  refUid?: string;
-  status: 'UNREAD' | 'READ' | 'ARCHIVED' | string;
-  createdAt: string;
+export interface GitCommitDraft {
+  dir: string;
+  branch: string;
+  remoteUrl?: string;
+  hasChanges: boolean;
+  changedCount: number;
+  changedFiles: string[];
+  diffStat: string;
+  commitMessage: string;
+  prTitle: string;
+  prBody: string;
 }
 
-export interface AnalyticsOverview {
-  totalRequirements: number;
-  doneRequirements: number;
-  waitingReview: number;
-  runningCount: number;
-  completionRate: number;
-  totalRuns: number;
-  approvedRuns: number;
-  failedRuns: number;
-  totalPromptTokens: number;
-  totalCompletionTokens: number;
-  estimatedCostUsd: number;
-  unreadInbox: number;
-  onlineRunners: number;
-  mcpTotalCalls: number;
-  mcpSuccessCalls: number;
-  botStats: Array<{
-    botName: string;
-    executorKind: string;
-    calls: number;
-    failures: number;
-    promptTokens: number;
-    completionTokens: number;
-    avgDurationMs: number;
-    estimatedCostUsd: number;
-  }>;
-  stageBottlenecks: Array<{
-    nodeKey: string;
-    nodeName: string;
-    executions: number;
-    retries: number;
-    failures: number;
-    avgDurationMs: number;
-  }>;
-}
-
-export interface ImportPackSummary {
-  packName: string;
-  targetScope: string;
-  importedTemplates: number;
-  importedBots: number;
-  importedMemories: number;
-  importedMcpTools: number;
+export interface GitCommitPushResult {
+  dir: string;
+  branch: string;
+  commitSha: string;
+  committed: boolean;
+  pushed: boolean;
+  pushOutput?: string;
 }

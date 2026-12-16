@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Copy,
   Cpu,
   Globe,
   Layers,
@@ -25,7 +26,8 @@ import {
 } from 'lucide-react';
 import { fetchAPI, streamPostSSE } from '../api';
 import type { BotAgent, LocalTool, MCPHttpGroup, MCPServer, MCPTool, SkillDefinition, ToolStep } from '../types';
-import { botAvatarColor, executorMeta } from '../utils/workflow';
+import { executorMeta } from '../utils/workflow';
+import { BotAvatar, BotAvatarPicker } from './BotAvatar';
 import {
   AgentStreamCard,
   applyToolResult,
@@ -56,21 +58,37 @@ interface TestTurn {
   error?: boolean;
 }
 
-const KNOWN_CLI_ENGINES = [
-  { id: 'claude', label: 'Claude Code CLI (claude)', hint: '复用本机 Claude 订阅/登录态，原生支持 --mcp-config' },
-  { id: 'codex', label: 'OpenAI Codex CLI (codex)', hint: '调用本机 codex exec，适合代码生成与跨模型审查' },
-  { id: 'gemini', label: 'Gemini CLI (gemini)', hint: '调用本机 gemini -p，支持超长上下文代码分析' },
-  { id: 'aider', label: 'Aider CLI (aider)', hint: '调用本机 aider --message 执行自动改代码' },
-  { id: 'opencode', label: 'OpenCode CLI (opencode)', hint: '调用本机 opencode run 执行开发任务' },
-  { id: '__custom__', label: '自定义本机 CLI 命令...', hint: '输入任意本机可执行文件名（将把提示词作为参数传入）' },
+const FALLBACK_CLI_ENGINES: LocalTool[] = [
+  { id: 'claude', name: 'Claude Code', vendor: 'Anthropic', command: 'claude', category: 'cli_agent', protocol: 'claude_stream', supportsMcp: true, supportsStreaming: true, description: '复用本机 Claude 登录态，支持流式思考卡片、工具调用与 --mcp-config', installHint: 'npm install -g @anthropic-ai/claude-code', available: false },
+  { id: 'codex', name: 'OpenAI Codex CLI', vendor: 'OpenAI', command: 'codex', category: 'cli_agent', protocol: 'codex_json', supportsMcp: true, supportsStreaming: true, description: '调用本机 codex exec --json，适合代码生成、自动修改与跨模型审查', installHint: 'npm install -g @openai/codex', available: false },
+  { id: 'gemini', name: 'Gemini CLI', vendor: 'Google', command: 'gemini', category: 'cli_agent', protocol: 'acp', supportsMcp: true, supportsStreaming: true, description: '基于 ACP 协议直连本机 Gemini CLI，支持流式卡片、超长上下文与 MCP', installHint: 'npm install -g @google/gemini-cli', available: false },
+  { id: 'opencode', name: 'OpenCode', vendor: 'OpenCode', command: 'opencode', category: 'cli_agent', protocol: 'acp', supportsMcp: true, supportsStreaming: true, description: '开源多模型终端 Agent，通过 ACP 协议支持流式工具卡片与 MCP 透传', installHint: 'brew install anomalyco/tap/opencode', available: false },
+  { id: 'aider', name: 'Aider CLI', vendor: 'Aider', command: 'aider', category: 'cli_agent', protocol: 'cli_stdio', supportsMcp: false, supportsStreaming: true, description: '经典 Git 原生 AI 结对编程工具', installHint: 'pip install aider-chat', available: false },
 ];
 
 const CLOUD_API_PROVIDERS = [
   { id: 'anthropic', label: 'Anthropic (Claude API)', defaultModel: 'claude-sonnet-4-6', defaultKeyEnv: 'ANTHROPIC_API_KEY', defaultBaseUrl: '' },
   { id: 'openai', label: 'OpenAI (GPT API)', defaultModel: 'gpt-4.1', defaultKeyEnv: 'OPENAI_API_KEY', defaultBaseUrl: '' },
   { id: 'deepseek', label: 'DeepSeek API', defaultModel: 'deepseek-chat', defaultKeyEnv: 'DEEPSEEK_API_KEY', defaultBaseUrl: 'https://api.deepseek.com' },
-  { id: 'openai-compat', label: 'OpenAI 兼容接口（中转 / 私有部署）', defaultModel: 'gpt-4o-mini', defaultKeyEnv: 'OPENAI_API_KEY', defaultBaseUrl: '' },
+  { id: 'qwen', label: '通义千问 (DashScope 兼容接口)', defaultModel: 'qwen-coder-plus', defaultKeyEnv: 'DASHSCOPE_API_KEY', defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode' },
+  { id: 'kimi', label: 'Kimi (Moonshot API)', defaultModel: 'moonshot-v1-128k', defaultKeyEnv: 'MOONSHOT_API_KEY', defaultBaseUrl: 'https://api.moonshot.cn' },
+  { id: 'glm', label: '智谱 GLM (BigModel API)', defaultModel: 'glm-4-plus', defaultKeyEnv: 'ZHIPU_API_KEY', defaultBaseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
+  { id: 'openrouter', label: 'OpenRouter（聚合多模型）', defaultModel: 'anthropic/claude-sonnet-4', defaultKeyEnv: 'OPENROUTER_API_KEY', defaultBaseUrl: 'https://openrouter.ai/api' },
+  { id: 'gemini-api', label: 'Google Gemini (OpenAI 兼容)', defaultModel: 'gemini-2.5-pro', defaultKeyEnv: 'GEMINI_API_KEY', defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+  { id: 'openai-compat', label: '自定义 OpenAI 兼容接口（中转 / 私有部署）', defaultModel: 'gpt-4o-mini', defaultKeyEnv: 'OPENAI_API_KEY', defaultBaseUrl: '' },
 ];
+
+function protocolBadge(protocol?: string): { label: string; cls: string } {
+  switch (protocol) {
+    case 'acp':
+      return { label: 'ACP', cls: 'is-violet' };
+    case 'claude_stream':
+    case 'codex_json':
+      return { label: '原生流式', cls: 'is-blue' };
+    default:
+      return { label: 'CLI', cls: '' };
+  }
+}
 
 const ROLE_PRESETS = [
   {
@@ -139,8 +157,13 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>('local_cli');
   const [cliChoice, setCliChoice] = useState('claude');
   const [customCliCmd, setCustomCliCmd] = useState('');
+  const [cliPickerOpen, setCliPickerOpen] = useState(false);
+  const [cliSearch, setCliSearch] = useState('');
+  const [copiedInstall, setCopiedInstall] = useState(false);
+  const cliPickerRef = useRef<HTMLDivElement | null>(null);
   const [apiProvider, setApiProvider] = useState('anthropic');
   const [name, setName] = useState('');
+  const [avatar, setAvatar] = useState('');
   const [roleKey, setRoleKey] = useState('local-coder');
   const [description, setDescription] = useState('');
   const [model, setModel] = useState('');
@@ -184,26 +207,71 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatTurns, testLoading]);
 
+  useEffect(() => {
+    if (!cliPickerOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (cliPickerRef.current && !cliPickerRef.current.contains(e.target as Node)) {
+        setCliPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [cliPickerOpen]);
+
+  const cliCatalog = useMemo(() => {
+    const probed = tools.filter((t) => t.category === 'cli_agent');
+    return probed.length > 0 ? probed : FALLBACK_CLI_ENGINES;
+  }, [tools]);
+
   const toolByCmd = useMemo(() => {
     const m = new Map<string, LocalTool>();
-    for (const t of tools) m.set(t.command, t);
+    for (const t of tools) {
+      if (t.command) m.set(t.command.toLowerCase(), t);
+      if (t.id) m.set(t.id.toLowerCase(), t);
+    }
     return m;
   }, [tools]);
 
   const firstReadyCli = useMemo(() => {
-    for (const c of KNOWN_CLI_ENGINES) {
-      if (c.id !== '__custom__' && toolByCmd.get(c.id)?.available) return c.id;
-    }
-    return 'claude';
-  }, [toolByCmd]);
+    const ready = cliCatalog.find((c) => c.available);
+    return ready ? (ready.id || ready.command) : 'claude';
+  }, [cliCatalog]);
+
+  const filteredCliGroups = useMemo(() => {
+    const q = cliSearch.trim().toLowerCase();
+    const list = q
+      ? cliCatalog.filter(
+          (c) =>
+            (c.id || '').toLowerCase().includes(q) ||
+            c.name.toLowerCase().includes(q) ||
+            c.command.toLowerCase().includes(q) ||
+            (c.vendor || '').toLowerCase().includes(q) ||
+            (c.description || '').toLowerCase().includes(q),
+        )
+      : cliCatalog;
+    return {
+      installed: list.filter((c) => c.available),
+      acpUninstalled: list.filter((c) => !c.available && (c.protocol === 'acp' || c.protocol === 'claude_stream' || c.protocol === 'codex_json')),
+      otherUninstalled: list.filter((c) => !c.available && c.protocol !== 'acp' && c.protocol !== 'claude_stream' && c.protocol !== 'codex_json'),
+    };
+  }, [cliCatalog, cliSearch]);
+
+  const copyInstallCmd = (cmd: string) => {
+    navigator.clipboard?.writeText(cmd).catch(() => {});
+    setCopiedInstall(true);
+    window.setTimeout(() => setCopiedInstall(false), 1800);
+  };
 
   const openCreate = () => {
     setEditingBot(null);
     setRuntimeMode('local_cli');
     setCliChoice(firstReadyCli);
     setCustomCliCmd('');
+    setCliPickerOpen(false);
+    setCliSearch('');
     setApiProvider('anthropic');
     setName('');
+    setAvatar('');
     setRoleKey('local-coder');
     setDescription('');
     setModel('');
@@ -225,15 +293,20 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
     const mode = runtimeFromKind(bot.executorKind);
     setRuntimeMode(mode);
     const prov = (bot.provider || '').trim().toLowerCase();
+    setCliPickerOpen(false);
+    setCliSearch('');
     if (mode === 'local_cli') {
-      const known = KNOWN_CLI_ENGINES.some((c) => c.id === prov && c.id !== '__custom__');
-      setCliChoice(known ? prov : '__custom__');
-      setCustomCliCmd(known ? '' : bot.provider || '');
+      const matched = cliCatalog.find(
+        (c) => (c.id || '').toLowerCase() === prov || c.command.toLowerCase() === prov,
+      );
+      setCliChoice(matched ? (matched.id || matched.command) : '__custom__');
+      setCustomCliCmd(matched ? '' : bot.provider || '');
     } else if (mode === 'builtin_api') {
       const known = CLOUD_API_PROVIDERS.some((p) => p.id === prov);
       setApiProvider(known ? prov : 'openai-compat');
     }
     setName(bot.name);
+    setAvatar(bot.avatar || '');
     setRoleKey(bot.roleKey);
     setDescription(bot.description || '');
     setModel(bot.model || '');
@@ -393,6 +466,7 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
     const payload = {
       scope: 'PERSONAL',
       name: name.trim(),
+      avatar: avatar.trim(),
       roleKey: roleKey.trim(),
       description: description.trim(),
       executorKind: runtimeMode,
@@ -570,13 +644,14 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
   };
 
   // Readiness badge for a bot card
-  const getBotReadiness = (bot: BotAgent): { label: string; ok: boolean; title: string } => {
+  const getBotReadiness = (bot: BotAgent): { label: string; ok: boolean; title: string; proto?: string } => {
     if (bot.executorKind === 'local_cli') {
       const t = toolByCmd.get((bot.provider || 'claude').toLowerCase());
+      const proto = t?.protocol === 'acp' ? 'ACP' : undefined;
       if (t?.available) {
-        return { label: `${t.command} 已就绪`, ok: true, title: t.path || '' };
+        return { label: `${t.command} 已就绪`, ok: true, title: t.path || '', proto };
       }
-      return { label: `${bot.provider || 'cli'} 未安装`, ok: false, title: '本机 PATH 中未检测到该命令' };
+      return { label: `${bot.provider || 'cli'} 未安装`, ok: false, title: t?.installHint ? `安装命令：${t.installHint}` : '本机 PATH 中未检测到该命令', proto };
     }
     if (bot.executorKind === 'local_ollama') {
       const t = toolByCmd.get('ollama');
@@ -604,7 +679,7 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
     [bots],
   );
 
-  const selectedCliInfo = cliChoice !== '__custom__' ? toolByCmd.get(cliChoice) : undefined;
+  const selectedCliInfo = cliChoice !== '__custom__' ? toolByCmd.get(cliChoice.toLowerCase()) || cliCatalog.find((c) => (c.id || c.command) === cliChoice) : undefined;
 
   return (
     <div className="page-shell">
@@ -613,7 +688,7 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
           <Bot size={15} />
           <h2 className="ws-title">我的 BOTS（{bots.length}）</h2>
           <span className="muted" style={{ fontSize: 12 }}>
-            用本机已安装的 CLI（Claude / Codex / Gemini 等）、Ollama 或云端 API 装配你的专属 AI 研发成员
+            支持 {cliCatalog.length} 款本机 CLI / ACP 引擎（Claude / Codex / Gemini / OpenCode / Cursor / Kimi / Qwen 等）、Ollama 与云端 API
           </span>
         </div>
         <button type="button" className="btn btn-ink btn-xs" onClick={openCreate}>
@@ -644,12 +719,7 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
               <article key={bot.uid} className="catalog-card bot-card" onClick={() => openEdit(bot)}>
                 <div className="catalog-card-top">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                    <div
-                      className="gmsg-avatar"
-                      style={{ background: botAvatarColor(bot.roleKey || bot.name), marginTop: 0, width: 32, height: 32, fontSize: 13 }}
-                    >
-                      {bot.name.slice(0, 1).toUpperCase()}
-                    </div>
+                    <BotAvatar name={bot.name} roleKey={bot.roleKey} avatar={bot.avatar} size={34} radius={9} />
                     <div style={{ minWidth: 0 }}>
                       <strong style={{ fontSize: 13.5, display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {bot.name}
@@ -668,6 +738,7 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
                   <span className={`pill mono ${readiness.ok ? 'is-green' : ''}`} title={readiness.title}>
                     <span className={`dot ${readiness.ok ? 'is-done' : ''}`} style={{ width: 6, height: 6 }} />
                     {readiness.label}
+                    {readiness.proto ? ` · ${readiness.proto}` : ''}
                     {bot.model ? ` · ${bot.model}` : ''}
                   </span>
                   <span className="pill">
@@ -732,29 +803,187 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
                   </label>
 
                   {runtimeMode === 'local_cli' && (
-                    <label className="field" style={{ flex: 1.15 }}>
-                      <span>选择本机 CLI 引擎</span>
-                      <select
-                        className="select"
-                        value={cliChoice}
-                        onChange={(e) => setCliChoice(e.target.value)}
-                      >
-                        {KNOWN_CLI_ENGINES.map((c) => {
-                          const info = c.id !== '__custom__' ? toolByCmd.get(c.id) : null;
-                          const suffix =
-                            c.id === '__custom__'
-                              ? ''
-                              : info?.available
-                                ? '  [本机已安装 ✓]'
-                                : '  [未检测到]';
-                          return (
-                            <option key={c.id} value={c.id}>
-                              {c.label}{suffix}
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </label>
+                    <div className="field" style={{ flex: 1.15 }}>
+                      <span>选择本机 CLI / ACP 引擎（支持 {cliCatalog.length} 款）</span>
+                      <div className="cli-engine-picker" ref={cliPickerRef}>
+                        <button
+                          type="button"
+                          className={`cli-engine-trigger ${cliPickerOpen ? 'open' : ''}`}
+                          onClick={() => setCliPickerOpen((v) => !v)}
+                        >
+                          {cliChoice === '__custom__' ? (
+                            <span className="cli-engine-trigger-main">
+                              <Terminal size={13} />
+                              <strong>自定义本机 CLI 命令</strong>
+                            </span>
+                          ) : (
+                            <span className="cli-engine-trigger-main">
+                              <span
+                                className={`dot ${selectedCliInfo?.available ? 'is-done' : ''}`}
+                                style={{ width: 7, height: 7, flexShrink: 0 }}
+                              />
+                              <strong className="cli-engine-trigger-name">
+                                {selectedCliInfo?.name || cliChoice}
+                              </strong>
+                              <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                                {selectedCliInfo?.command || cliChoice}
+                              </span>
+                              {selectedCliInfo?.protocol && (
+                                <span className={`pill ${protocolBadge(selectedCliInfo.protocol).cls}`} style={{ fontSize: 10, padding: '1px 5px' }}>
+                                  {protocolBadge(selectedCliInfo.protocol).label}
+                                </span>
+                              )}
+                            </span>
+                          )}
+                          <ChevronDown size={13} className="muted" style={{ flexShrink: 0 }} />
+                        </button>
+
+                        {cliPickerOpen && (
+                          <div className="cli-engine-popover">
+                            <div className="cli-engine-search">
+                              <Search size={12} className="muted" />
+                              <input
+                                autoFocus
+                                placeholder="搜索引擎名、命令或厂商（如 gemini / cursor / kimi / qwen）..."
+                                value={cliSearch}
+                                onChange={(e) => setCliSearch(e.target.value)}
+                              />
+                              {cliSearch && (
+                                <button type="button" className="icon-btn" onClick={() => setCliSearch('')}>
+                                  <X size={11} />
+                                </button>
+                              )}
+                            </div>
+                            <div className="cli-engine-list">
+                              {filteredCliGroups.installed.length > 0 && (
+                                <>
+                                  <div className="cli-engine-group-head">
+                                    本机已安装 · 立即可用（{filteredCliGroups.installed.length}）
+                                  </div>
+                                  {filteredCliGroups.installed.map((c) => {
+                                    const key = c.id || c.command;
+                                    const pb = protocolBadge(c.protocol);
+                                    return (
+                                      <button
+                                        key={key}
+                                        type="button"
+                                        className={`cli-engine-item ${cliChoice === key ? 'active' : ''}`}
+                                        onClick={() => {
+                                          setCliChoice(key);
+                                          setCliPickerOpen(false);
+                                        }}
+                                      >
+                                        <span className="dot is-done" style={{ width: 7, height: 7, flexShrink: 0 }} />
+                                        <div className="cli-engine-item-body">
+                                          <div className="cli-engine-item-top">
+                                            <strong>{c.name}</strong>
+                                            <span className="muted mono" style={{ fontSize: 11 }}>{c.command}</span>
+                                            <span className={`pill ${pb.cls}`} style={{ fontSize: 10, padding: '0 5px' }}>{pb.label}</span>
+                                            {c.supportsMcp && (
+                                              <span className="pill is-cyan" style={{ fontSize: 10, padding: '0 5px' }}>MCP</span>
+                                            )}
+                                          </div>
+                                          {c.description && <div className="cli-engine-item-desc">{c.description}</div>}
+                                        </div>
+                                        {cliChoice === key && <Check size={13} color="var(--accent)" style={{ flexShrink: 0 }} />}
+                                      </button>
+                                    );
+                                  })}
+                                </>
+                              )}
+
+                              {filteredCliGroups.acpUninstalled.length > 0 && (
+                                <>
+                                  <div className="cli-engine-group-head">
+                                    ACP / 原生流式引擎 · 安装后自动接入（{filteredCliGroups.acpUninstalled.length}）
+                                  </div>
+                                  {filteredCliGroups.acpUninstalled.map((c) => {
+                                    const key = c.id || c.command;
+                                    const pb = protocolBadge(c.protocol);
+                                    return (
+                                      <button
+                                        key={key}
+                                        type="button"
+                                        className={`cli-engine-item ${cliChoice === key ? 'active' : ''}`}
+                                        onClick={() => {
+                                          setCliChoice(key);
+                                          setCliPickerOpen(false);
+                                        }}
+                                      >
+                                        <span className="dot" style={{ width: 7, height: 7, flexShrink: 0 }} />
+                                        <div className="cli-engine-item-body">
+                                          <div className="cli-engine-item-top">
+                                            <strong>{c.name}</strong>
+                                            <span className="muted mono" style={{ fontSize: 11 }}>{c.command}</span>
+                                            <span className={`pill ${pb.cls}`} style={{ fontSize: 10, padding: '0 5px' }}>{pb.label}</span>
+                                            {c.supportsMcp && (
+                                              <span className="pill" style={{ fontSize: 10, padding: '0 5px' }}>MCP</span>
+                                            )}
+                                          </div>
+                                          {c.description && <div className="cli-engine-item-desc">{c.description}</div>}
+                                        </div>
+                                        {cliChoice === key && <Check size={13} color="var(--accent)" style={{ flexShrink: 0 }} />}
+                                      </button>
+                                    );
+                                  })}
+                                </>
+                              )}
+
+                              {filteredCliGroups.otherUninstalled.length > 0 && (
+                                <>
+                                  <div className="cli-engine-group-head">
+                                    其他通用 CLI（{filteredCliGroups.otherUninstalled.length}）
+                                  </div>
+                                  {filteredCliGroups.otherUninstalled.map((c) => {
+                                    const key = c.id || c.command;
+                                    return (
+                                      <button
+                                        key={key}
+                                        type="button"
+                                        className={`cli-engine-item ${cliChoice === key ? 'active' : ''}`}
+                                        onClick={() => {
+                                          setCliChoice(key);
+                                          setCliPickerOpen(false);
+                                        }}
+                                      >
+                                        <span className="dot" style={{ width: 7, height: 7, flexShrink: 0 }} />
+                                        <div className="cli-engine-item-body">
+                                          <div className="cli-engine-item-top">
+                                            <strong>{c.name}</strong>
+                                            <span className="muted mono" style={{ fontSize: 11 }}>{c.command}</span>
+                                          </div>
+                                          {c.description && <div className="cli-engine-item-desc">{c.description}</div>}
+                                        </div>
+                                        {cliChoice === key && <Check size={13} color="var(--accent)" style={{ flexShrink: 0 }} />}
+                                      </button>
+                                    );
+                                  })}
+                                </>
+                              )}
+
+                              <div className="cli-engine-group-head">自定义</div>
+                              <button
+                                type="button"
+                                className={`cli-engine-item ${cliChoice === '__custom__' ? 'active' : ''}`}
+                                onClick={() => {
+                                  setCliChoice('__custom__');
+                                  setCliPickerOpen(false);
+                                }}
+                              >
+                                <Terminal size={13} className="muted" style={{ flexShrink: 0 }} />
+                                <div className="cli-engine-item-body">
+                                  <div className="cli-engine-item-top">
+                                    <strong>自定义本机 CLI 命令...</strong>
+                                  </div>
+                                  <div className="cli-engine-item-desc">输入任意本机可执行文件名（将把提示词作为参数传入）</div>
+                                </div>
+                                {cliChoice === '__custom__' && <Check size={13} color="var(--accent)" style={{ flexShrink: 0 }} />}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
                   )}
 
                   {runtimeMode === 'local_ollama' && (
@@ -820,12 +1049,41 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
                       </label>
                     </div>
                     {selectedCliInfo && (
-                      <div className="muted mono" style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <Terminal size={11} />
-                        {selectedCliInfo.available ? (
-                          <span style={{ color: 'var(--green)' }}>已检测到可执行文件：{selectedCliInfo.path}</span>
-                        ) : (
-                          <span>当前本机 PATH 未检测到 {cliChoice}，请先安装或切换到已就绪的 CLI</span>
+                      <div className={`cli-status-bar ${selectedCliInfo.available ? 'is-ready' : 'is-missing'}`}>
+                        <div className="cli-status-row">
+                          <Terminal size={12} style={{ flexShrink: 0 }} />
+                          {selectedCliInfo.available ? (
+                            <span className="mono" style={{ color: 'var(--green)' }}>
+                              已就绪：{selectedCliInfo.path}
+                            </span>
+                          ) : (
+                            <span>
+                              本机 PATH 暂未检测到 <code className="mono">{selectedCliInfo.command}</code>
+                            </span>
+                          )}
+                          <div style={{ marginLeft: 'auto', display: 'flex', gap: 5, flexShrink: 0 }}>
+                            {selectedCliInfo.protocol === 'acp' && (
+                              <span className="pill is-violet" style={{ fontSize: 10 }}>ACP 流式协议</span>
+                            )}
+                            {selectedCliInfo.supportsMcp && (
+                              <span className="pill is-cyan" style={{ fontSize: 10 }}>支持 MCP 透传</span>
+                            )}
+                          </div>
+                        </div>
+                        {!selectedCliInfo.available && selectedCliInfo.installHint && (
+                          <div className="cli-install-row">
+                            <span className="muted" style={{ fontSize: 11 }}>安装命令：</span>
+                            <code className="cli-install-cmd mono">{selectedCliInfo.installHint}</code>
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              style={{ height: 22, padding: '0 8px' }}
+                              onClick={() => copyInstallCmd(selectedCliInfo.installHint!)}
+                            >
+                              {copiedInstall ? <Check size={11} /> : <Copy size={11} />}
+                              {copiedInstall ? '已复制' : '复制'}
+                            </button>
+                          </div>
                         )}
                       </div>
                     )}
@@ -883,6 +1141,8 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
                     ))}
                   </div>
                 </div>
+
+                <BotAvatarPicker value={avatar} name={name} roleKey={roleKey} onChange={setAvatar} />
 
                 <div className="field-row">
                   <label className="field">
@@ -1123,12 +1383,7 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
           <div className="modal-sheet modal-sheet-lg" onClick={(e) => e.stopPropagation()}>
             <div className="dialog-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                <div
-                  className="gmsg-avatar"
-                  style={{ background: botAvatarColor(testingBot.roleKey || testingBot.name), marginTop: 0 }}
-                >
-                  {testingBot.name.slice(0, 1).toUpperCase()}
-                </div>
+                <BotAvatar name={testingBot.name} roleKey={testingBot.roleKey} avatar={testingBot.avatar} size={30} radius={8} />
                 <div style={{ minWidth: 0 }}>
                   <strong style={{ display: 'block', fontSize: 13.5 }}>{testingBot.name} · 实时试聊</strong>
                   <div className="muted mono" style={{ fontSize: 11 }}>
@@ -1172,6 +1427,7 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
                       <AgentStreamCard
                         compact
                         botName={testingBot.name}
+                        botAvatar={testingBot.avatar}
                         roleKey={testingBot.roleKey}
                         status={turn.status || (turn.error ? 'error' : 'done')}
                         content={turn.content}

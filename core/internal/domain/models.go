@@ -99,6 +99,7 @@ type BotAgent struct {
 	Scope        Scope        `gorm:"size:16;not null;index" json:"scope"`
 	RoleKey      string       `gorm:"size:64;not null;index" json:"roleKey"`
 	Name         string       `gorm:"size:128;not null" json:"name"`
+	Avatar       string       `gorm:"type:longtext" json:"avatar,omitempty"`
 	Description  string       `gorm:"size:512" json:"description"`
 	ExecutorKind ExecutorKind `gorm:"size:32;not null" json:"executorKind"`
 	Provider     string       `gorm:"size:64" json:"provider"` // claude | codex | gemini | ollama | openai | anthropic
@@ -194,6 +195,7 @@ type Artifact struct {
 	Kind           string    `gorm:"size:32;not null;index" json:"kind"` // PRD | TECH_PLAN | GIT_DIFF | TEST_REPORT | SUMMARY
 	Title          string    `gorm:"size:255;not null" json:"title"`
 	Content        string    `gorm:"type:longtext;not null" json:"content"`
+	FilePath       string    `gorm:"size:512" json:"filePath,omitempty"`
 	MetadataJSON   string    `gorm:"type:text" json:"metadataJson,omitempty"`
 	OriginUID      string    `gorm:"size:64;index" json:"originUid,omitempty"`
 	CreatedAt      time.Time `json:"createdAt"`
@@ -418,9 +420,12 @@ type ChatSession struct {
 	UserUID       string     `gorm:"size:64;index" json:"userUid,omitempty"`
 	BotUID        string     `gorm:"size:64;not null;index" json:"botUid"`
 	BotName       string     `gorm:"size:128" json:"botName"`
-	ProjectUID    string     `gorm:"size:64;index" json:"projectUid,omitempty"`
-	Title         string     `gorm:"size:200;default:新对话;not null" json:"title"`
-	MessageCount  int        `gorm:"default:0;not null" json:"messageCount"`
+	ProjectUID            string     `gorm:"size:64;index" json:"projectUid,omitempty"`
+	Title                 string     `gorm:"size:200;default:新对话;not null" json:"title"`
+	NativeSessionID       string     `gorm:"size:128" json:"nativeSessionId,omitempty"`
+	NativeSessionProvider string     `gorm:"size:64" json:"nativeSessionProvider,omitempty"`
+	NativeSessionWorkDir  string     `gorm:"size:512" json:"nativeSessionWorkDir,omitempty"`
+	MessageCount          int        `gorm:"default:0;not null" json:"messageCount"`
 	LastMessageAt *time.Time `json:"lastMessageAt,omitempty"`
 	CreatedAt     time.Time  `json:"createdAt"`
 	UpdatedAt     time.Time  `json:"updatedAt"`

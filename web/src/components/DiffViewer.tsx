@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Check, FileCode2, MessageSquarePlus, RefreshCw, Send } from 'lucide-react';
+import { Check, FileCode2, MessageSquare, MessageSquarePlus, RefreshCw, RotateCcw, Send, Trash2 } from 'lucide-react';
 import type { Artifact, DiffComment } from '../types';
 
 interface DiffLine {
@@ -72,6 +72,8 @@ interface DiffViewerProps {
   comments: DiffComment[];
   branchName?: string;
   canRefresh?: boolean;
+  canRejectGate?: boolean;
+  rejecting?: boolean;
   onRefreshDiff?: () => Promise<void>;
   onAddComment: (payload: {
     artifactUid: string;
@@ -81,6 +83,9 @@ interface DiffViewerProps {
     body: string;
   }) => Promise<void>;
   onToggleResolve: (commentUid: string) => Promise<void>;
+  onDeleteComment?: (commentUid: string) => Promise<void>;
+  onRejectWithComments?: (summary: string) => Promise<void>;
+  onSendCommentsToChat?: (formattedFeedback: string) => void;
 }
 
 export function DiffViewer({
@@ -88,9 +93,14 @@ export function DiffViewer({
   comments,
   branchName,
   canRefresh,
+  canRejectGate,
+  rejecting,
   onRefreshDiff,
   onAddComment,
   onToggleResolve,
+  onDeleteComment,
+  onRejectWithComments,
+  onSendCommentsToChat,
 }: DiffViewerProps) {
   const [draftTarget, setDraftTarget] = useState<{
     filePath: string;
@@ -102,6 +112,12 @@ export function DiffViewer({
   const [refreshing, setRefreshing] = useState(false);
 
   const files = useMemo(() => parseUnifiedDiff(diffArtifact?.content || ''), [diffArtifact?.content]);
+  const openComments = useMemo(() => comments.filter((c) => !c.resolved), [comments]);
+
+  const formatOpenComments = () =>
+    openComments
+      .map((c, i) => `${i + 1}. \`${c.filePath}:${c.lineNumber}\` (${c.side}): ${c.body}`)
+      .join('\n');
 
   const commentsByKey = useMemo(() => {
     const map = new Map<string, DiffComment[]>();
@@ -159,11 +175,11 @@ export function DiffViewer({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', padding: '10px 12px 0' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <strong style={{ fontSize: 12.5 }}>{diffArtifact.title}</strong>
           {branchName && <span className="pill is-cyan mono">{branchName}</span>}
-          <span className="muted">点击行号添加行内批注</span>
+          <span className="muted" style={{ fontSize: 11.5 }}>点击行号添加行内批注</span>
         </div>
         {canRefresh && onRefreshDiff && (
           <button type="button" className="btn btn-xs" onClick={handleRefresh} disabled={refreshing}>
@@ -171,6 +187,41 @@ export function DiffViewer({
           </button>
         )}
       </div>
+
+      {openComments.length > 0 && (
+        <div className="diff-review-banner">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <MessageSquare size={13} color="var(--amber)" style={{ flexShrink: 0 }} />
+            <strong style={{ fontSize: 12 }}>待处理行级批注（{openComments.length} 条）</strong>
+            <span className="muted" style={{ fontSize: 11 }}>打回或发送群聊时将自动附带精确文件路径与行号</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+            {canRejectGate && onRejectWithComments && (
+              <button
+                type="button"
+                className="btn btn-ink btn-xs"
+                disabled={rejecting}
+                onClick={() => onRejectWithComments(`请按以下 ${openComments.length} 条 Diff 行级批注逐项修复：\n${formatOpenComments()}`)}
+              >
+                <RotateCcw size={11} /> {rejecting ? '打回中...' : `带 ${openComments.length} 条批注打回修复`}
+              </button>
+            )}
+            {onSendCommentsToChat && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() =>
+                  onSendCommentsToChat(
+                    `请针对以下 ${openComments.length} 条 Diff 行级批注精准修改代码：\n${formatOpenComments()}`,
+                  )
+                }
+              >
+                <Send size={11} /> 发给群聊 Agent 修复
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {files.map((file) => (
         <div key={file.path} className="diff-file-card">
@@ -236,9 +287,21 @@ export function DiffViewer({
                             {c.filePath}:{c.lineNumber}
                           </span>
                         </span>
-                        <button type="button" className="btn btn-xs" onClick={() => onToggleResolve(c.uid)}>
-                          <Check size={11} /> {c.resolved ? '已解决' : '标记解决'}
-                        </button>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <button type="button" className="btn btn-xs" onClick={() => onToggleResolve(c.uid)}>
+                            <Check size={11} /> {c.resolved ? '已解决' : '标记解决'}
+                          </button>
+                          {onDeleteComment && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="删除批注"
+                              onClick={() => onDeleteComment(c.uid)}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div>{c.body}</div>
                     </div>

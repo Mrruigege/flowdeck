@@ -160,7 +160,14 @@ func (m *Manager) getOrStart(sessionUID, workDir, initialCmd string, extraEnv ma
 	if strings.TrimSpace(workDir) != "" {
 		cmd.Dir = workDir
 	}
-	env := append(os.Environ(),
+	env := make([]string, 0, len(os.Environ())+len(extraEnv)+3)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "CLAUDECODE=") || strings.HasPrefix(kv, "CLAUDE_CODE_ENTRYPOINT=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
 		"TERM=xterm-256color",
 		"COLORTERM=truecolor",
 		"FLOWDECK_SESSION_UID="+sessionUID,

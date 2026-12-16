@@ -120,6 +120,10 @@ func (s *Server) handleTestBot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if memBlock := service.ComposeMemoryRulesBlock(s.db, ""); memBlock != "" {
+		sysBuilder.WriteString("\n\n" + memBlock + "\n")
+	}
+
 	var out strings.Builder
 	var toolCalls []string
 	var resolvedBinary string
@@ -232,6 +236,10 @@ func (s *Server) handleTestBotStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, ":%s\n\n", strings.Repeat(" ", 2048))
+	flusher.Flush()
 
 	sendSSE := func(eventType string, payload any) {
 		b, mErr := json.Marshal(payload)
@@ -289,6 +297,10 @@ func (s *Server) handleTestBotStream(w http.ResponseWriter, r *http.Request) {
 				sysBuilder.WriteString(fmt.Sprintf("- flowdeck-%s (HTTP聚合MCP, %d 个工具)\n", g, cnt))
 			}
 		}
+	}
+
+	if memBlock := service.ComposeMemoryRulesBlock(s.db, ""); memBlock != "" {
+		sysBuilder.WriteString("\n\n" + memBlock + "\n")
 	}
 
 	sendSSE("agent_start", map[string]any{

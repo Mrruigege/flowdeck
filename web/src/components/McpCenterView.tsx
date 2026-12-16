@@ -8,6 +8,7 @@ import {
   Code2,
   Copy,
   FileCode2,
+  FileJson2,
   FileUp,
   FolderOpen,
   Globe,
@@ -30,7 +31,7 @@ import {
 import { fetchAPI, LOCAL_API_BASE } from '../api';
 import type { MCPHttpGroup, MCPServer, MCPTool, MCPToolCallLog, Scope } from '../types';
 import { McpHttpGroupConfigModal } from './McpHttpGroupConfigModal';
-import { McpServersPanel } from './McpServersPanel';
+import { McpServersPanel, type McpServersPanelHandle } from './McpServersPanel';
 
 interface McpCenterViewProps {
   canWrite: boolean;
@@ -228,6 +229,8 @@ function authTypeLabel(authType?: string): string {
 export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
   const [section, setSection] = useState<'servers' | 'http'>('servers');
   const [serverCount, setServerCount] = useState<number>(0);
+  const [serverDetailOpen, setServerDetailOpen] = useState<boolean>(false);
+  const serversPanelRef = useRef<McpServersPanelHandle | null>(null);
   const [httpGroups, setHttpGroups] = useState<MCPHttpGroup[]>([]);
   const [tools, setTools] = useState<MCPTool[]>([]);
   const [logs, setLogs] = useState<MCPToolCallLog[]>([]);
@@ -702,7 +705,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
   return (
     <div className="page-shell">
       {/* Unified MCP Center Top Header + Mode Tabs */}
-      {!active && !activeGroup && (
+      {!active && !activeGroup && !(section === 'servers' && serverDetailOpen) && (
         <div className="ws-topbar">
           <div className="ws-topbar-left">
             <Plug size={15} />
@@ -724,7 +727,40 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
               </button>
             </div>
           </div>
-          {section === 'http' && (
+          {section === 'servers' ? (
+            <div className="ws-topbar-right">
+              {serverCount > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => serversPanelRef.current?.openExport()}
+                  title="导出为 Cursor / Claude Desktop / Claude Code 通用 mcp.json"
+                >
+                  <Code2 size={12} /> 导出配置
+                </button>
+              )}
+              {canWrite && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => serversPanelRef.current?.openImportJson()}
+                    title="粘贴标准 mcpServers JSON 批量导入"
+                  >
+                    <FileJson2 size={12} /> 导入 JSON
+                  </button>
+                  <span className="topbar-vsep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="btn btn-ink btn-xs"
+                    onClick={() => serversPanelRef.current?.openCreateForm()}
+                  >
+                    <Plus size={12} /> 接入 MCP 服务
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
             <div className="ws-topbar-right">
               <button type="button" className="btn btn-xs" onClick={() => shareRef.current?.showModal()}>
                 <Share2 size={12} /> 网关接入配置
@@ -737,6 +773,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
                   <button type="button" className="btn btn-xs" onClick={openOpenApiModal}>
                     <FileCode2 size={12} /> OpenAPI 批量导入
                   </button>
+                  <span className="topbar-vsep" aria-hidden="true" />
                   <button type="button" className="btn btn-ink btn-xs" onClick={() => openCreate()}>
                     <Plus size={12} /> 封装 HTTP 接口
                   </button>
@@ -749,9 +786,11 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
 
       {section === 'servers' && !active && !activeGroup ? (
         <McpServersPanel
+          ref={serversPanelRef}
           canWrite={canWrite}
           onDataChanged={onDataChanged}
           onCountChange={setServerCount}
+          onDetailModeChange={setServerDetailOpen}
         />
       ) : active ? (
         <>

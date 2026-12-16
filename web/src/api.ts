@@ -21,45 +21,12 @@ function detectLocalApiBase(): string {
 
 export const LOCAL_API_BASE = detectLocalApiBase();
 
-export interface RemoteProfile {
-  serverUrl: string;
-  token: string;
-  username: string;
-  role: string;
-}
-
-const STORAGE_KEY = 'flowdeck.remoteProfile.v1';
-
 let activeBase = LOCAL_API_BASE;
 let activeToken = '';
 
 export function setActiveConnection(base: string, token: string) {
   activeBase = base.replace(/\/+$/, '');
   activeToken = token.trim();
-}
-
-export function loadRemoteProfile(): RemoteProfile | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as RemoteProfile;
-    if (!parsed.serverUrl || !parsed.token) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-export function saveRemoteProfile(profile: RemoteProfile | null) {
-  try {
-    if (!profile) {
-      localStorage.removeItem(STORAGE_KEY);
-    } else {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(profile));
-    }
-  } catch {
-    // Ignore storage quota errors
-  }
 }
 
 export async function fetchAPI<T>(path: string, init?: RequestInit): Promise<T> {
@@ -89,8 +56,29 @@ export async function fetchAt<T>(base: string, token: string, path: string, init
   return json.data;
 }
 
-export function runStreamURL(runUid: string): string {
+export function runStreamURL(runUid: string, afterSeq?: number): string {
   const base = `${activeBase}/api/v1/runs/${encodeURIComponent(runUid)}/stream`;
+  const params = new URLSearchParams();
+  if (activeToken) {
+    params.set('token', activeToken);
+  }
+  if (typeof afterSeq === 'number' && afterSeq > 0) {
+    params.set('afterSeq', String(afterSeq));
+  }
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+export function mentionStreamURL(streamId: string): string {
+  const base = `${activeBase}/api/v1/mentions/${encodeURIComponent(streamId)}/stream`;
+  if (activeToken) {
+    return `${base}?token=${encodeURIComponent(activeToken)}`;
+  }
+  return base;
+}
+
+export function chatStreamURL(streamId: string): string {
+  const base = `${activeBase}/api/v1/chat/streams/${encodeURIComponent(streamId)}/stream`;
   if (activeToken) {
     return `${base}?token=${encodeURIComponent(activeToken)}`;
   }
@@ -104,6 +92,50 @@ export function sessionTerminalWSURL(sessionUid: string, cmd = ''): string {
   const wsOrigin = origin.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:').replace(/\/+$/, '');
   const q = cmd ? `?cmd=${encodeURIComponent(cmd)}` : '';
   return `${wsOrigin}/api/v1/sessions/${encodeURIComponent(sessionUid)}/terminal/ws${q}`;
+}
+
+export function chatTerminalWSURL(
+  sessionUid: string,
+  opts?: { takeover?: boolean; cmd?: string; fresh?: boolean },
+): string {
+  const origin =
+    LOCAL_API_BASE ||
+    (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18420');
+  const wsOrigin = origin.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:').replace(/\/+$/, '');
+  const params = new URLSearchParams();
+  if (opts?.takeover) params.set('takeover', '1');
+  if (opts?.cmd) params.set('cmd', opts.cmd);
+  if (opts?.fresh) params.set('fresh', '1');
+  const qs = params.toString();
+  return `${wsOrigin}/api/v1/chat/sessions/${encodeURIComponent(sessionUid)}/terminal/ws${qs ? `?${qs}` : ''}`;
+}
+
+export function attachmentURL(uid: string): string {
+  return `${activeBase.replace(/\/+$/, '')}/api/v1/attachments/${encodeURIComponent(uid)}`;
+}
+
+export async function uploadAttachment(file: File): Promise<{
+  uid: string;
+  name: string;
+  path: string;
+  mime: string;
+  size: number;
+  isImage: boolean;
+}> {
+  const dataBase64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+  return fetchAPI('/api/v1/attachments', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: file.name || (file.type.startsWith('image/') ? 'screenshot.png' : 'file.bin'),
+      mime: file.type || '',
+      dataBase64,
+    }),
+  });
 }
 
 export async function streamPostSSE(

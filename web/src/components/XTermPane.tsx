@@ -7,10 +7,11 @@ import { sessionTerminalWSURL } from '../api';
 interface XTermPaneProps {
   sessionUid: string;
   initialCmd?: string;
+  wsUrl?: string;
   theme: 'dark' | 'light';
 }
 
-export function XTermPane({ sessionUid, initialCmd = 'shell', theme }: XTermPaneProps) {
+export function XTermPane({ sessionUid, initialCmd = 'shell', wsUrl, theme }: XTermPaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const [status, setStatus] = useState<'connecting' | 'connected' | 'closed'>('connecting');
@@ -62,7 +63,7 @@ export function XTermPane({ sessionUid, initialCmd = 'shell', theme }: XTermPane
     };
     safeFit();
 
-    const ws = new WebSocket(sessionTerminalWSURL(sessionUid, initialCmd));
+    const ws = new WebSocket(wsUrl || sessionTerminalWSURL(sessionUid, initialCmd));
     setStatus('connecting');
 
     const sendResize = () => {
@@ -109,7 +110,7 @@ export function XTermPane({ sessionUid, initialCmd = 'shell', theme }: XTermPane
       term.dispose();
       termRef.current = null;
     };
-  }, [sessionUid, initialCmd]);
+  }, [sessionUid, initialCmd, wsUrl]);
 
   useEffect(() => {
     if (!termRef.current) return;

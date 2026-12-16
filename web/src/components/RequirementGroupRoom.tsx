@@ -1,9 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  AtSign,
   Bot,
+  Check,
   CheckCircle2,
+  Code2,
+  Copy,
+  Download,
+  FileText,
+  FolderOpen,
   GitBranch,
   GitCompare,
   GitMerge,
@@ -13,16 +18,19 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
-  Send,
   ShieldAlert,
   ShieldCheck,
   Terminal,
   Workflow,
   X,
 } from 'lucide-react';
-import { fetchAPI, fetchLocalAPI, runStreamURL, streamPostSSE } from '../api';
+import { fetchAPI, fetchLocalAPI, mentionStreamURL, runStreamURL } from '../api';
 import type {
+  Artifact,
+  AttachmentRef,
   BotAgent,
+  GitCommitDraft,
+  GitCommitPushResult,
   GraphNode,
   Project,
   Requirement,
@@ -35,18 +43,23 @@ import type {
   WorkspaceSession,
 } from '../types';
 import {
-  botAvatarColor,
   flattenAINodes,
   parseTemplateGraph,
   resolveBotForNode,
 } from '../utils/workflow';
 import {
   AgentStreamCard,
+  MarkdownBody,
   applyToolResult,
+  artifactKindMeta,
+  shortenHomePath,
   upsertToolStep,
+  type AgentArtifactAttachment,
   type AgentCardStatus,
 } from './AgentStreamCard';
+import { AttachmentStrip } from './AttachmentStrip';
 import { DiffViewer } from './DiffViewer';
+import { MentionComposer } from './MentionComposer';
 import { XTermPane } from './XTermPane';
 
 interface LiveCardState {
@@ -73,7 +86,7 @@ interface RequirementGroupRoomProps {
   onRefreshGlobal: () => void;
 }
 
-type DrawerTab = 'flow' | 'diff' | 'terminal';
+type DrawerTab = 'flow' | 'artifacts' | 'diff' | 'terminal';
 
 function parseMeta(raw?: string): Record<string, any> {
   if (!raw) return {};
@@ -131,15 +144,9 @@ export function RequirementGroupRoom({
   const [drawerWide, setDrawerWide] = useState(false);
   const [expandedStageUid, setExpandedStageUid] = useState<string | null>(null);
 
-  // Composer & @mention state
-  const [draft, setDraft] = useState('');
-  const [mentionBotUid, setMentionBotUid] = useState<string>('');
-  const [mentionPopupOpen, setMentionPopupOpen] = useState(false);
-  const [mentionFilter, setMentionFilter] = useState('');
-  const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
+  // Sending state
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Gate actions & Apply-to-Repo
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -152,25 +159,61 @@ export function RequirementGroupRoom({
   const [startTemplateUid, setStartTemplateUid] = useState(templates[0]?.uid || '');
   const [startingRun, setStartingRun] = useState(false);
 
-  // Local worktree terminal session
+  // Local worktree terminal session & Git Commit/PR Draft
   const [localSession, setLocalSession] = useState<WorkspaceSession | null>(null);
   const [checkingOut, setCheckingOut] = useState(false);
+  const [terminalCmd, setTerminalCmd] = useState<string>('shell');
   const [commitDraft, setCommitDraft] = useState('');
   const [committing, setCommitting] = useState(false);
+  const [composerPrefill, setComposerPrefill] = useState<{ bot?: BotAgent | null; text: string; seq: number } | null>(null);
+  const [gitPanelOpen, setGitPanelOpen] = useState(false);
+  const [gitDraftLoading, setGitDraftLoading] = useState(false);
+  const [gitDraft, setGitDraft] = useState<GitCommitDraft | null>(null);
+  const [gitCommitMsg, setGitCommitMsg] = useState('');
+  const [gitPushing, setGitPushing] = useState(false);
+  const [copiedPrBody, setCopiedPrBody] = useState(false);
 
   const [err, setErr] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [liveMentionCard, setLiveMentionCard] = useState<LiveCardState | null>(null);
   const [liveStageCards, setLiveStageCards] = useState<Record<string, LiveCardState>>({});
-  const msgEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Stage Artifact reader drawer state
+  const [selectedArtifactUid, setSelectedArtifactUid] = useState<string | null>(null);
+  const [artifactViewMode, setArtifactViewMode] = useState<'rendered' | 'raw'>('rendered');
+  const [copiedArtKey, setCopiedArtKey] = useState<string | null>(null);
+
+  // Scroll & SSE stability refs (prevents flicker and scroll-yanking at Human Gates!)
+  const chatStreamRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const shouldForceScrollRef = useRef<boolean>(true);
+  const onRefreshGlobalRef = useRef(onRefreshGlobal);
+  onRefreshGlobalRef.current = onRefreshGlobal;
+  const lastEventSeqRef = useRef<number>(0);
+  const lastTrackedRunUidRef = useRef<string>('');
+  const completedStageUidsRef = useRef<Set<string>>(new Set());
+  const mentionESRef = useRef<EventSource | null>(null);
+  const attachedStreamIdRef = useRef<string>('');
 
   const reqRuns = useMemo(
     () => runs.filter((r) => r.requirementUid === requirement.uid),
     [runs, requirement.uid],
   );
   const activeRun = reqRuns[0] || null;
+  const activeRunStatusRef = useRef<string | undefined>(activeRun?.status);
+  activeRunStatusRef.current = activeRun?.status;
   // Always prefer fresh runDetail.run over potentially stale runs[] prop!
   const liveRun = runDetail?.run && activeRun && runDetail.run.uid === activeRun.uid ? runDetail.run : activeRun;
+
+  const scrollToBottom = useCallback((instant = true) => {
+    const el = chatStreamRef.current;
+    if (!el) return;
+    if (instant) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
+  }, []);
 
   const flash = (m: string) => {
     setErr(null);
@@ -182,17 +225,31 @@ export function RequirementGroupRoom({
     try {
       const [msgs, detail] = await Promise.all([
         fetchAPI<RequirementMessage[]>(`/api/v1/requirements/${requirement.uid}/messages`),
-        activeRun ? fetchAPI<RunDetail>(`/api/v1/runs/${activeRun.uid}`).catch(() => null) : Promise.resolve(null),
+        activeRun?.uid ? fetchAPI<RunDetail>(`/api/v1/runs/${activeRun.uid}`).catch(() => null) : Promise.resolve(null),
       ]);
+      // Track completed stage UIDs so SSE replays never flash finished stages as live streaming cards
+      const doneSet = new Set<string>();
+      for (const m of msgs) {
+        if (m.stageUid && m.senderType === 'agent') doneSet.add(m.stageUid);
+      }
+      for (const st of detail?.stages || []) {
+        if (st.status === 'COMPLETED' || st.status === 'FAILED' || st.status === 'REJECTED') {
+          doneSet.add(st.uid);
+        }
+      }
+      completedStageUidsRef.current = doneSet;
+
       setMessages(msgs);
       setRunDetail(detail);
-      if (detail?.run && activeRun && detail.run.status !== activeRun.status) {
-        onRefreshGlobal();
+      if (detail?.run && activeRunStatusRef.current && detail.run.status !== activeRunStatusRef.current) {
+        onRefreshGlobalRef.current();
       }
     } catch (e) {
       setErr(e instanceof Error ? e.message : '加载消息失败');
     }
-  }, [requirement.uid, activeRun?.uid, activeRun?.status, onRefreshGlobal]);
+  }, [requirement.uid, activeRun?.uid]);
+  const loadRoomDataRef = useRef(loadRoomData);
+  loadRoomDataRef.current = loadRoomData;
 
   const loadLocalSession = useCallback(async () => {
     if (coreMode === 'server') {
@@ -206,7 +263,7 @@ export function RequirementGroupRoom({
           (s) =>
             s.requirementUid === requirement.uid ||
             s.teamRequirementUid === requirement.uid ||
-            (activeRun && s.workflowRunUid === activeRun.uid),
+            (activeRun?.uid && s.workflowRunUid === activeRun.uid),
         ) || null;
       setLocalSession(matched);
     } catch {
@@ -214,13 +271,226 @@ export function RequirementGroupRoom({
     }
   }, [coreMode, requirement.uid, activeRun?.uid]);
 
+  // Attach to a background @Bot EventSource stream (used both immediately on send AND when returning from another tab!)
+  const attachMentionStream = useCallback(
+    (streamId: string, targetBot?: { name?: string; roleKey?: string } | null): Promise<void> => {
+      if (!streamId) return Promise.resolve();
+      if (attachedStreamIdRef.current === streamId && mentionESRef.current) {
+        return Promise.resolve();
+      }
+      if (mentionESRef.current) {
+        mentionESRef.current.close();
+        mentionESRef.current = null;
+      }
+      attachedStreamIdRef.current = streamId;
+      sendingRef.current = true;
+      setSending(true);
+
+      const targetName = targetBot?.name || 'AI 机器人';
+      const targetRole = targetBot?.roleKey;
+      setLiveMentionCard({
+        key: streamId,
+        botName: targetName,
+        roleKey: targetRole,
+        status: 'thinking',
+        content: '',
+        thinking: '',
+        toolSteps: [],
+      });
+
+      return new Promise<void>((resolve) => {
+        const es = new EventSource(mentionStreamURL(streamId));
+        mentionESRef.current = es;
+        let finished = false;
+        let lastSeq = 0;
+
+        const finish = (refresh = false) => {
+          if (finished) return;
+          finished = true;
+          es.close();
+          if (mentionESRef.current === es) {
+            mentionESRef.current = null;
+          }
+          if (attachedStreamIdRef.current === streamId) {
+            attachedStreamIdRef.current = '';
+          }
+          sendingRef.current = false;
+          setSending(false);
+          if (refresh) {
+            void loadRoomDataRef.current();
+          }
+          resolve();
+        };
+
+        const parsePayload = (raw: MessageEvent): Record<string, any> | null => {
+          const seqNum = raw.lastEventId ? Number(raw.lastEventId) : 0;
+          if (seqNum > 0) {
+            if (seqNum <= lastSeq) return null;
+            lastSeq = seqNum;
+          }
+          try {
+            return JSON.parse(raw.data) as Record<string, any>;
+          } catch {
+            return null;
+          }
+        };
+
+        es.addEventListener('agent_start', (raw) => {
+          const data = parsePayload(raw as MessageEvent);
+          if (!data) return;
+          setLiveMentionCard((prev) => ({
+            key: streamId,
+            botName: data.botName || targetName,
+            roleKey: data.roleKey || targetRole,
+            status: prev?.content ? 'streaming' : prev?.toolSteps?.length ? 'tool' : 'thinking',
+            content: prev?.content || '',
+            thinking: prev?.thinking || '',
+            toolSteps: prev?.toolSteps || [],
+            promptTokens: prev?.promptTokens,
+            completionTokens: prev?.completionTokens,
+          }));
+        });
+
+        es.addEventListener('thinking', (raw) => {
+          const data = parsePayload(raw as MessageEvent);
+          if (!data?.delta) return;
+          setLiveMentionCard((prev) =>
+            prev
+              ? { ...prev, status: prev.content ? 'streaming' : 'thinking', thinking: prev.thinking + data.delta }
+              : prev,
+          );
+        });
+
+        es.addEventListener('tool_call', (raw) => {
+          const data = parsePayload(raw as MessageEvent);
+          if (!data) return;
+          setLiveMentionCard((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'tool',
+                  toolSteps: upsertToolStep(prev.toolSteps, {
+                    id: data.id,
+                    kind: data.kind || 'tool',
+                    server: data.server,
+                    name: data.name || data.content || 'tool',
+                    summary: data.summary,
+                    status: data.status || 'running',
+                  }),
+                }
+              : prev,
+          );
+        });
+
+        es.addEventListener('tool_result', (raw) => {
+          const data = parsePayload(raw as MessageEvent);
+          if (!data) return;
+          setLiveMentionCard((prev) =>
+            prev ? { ...prev, toolSteps: applyToolResult(prev.toolSteps, data) } : prev,
+          );
+        });
+
+        es.addEventListener('text', (raw) => {
+          const data = parsePayload(raw as MessageEvent);
+          if (!data?.delta) return;
+          setLiveMentionCard((prev) =>
+            prev ? { ...prev, status: 'streaming', content: prev.content + data.delta } : prev,
+          );
+        });
+
+        es.addEventListener('usage', (raw) => {
+          const data = parsePayload(raw as MessageEvent);
+          if (!data) return;
+          setLiveMentionCard((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  promptTokens: data.promptTokens ?? prev.promptTokens,
+                  completionTokens: data.completionTokens ?? prev.completionTokens,
+                }
+              : prev,
+          );
+        });
+
+        es.addEventListener('done', (raw) => {
+          const data = parsePayload(raw as MessageEvent);
+          setLiveMentionCard(null);
+          if (data?.agentMessage?.uid) {
+            setMessages((prev) =>
+              prev.some((x) => x.uid === data.agentMessage.uid)
+                ? prev
+                : [...prev, data.agentMessage as RequirementMessage],
+            );
+          }
+          finish(true);
+        });
+
+        es.addEventListener('error', (raw) => {
+          const msgEv = raw as MessageEvent;
+          if (msgEv?.data) {
+            const data = parsePayload(msgEv);
+            setLiveMentionCard(null);
+            setErr(data?.error || '消息执行出错');
+            finish(true);
+            return;
+          }
+          if (es.readyState === EventSource.CLOSED) {
+            setLiveMentionCard(null);
+            finish(true);
+          }
+        });
+      });
+    },
+    [],
+  );
+
+  // Reset UI-local state ONLY when switching to a different requirement room,
+  // and automatically re-attach to any in-flight @Bot stream if returning from another tab!
   useEffect(() => {
+    let cancelled = false;
+    if (mentionESRef.current) {
+      mentionESRef.current.close();
+      mentionESRef.current = null;
+    }
+    attachedStreamIdRef.current = '';
+    sendingRef.current = false;
+    setSending(false);
     setErr(null);
     setRejectOpen(false);
     setShowRunBar(false);
-    setMentionPopupOpen(false);
     setLiveMentionCard(null);
     setLiveStageCards({});
+    setSelectedArtifactUid(null);
+    isNearBottomRef.current = true;
+    shouldForceScrollRef.current = true;
+    lastEventSeqRef.current = 0;
+    lastTrackedRunUidRef.current = '';
+
+    // Check if this room currently has an in-flight @Bot background execution and re-attach seamlessly!
+    fetchAPI<{
+      active: { streamId: string; targetBot?: { name?: string; roleKey?: string } } | null;
+    }>(`/api/v1/requirements/${requirement.uid}/active-mention`)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.active?.streamId) {
+          void attachMentionStream(res.active.streamId, res.active.targetBot);
+        }
+      })
+      .catch(() => {
+        // ignore if unsupported or offline
+      });
+
+    return () => {
+      cancelled = true;
+      if (mentionESRef.current) {
+        mentionESRef.current.close();
+        mentionESRef.current = null;
+      }
+      attachedStreamIdRef.current = '';
+    };
+  }, [requirement.uid, attachMentionStream]);
+
+  useEffect(() => {
     loadRoomData();
     loadLocalSession();
   }, [loadRoomData, loadLocalSession]);
@@ -235,16 +505,37 @@ export function RequirementGroupRoom({
     return () => window.removeEventListener('keydown', onKey);
   }, [drawerTab]);
 
-  // Live SSE subscription while a run is active — streams workflow AI stages as cc-connect cards!
+  // Live SSE subscription ONLY while a run is actively RUNNING.
+  // When paused at WAITING_APPROVAL (Human Gate), nothing is executing — keeping SSE closed eliminates reconnect replay flicker!
   useEffect(() => {
-    if (!liveRun?.uid) return;
-    if (liveRun.status !== 'RUNNING' && liveRun.status !== 'WAITING_APPROVAL') return;
+    if (!liveRun?.uid || liveRun.status !== 'RUNNING') {
+      setLiveStageCards({});
+      return;
+    }
 
-    const es = new EventSource(runStreamURL(liveRun.uid));
+    if (lastTrackedRunUidRef.current !== liveRun.uid) {
+      lastTrackedRunUidRef.current = liveRun.uid;
+      lastEventSeqRef.current = 0;
+    }
 
-    const parseEv = (raw: MessageEvent): { stageUid?: string; nodeKey?: string; content?: string; meta?: Record<string, any> } | null => {
+    const es = new EventSource(runStreamURL(liveRun.uid, lastEventSeqRef.current));
+    let reloadTimer: number | null = null;
+    const scheduleRoomReload = () => {
+      if (reloadTimer !== null) return;
+      reloadTimer = window.setTimeout(() => {
+        reloadTimer = null;
+        loadRoomData();
+      }, 320);
+    };
+
+    const parseEv = (raw: MessageEvent): { seq?: number; stageUid?: string; nodeKey?: string; content?: string; meta?: Record<string, any> } | null => {
       try {
-        return JSON.parse(raw.data);
+        const parsed = JSON.parse(raw.data) as { seq?: number; stageUid?: string; nodeKey?: string; content?: string; meta?: Record<string, any> };
+        if (typeof parsed.seq === 'number' && parsed.seq > 0) {
+          if (parsed.seq <= lastEventSeqRef.current) return null;
+          lastEventSeqRef.current = parsed.seq;
+        }
+        return parsed;
       } catch {
         return null;
       }
@@ -254,8 +545,12 @@ export function RequirementGroupRoom({
 
     es.addEventListener('stage_status', (raw) => {
       const ev = parseEv(raw as MessageEvent);
-      const st = ev?.meta?.stageStatus;
-      if (ev && st === 'RUNNING' && ev.meta?.botName) {
+      if (!ev) return;
+      const st = ev.meta?.stageStatus;
+      if (st === 'RUNNING' && ev.meta?.botName) {
+        if (ev.stageUid && completedStageUidsRef.current.has(ev.stageUid)) {
+          return;
+        }
         const key = ensureCardKey(ev);
         setLiveStageCards((prev) => ({
           ...prev,
@@ -270,7 +565,8 @@ export function RequirementGroupRoom({
             toolSteps: [],
           },
         }));
-      } else if (ev && (st === 'COMPLETED' || st === 'FAILED')) {
+      } else if (st === 'COMPLETED' || st === 'FAILED') {
+        if (ev.stageUid) completedStageUidsRef.current.add(ev.stageUid);
         const key = ensureCardKey(ev);
         setLiveStageCards((prev) => {
           if (!prev[key]) return prev;
@@ -279,12 +575,13 @@ export function RequirementGroupRoom({
           return next;
         });
       }
-      loadRoomData();
+      scheduleRoomReload();
     });
 
     es.addEventListener('thinking', (raw) => {
       const ev = parseEv(raw as MessageEvent);
       if (!ev?.content || ev.content.startsWith('[stderr]')) return;
+      if (ev.stageUid && completedStageUidsRef.current.has(ev.stageUid)) return;
       const key = ensureCardKey(ev);
       setLiveStageCards((prev) => {
         const cur = prev[key];
@@ -303,6 +600,7 @@ export function RequirementGroupRoom({
     es.addEventListener('tool_call', (raw) => {
       const ev = parseEv(raw as MessageEvent);
       if (!ev || ev.meta?.internal) return;
+      if (ev.stageUid && completedStageUidsRef.current.has(ev.stageUid)) return;
       const key = ensureCardKey(ev);
       setLiveStageCards((prev) => {
         const cur = prev[key];
@@ -328,6 +626,7 @@ export function RequirementGroupRoom({
     es.addEventListener('tool_result', (raw) => {
       const ev = parseEv(raw as MessageEvent);
       if (!ev) return;
+      if (ev.stageUid && completedStageUidsRef.current.has(ev.stageUid)) return;
       const key = ensureCardKey(ev);
       setLiveStageCards((prev) => {
         const cur = prev[key];
@@ -350,6 +649,7 @@ export function RequirementGroupRoom({
     es.addEventListener('text', (raw) => {
       const ev = parseEv(raw as MessageEvent);
       if (!ev?.content) return;
+      if (ev.stageUid && completedStageUidsRef.current.has(ev.stageUid)) return;
       const key = ensureCardKey(ev);
       setLiveStageCards((prev) => {
         const cur = prev[key] || {
@@ -372,14 +672,22 @@ export function RequirementGroupRoom({
       });
     });
 
-    es.addEventListener('gate_waiting', () => {
+    es.addEventListener('gate_waiting', (raw) => {
+      const ev = parseEv(raw as MessageEvent);
+      if (!ev) return;
+      setLiveStageCards({});
       loadRoomData();
-      onRefreshGlobal();
+      onRefreshGlobalRef.current();
     });
-    es.addEventListener('diff', () => loadRoomData());
+    es.addEventListener('diff', (raw) => {
+      if (!parseEv(raw as MessageEvent)) return;
+      scheduleRoomReload();
+    });
     es.addEventListener('group_message', (raw) => {
       const ev = parseEv(raw as MessageEvent);
-      if (ev?.stageUid) {
+      if (!ev) return;
+      if (ev.stageUid) {
+        completedStageUidsRef.current.add(ev.stageUid);
         setLiveStageCards((prev) => {
           if (!prev[ev.stageUid!]) return prev;
           const next = { ...prev };
@@ -387,29 +695,52 @@ export function RequirementGroupRoom({
           return next;
         });
       }
-      loadRoomData();
+      scheduleRoomReload();
     });
-    es.addEventListener('done', () => {
+    es.addEventListener('done', (raw) => {
+      const ev = parseEv(raw as MessageEvent);
+      if (!ev) return;
       setLiveStageCards({});
       loadRoomData();
-      onRefreshGlobal();
+      onRefreshGlobalRef.current();
     });
 
     const poll = window.setInterval(() => {
       loadRoomData();
-    }, 4500);
+    }, 5000);
 
     return () => {
       es.close();
       window.clearInterval(poll);
+      if (reloadTimer !== null) window.clearTimeout(reloadTimer);
     };
-  }, [liveRun?.uid, liveRun?.status, loadRoomData, onRefreshGlobal]);
+  }, [liveRun?.uid, liveRun?.status, loadRoomData]);
 
   const liveStageList = useMemo(() => Object.values(liveStageCards), [liveStageCards]);
+  const liveStageContentLen = useMemo(
+    () => liveStageList.reduce((acc, c) => acc + c.content.length + c.toolSteps.length * 10, 0),
+    [liveStageList],
+  );
 
+  // Stick-to-bottom scroll: only auto-scroll when user is already near bottom or just entered the room!
   useEffect(() => {
-    msgEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length, liveMentionCard?.content, liveMentionCard?.toolSteps.length, liveStageList.length]);
+    if (shouldForceScrollRef.current && messages.length > 0) {
+      shouldForceScrollRef.current = false;
+      requestAnimationFrame(() => scrollToBottom(true));
+      return;
+    }
+    if (isNearBottomRef.current) {
+      requestAnimationFrame(() => scrollToBottom(true));
+    }
+  }, [
+    messages.length,
+    liveMentionCard?.content,
+    liveMentionCard?.thinking,
+    liveMentionCard?.toolSteps.length,
+    liveStageList.length,
+    liveStageContentLen,
+    scrollToBottom,
+  ]);
 
   const activeTemplate = useMemo(() => {
     if (runDetail?.template) return runDetail.template;
@@ -442,18 +773,17 @@ export function RequirementGroupRoom({
     return ordered;
   }, [graphNodes, bots]);
 
-  const filteredMentionBots = useMemo(() => {
-    const kw = mentionFilter.trim().toLowerCase();
-    if (!kw) return mentionableBots;
-    return mentionableBots.filter(
-      (b) => b.name.toLowerCase().includes(kw) || b.roleKey.toLowerCase().includes(kw),
-    );
-  }, [mentionableBots, mentionFilter]);
-
-  const selectedMentionBot = useMemo(
-    () => mentionableBots.find((b) => b.uid === mentionBotUid) || bots.find((b) => b.uid === mentionBotUid) || null,
-    [mentionableBots, bots, mentionBotUid],
-  );
+  const botAvatarByIdentity = useMemo(() => {
+    const byUid = new Map<string, string>();
+    const byName = new Map<string, string>();
+    for (const b of bots) {
+      if (b.avatar) {
+        byUid.set(b.uid, b.avatar);
+        byName.set(b.name, b.avatar);
+      }
+    }
+    return { byUid, byName };
+  }, [bots]);
 
   const stageByNodeKey = useMemo(() => {
     const map = new Map<string, StageExecution>();
@@ -466,6 +796,82 @@ export function RequirementGroupRoom({
   const latestDiffArtifact = useMemo(() => {
     return (runDetail?.artifacts || []).find((a) => a.kind === 'GIT_DIFF') || null;
   }, [runDetail?.artifacts]);
+
+  // All non-diff stage Markdown documents sorted chronologically (Stage 1 -> 2 -> ...)
+  const docArtifacts = useMemo(() => {
+    return (runDetail?.artifacts || [])
+      .filter((a) => a.kind !== 'GIT_DIFF')
+      .slice()
+      .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+  }, [runDetail?.artifacts]);
+
+  const artifactByUid = useMemo(() => {
+    const map = new Map<string, Artifact>();
+    for (const a of docArtifacts) map.set(a.uid, a);
+    return map;
+  }, [docArtifacts]);
+
+  const artifactByStageUid = useMemo(() => {
+    const map = new Map<string, Artifact>();
+    for (const a of docArtifacts) {
+      if (a.stageUid) map.set(a.stageUid, a);
+    }
+    return map;
+  }, [docArtifacts]);
+
+  const latestDocArtifact = docArtifacts.length > 0 ? docArtifacts[docArtifacts.length - 1] : null;
+
+  const activeDocArtifact = useMemo(() => {
+    if (selectedArtifactUid) {
+      const found = artifactByUid.get(selectedArtifactUid);
+      if (found) return found;
+    }
+    return latestDocArtifact;
+  }, [selectedArtifactUid, artifactByUid, latestDocArtifact]);
+
+  const openArtifactInDrawer = (uid?: string) => {
+    if (uid) setSelectedArtifactUid(uid);
+    else if (latestDocArtifact) setSelectedArtifactUid(latestDocArtifact.uid);
+    setDrawerTab('artifacts');
+  };
+
+  const handleRevealArtifact = async (uid: string) => {
+    try {
+      const res = await fetchAPI<{ uid: string; filePath: string; revealed: boolean }>(
+        `/api/v1/artifacts/${uid}/reveal`,
+        { method: 'POST', body: '{}' },
+      );
+      flash(
+        res.revealed
+          ? `已在访达中定位：${shortenHomePath(res.filePath)}`
+          : `已落盘至：${shortenHomePath(res.filePath)}`,
+      );
+      loadRoomData();
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '打开产物文件失败');
+    }
+  };
+
+  const handleCopyArtText = (key: string, text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedArtKey(key);
+    window.setTimeout(() => setCopiedArtKey((cur) => (cur === key ? null : cur)), 1800);
+  };
+
+  const handleDownloadArtifact = (art: Artifact) => {
+    const fname =
+      art.filePath?.split('/').pop() ||
+      `${(art.title || art.kind || 'artifact').replace(/[^\w\u4e00-\u9fa5.-]+/g, '_')}.md`;
+    const blob = new Blob([art.content || ''], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fname.endsWith('.md') ? fname : `${fname}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
 
   const renderNodeStatus = (node: GraphNode) => {
     const st = stageByNodeKey.get(node.key);
@@ -531,148 +937,92 @@ export function RequirementGroupRoom({
     };
   }, [graphNodes, liveRun?.status, liveRun?.currentNodeKey]);
 
-  const selectMentionFromPopup = (bot: BotAgent) => {
-    setMentionBotUid(bot.uid);
-    // Strip trailing `@keyword` from draft
-    setDraft((prev) => prev.replace(/@[^\s@]*$/, '').trimEnd());
-    setMentionPopupOpen(false);
-    setMentionFilter('');
-    textareaRef.current?.focus();
-  };
-
-  const handleDraftChange = (val: string) => {
-    setDraft(val);
-    const match = val.match(/(?:^|\s)@([^\s@]*)$/);
-    if (match) {
-      setMentionFilter(match[1] || '');
-      setMentionActiveIdx(0);
-      setMentionPopupOpen(true);
-    } else {
-      setMentionPopupOpen(false);
-    }
-  };
-
-  const handleSend = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const text = draft.trim();
-    if (!text || sendingRef.current) return;
+  const handleSend = async (payload: { text: string; mentionBotUid: string; attachments?: AttachmentRef[] }) => {
+    const text = payload.text.trim();
+    const atts = payload.attachments || [];
+    if ((!text && atts.length === 0) || sendingRef.current) return;
     sendingRef.current = true;
     setSending(true);
-    setMentionPopupOpen(false);
     setErr(null);
-    setDraft('');
+
+    const effectiveMentionBotUid = payload.mentionBotUid || '';
+    const optimisticBot =
+      (effectiveMentionBotUid
+        ? mentionableBots.find((b) => b.uid === effectiveMentionBotUid) ||
+          bots.find((b) => b.uid === effectiveMentionBotUid) ||
+          null
+        : null) || null;
+
+    isNearBottomRef.current = true;
+    shouldForceScrollRef.current = true;
+
+    if (optimisticBot) {
+      setLiveMentionCard({
+        key: 'mention_live',
+        botName: optimisticBot.name,
+        roleKey: optimisticBot.roleKey,
+        status: 'thinking',
+        content: '',
+        thinking: '',
+        toolSteps: [],
+      });
+    }
 
     try {
-      await streamPostSSE(
-        `/api/v1/requirements/${requirement.uid}/messages/stream`,
-        {
-          content: text,
-          mentionBotUid,
+      const started = await fetchAPI<{
+        userMessage: RequirementMessage;
+        streamId?: string;
+        targetBot?: { uid: string; name: string; roleKey?: string };
+      }>(`/api/v1/requirements/${requirement.uid}/messages/async`, {
+        method: 'POST',
+        body: JSON.stringify({
+          content: text || '请查看并分析附加的文件/图片。',
+          mentionBotUid: effectiveMentionBotUid,
+          attachments: atts,
           dryRun: false,
-        },
-        (eventType, data) => {
-          switch (eventType) {
-            case 'user_message':
-              if (data?.uid) {
-                setMessages((prev) => (prev.some((x) => x.uid === data.uid) ? prev : [...prev, data as RequirementMessage]));
-              }
-              break;
-            case 'agent_start':
-              setLiveMentionCard({
-                key: 'mention_live',
-                botName: data?.botName || selectedMentionBot?.name || 'AI 机器人',
-                roleKey: data?.roleKey || selectedMentionBot?.roleKey,
-                status: 'thinking',
-                content: '',
-                thinking: '',
-                toolSteps: [],
-              });
-              break;
-            case 'thinking':
-              if (data?.delta) {
-                setLiveMentionCard((prev) =>
-                  prev
-                    ? { ...prev, status: prev.content ? 'streaming' : 'thinking', thinking: prev.thinking + data.delta }
-                    : prev,
-                );
-              }
-              break;
-            case 'tool_call':
-              setLiveMentionCard((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      status: 'tool',
-                      toolSteps: upsertToolStep(prev.toolSteps, {
-                        id: data?.id,
-                        kind: data?.kind || 'tool',
-                        server: data?.server,
-                        name: data?.name || data?.content || 'tool',
-                        summary: data?.summary,
-                        status: data?.status || 'running',
-                      }),
-                    }
-                  : prev,
-              );
-              break;
-            case 'tool_result':
-              setLiveMentionCard((prev) =>
-                prev ? { ...prev, toolSteps: applyToolResult(prev.toolSteps, data || {}) } : prev,
-              );
-              break;
-            case 'text':
-              if (data?.delta) {
-                setLiveMentionCard((prev) =>
-                  prev ? { ...prev, status: 'streaming', content: prev.content + data.delta } : prev,
-                );
-              }
-              break;
-            case 'usage':
-              setLiveMentionCard((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      promptTokens: data?.promptTokens ?? prev.promptTokens,
-                      completionTokens: data?.completionTokens ?? prev.completionTokens,
-                    }
-                  : prev,
-              );
-              break;
-            case 'done':
-              setLiveMentionCard(null);
-              if (data?.agentMessage?.uid) {
-                setMessages((prev) =>
-                  prev.some((x) => x.uid === data.agentMessage.uid) ? prev : [...prev, data.agentMessage as RequirementMessage],
-                );
-              }
-              break;
-            case 'error':
-              setLiveMentionCard(null);
-              setErr(data?.error || '消息执行出错');
-              break;
-          }
-        },
-      );
-      await loadRoomData();
+        }),
+      });
+
+      if (started.userMessage?.uid) {
+        setMessages((prev) =>
+          prev.some((x) => x.uid === started.userMessage.uid) ? prev : [...prev, started.userMessage],
+        );
+      }
+
+      if (!started.streamId) {
+        setLiveMentionCard(null);
+        sendingRef.current = false;
+        setSending(false);
+        await loadRoomData();
+        return;
+      }
+
+      await attachMentionStream(started.streamId, {
+        name: started.targetBot?.name || optimisticBot?.name || 'AI 机器人',
+        roleKey: started.targetBot?.roleKey || optimisticBot?.roleKey,
+      });
     } catch (e2) {
       setLiveMentionCard(null);
       setErr(e2 instanceof Error ? e2.message : '发送消息失败');
-    } finally {
       sendingRef.current = false;
       setSending(false);
     }
   };
 
-  const handleGateDecision = async (decision: 'APPROVE' | 'REJECT') => {
+  const handleGateDecision = async (decision: 'APPROVE' | 'REJECT', overrideComment?: string) => {
     if (!liveRun || actingGate) return;
     setActingGate(true);
     setErr(null);
     try {
+      const effectiveComment =
+        decision === 'REJECT'
+          ? (overrideComment ?? rejectComment).trim()
+          : '人工确认通过';
       await fetchAPI(`/api/v1/runs/${liveRun.uid}/decision`, {
         method: 'POST',
         body: JSON.stringify({
           decision,
-          comment: decision === 'REJECT' ? rejectComment.trim() : '人工确认通过',
+          comment: effectiveComment,
         }),
       });
       setRejectOpen(false);
@@ -851,6 +1201,14 @@ export function RequirementGroupRoom({
               </button>
               <button
                 type="button"
+                className={`btn btn-xs ${drawerTab === 'artifacts' ? 'btn-ink' : ''}`}
+                onClick={() => setDrawerTab((cur) => (cur === 'artifacts' ? null : 'artifacts'))}
+                title="查看本需求各阶段生成的 Markdown 产物文档"
+              >
+                <FileText size={12} /> 产物{docArtifacts.length > 0 ? ` (${docArtifacts.length})` : ''}
+              </button>
+              <button
+                type="button"
                 className={`btn btn-xs ${drawerTab === 'diff' ? 'btn-ink' : ''}`}
                 onClick={() => setDrawerTab((cur) => (cur === 'diff' ? null : 'diff'))}
               >
@@ -910,6 +1268,15 @@ export function RequirementGroupRoom({
               </span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              {latestDocArtifact && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => openArtifactInDrawer(latestDocArtifact.uid)}
+                >
+                  <FileText size={12} /> 查看阶段产物
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-ink btn-xs"
@@ -929,7 +1296,7 @@ export function RequirementGroupRoom({
                 disabled={actingGate}
                 onClick={() => {
                   setRejectOpen(true);
-                  msgEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+                  requestAnimationFrame(() => scrollToBottom(false));
                 }}
               >
                 <RotateCcw size={12} /> 驳回重做
@@ -939,7 +1306,14 @@ export function RequirementGroupRoom({
         )}
 
         {/* Clean, Calm Chat Stream */}
-        <div className="group-chat-stream">
+        <div
+          ref={chatStreamRef}
+          className="group-chat-stream"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
+          }}
+        >
           {messages.length === 0 ? (
             <div className="group-empty-state">
               <div className="empty-state-icon">
@@ -985,6 +1359,12 @@ export function RequirementGroupRoom({
                     ? meta.rejectTargetName
                     : currentWaitingGateNode?.rejectTargetName || meta.rejectTarget || '上一阶段';
                 const showDiffBtn = meta.diffReview !== false || Boolean(meta.diffTitle) || Boolean(latestDiffArtifact);
+                const gateDocArt =
+                  (meta.stageArtifactUid ? artifactByUid.get(meta.stageArtifactUid) : null) ||
+                  (isWaiting ? latestDocArtifact : null);
+                const gateDocTitle = gateDocArt?.title || meta.stageArtifactTitle || '';
+                const gateDocKind = gateDocArt?.kind || meta.stageArtifactKind || '';
+                const gateDocPath = gateDocArt?.filePath || meta.stageArtifactFilePath || '';
 
                 return (
                   <div key={m.uid} className={`gmsg-gate-card ${isWaiting ? 'is-active' : 'is-resolved'}`}>
@@ -1001,8 +1381,18 @@ export function RequirementGroupRoom({
 
                     <div className="gmsg-gate-body">
                       <div>{m.content}</div>
-                      {(meta.branchName || meta.diffTitle) && (
+                      {(meta.branchName || meta.diffTitle || gateDocTitle) && (
                         <div className="gmsg-gate-meta">
+                          {gateDocTitle && (
+                            <span
+                              className={`pill ${artifactKindMeta(gateDocKind).cls}`}
+                              style={{ cursor: 'pointer' }}
+                              title={gateDocPath || gateDocTitle}
+                              onClick={() => openArtifactInDrawer(gateDocArt?.uid || meta.stageArtifactUid)}
+                            >
+                              <FileText size={10} /> {gateDocPath ? gateDocPath.split('/').pop() : gateDocTitle}
+                            </span>
+                          )}
                           {meta.branchName && (
                             <span className="pill mono"><GitBranch size={10} /> {meta.branchName}</span>
                           )}
@@ -1039,6 +1429,15 @@ export function RequirementGroupRoom({
                           onClick={() => setRejectOpen((v) => !v)}
                         >
                           <RotateCcw size={12} /> 驳回「{rejectTargetName}」重做
+                        </button>
+                      )}
+                      {(gateDocArt || meta.stageArtifactUid) && (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          onClick={() => openArtifactInDrawer(gateDocArt?.uid || meta.stageArtifactUid)}
+                        >
+                          <FileText size={12} /> 查看本阶段产物
                         </button>
                       )}
                       {showDiffBtn && (
@@ -1083,17 +1482,35 @@ export function RequirementGroupRoom({
                 );
               }
 
-              // 3. Clean User Bubble (no redundant "你" / "Team Admin" first line!)
+              // 3. Clean User Bubble with WeChat/Feishu-style inline @Bot highlighting
               if (m.senderType === 'user') {
+                const mentionName = typeof meta.mentionBotName === 'string' ? meta.mentionBotName : '';
+                const mentionToken = mentionName ? `@${mentionName}` : '';
+                const hasInlineMention = Boolean(mentionToken && m.content.includes(mentionToken));
+
+                const renderUserText = () => {
+                  if (!hasInlineMention) return m.content;
+                  const parts = m.content.split(mentionToken);
+                  return parts.map((part, idx) => (
+                    <React.Fragment key={idx}>
+                      {idx > 0 && <span className="gmsg-inline-mention">{mentionToken}</span>}
+                      {part}
+                    </React.Fragment>
+                  ));
+                };
+
                 return (
                   <div key={m.uid} className="gmsg-row is-user">
                     <div className="gmsg-bubble is-user">
-                      {meta.mentionBotName && (
+                      {mentionName && !hasInlineMention && (
                         <div className="gmsg-user-mention-tag">
-                          @{meta.mentionBotName}
+                          @{mentionName}
                         </div>
                       )}
-                      <div className="gmsg-text">{m.content}</div>
+                      {Array.isArray(meta.attachments) && meta.attachments.length > 0 && (
+                        <AttachmentStrip attachments={meta.attachments as AttachmentRef[]} compact />
+                      )}
+                      <div className="gmsg-text">{renderUserText()}</div>
                     </div>
                   </div>
                 );
@@ -1102,10 +1519,30 @@ export function RequirementGroupRoom({
               // 4. Structured cc-connect / Feishu-style Agent Card (separating MCP, Tools, Thinking, and AI Reply)
               const toolSteps = Array.isArray(meta.toolSteps) ? (meta.toolSteps as ToolStep[]) : [];
               const thinkingText = typeof meta.thinking === 'string' ? meta.thinking : '';
+              const linkedArt =
+                (meta.artifactUid ? artifactByUid.get(meta.artifactUid) : undefined) ||
+                (m.stageUid ? artifactByStageUid.get(m.stageUid) : undefined);
+              const artifactAttachment: AgentArtifactAttachment | undefined = linkedArt
+                ? {
+                    uid: linkedArt.uid,
+                    title: linkedArt.title,
+                    kind: linkedArt.kind,
+                    filePath: linkedArt.filePath || meta.artifactFilePath,
+                  }
+                : meta.artifactUid || meta.artifactFilePath
+                  ? {
+                      uid: meta.artifactUid,
+                      title: meta.artifactTitle || `${meta.stageName || '阶段'}产物`,
+                      kind: meta.artifactKind || 'SUMMARY',
+                      filePath: meta.artifactFilePath,
+                    }
+                  : undefined;
+
               return (
                 <div key={m.uid} className="gmsg-row is-agent">
                   <AgentStreamCard
                     botName={m.senderName}
+                    botAvatar={(m.botUid ? botAvatarByIdentity.byUid.get(m.botUid) : undefined) || botAvatarByIdentity.byName.get(m.senderName)}
                     roleKey={m.roleKey}
                     stageName={meta.stageName}
                     status={meta.status === 'FAILED' ? 'error' : 'done'}
@@ -1118,6 +1555,17 @@ export function RequirementGroupRoom({
                     timeLabel={formatTime(m.createdAt)}
                     diffTitle={meta.diffTitle}
                     onOpenDiff={meta.diffTitle ? () => setDrawerTab('diff') : undefined}
+                    artifact={artifactAttachment}
+                    onOpenArtifact={
+                      artifactAttachment?.uid
+                        ? () => openArtifactInDrawer(artifactAttachment.uid)
+                        : undefined
+                    }
+                    onRevealArtifact={
+                      coreMode !== 'server' && artifactAttachment?.uid
+                        ? () => handleRevealArtifact(artifactAttachment.uid!)
+                        : undefined
+                    }
                   />
                 </div>
               );
@@ -1129,6 +1577,7 @@ export function RequirementGroupRoom({
             <div key={card.key} className="gmsg-row is-agent">
               <AgentStreamCard
                 botName={card.botName}
+                botAvatar={botAvatarByIdentity.byName.get(card.botName)}
                 roleKey={card.roleKey}
                 stageName={card.stageName}
                 status={card.status}
@@ -1146,6 +1595,7 @@ export function RequirementGroupRoom({
             <div className="gmsg-row is-agent">
               <AgentStreamCard
                 botName={liveMentionCard.botName}
+                botAvatar={botAvatarByIdentity.byName.get(liveMentionCard.botName)}
                 roleKey={liveMentionCard.roleKey}
                 status={liveMentionCard.status}
                 content={liveMentionCard.content}
@@ -1156,110 +1606,16 @@ export function RequirementGroupRoom({
               />
             </div>
           )}
-
-          <div ref={msgEndRef} />
         </div>
 
-        {/* Polished Bottom Composer with Smooth @ Mention Picker & Popup (No DryRun) */}
-        <form className="group-composer" onSubmit={handleSend}>
-          {/* Floating @ autocomplete popup when typing '@' */}
-          {mentionPopupOpen && filteredMentionBots.length > 0 && (
-            <div className="mention-popup" role="listbox">
-              <div className="mention-popup-head">选择要 @ 唤起的 Bot</div>
-              {filteredMentionBots.map((b, idx) => (
-                <button
-                  key={b.uid}
-                  type="button"
-                  className={`mention-popup-item ${idx === mentionActiveIdx ? 'active' : ''}`}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    selectMentionFromPopup(b);
-                  }}
-                >
-                  <span className="roster-avatar" style={{ background: botAvatarColor(b.roleKey || b.name) }}>
-                    {b.name.slice(0, 1).toUpperCase()}
-                  </span>
-                  <span style={{ fontWeight: 500 }}>{b.name}</span>
-                  <span className="muted mono" style={{ fontSize: 11, marginLeft: 'auto' }}>@{b.roleKey}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="group-composer-mentions">
-            <span className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11.5 }}>
-              <AtSign size={12} /> 唤起：
-            </span>
-            {mentionableBots.map((b) => {
-              const active = mentionBotUid === b.uid;
-              return (
-                <button
-                  key={b.uid}
-                  type="button"
-                  className={`mention-pill ${active ? 'active' : ''}`}
-                  onClick={() => setMentionBotUid((cur) => (cur === b.uid ? '' : b.uid))}
-                >
-                  <span className="mention-dot" style={{ background: botAvatarColor(b.roleKey || b.name) }} />
-                  <span>{b.name}</span>
-                  {active && <X size={10} />}
-                </button>
-              );
-            })}
-            {selectedMentionBot && (
-              <span className="muted" style={{ fontSize: 11, marginLeft: 'auto' }}>
-                发送后将由「{selectedMentionBot.name}」回复
-              </span>
-            )}
-          </div>
-
-          <div className="group-composer-input-row">
-            <textarea
-              ref={textareaRef}
-              className="textarea group-composer-textarea"
-              rows={2}
-              placeholder={
-                selectedMentionBot
-                  ? `向 @${selectedMentionBot.name} 发送消息（Enter 发送，Shift+Enter 换行）`
-                  : '输入消息，或键入 @ / 点击上方 Bot 标签指定回复对象...'
-              }
-              value={draft}
-              onChange={(e) => handleDraftChange(e.target.value)}
-              onKeyDown={(e) => {
-                // Guard Chinese IME composition Enter!
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (mentionPopupOpen && filteredMentionBots.length > 0) {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    setMentionActiveIdx((i) => (i + 1) % filteredMentionBots.length);
-                    return;
-                  }
-                  if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    setMentionActiveIdx((i) => (i - 1 + filteredMentionBots.length) % filteredMentionBots.length);
-                    return;
-                  }
-                  if (e.key === 'Enter' || e.key === 'Tab') {
-                    e.preventDefault();
-                    selectMentionFromPopup(filteredMentionBots[mentionActiveIdx]);
-                    return;
-                  }
-                  if (e.key === 'Escape') {
-                    setMentionPopupOpen(false);
-                    return;
-                  }
-                }
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSend();
-                }
-              }}
-            />
-            <button type="submit" className="btn btn-ink group-send-btn" disabled={sending || !draft.trim()}>
-              {sending ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
-              <span>{sending ? '回复中' : '发送'}</span>
-            </button>
-          </div>
-        </form>
+        {/* Atomic Highlighted @Mention Group Chat Composer (Feishu / WeChat / Cursor style) */}
+        <MentionComposer
+          bots={mentionableBots}
+          sending={sending}
+          resetKey={requirement.uid}
+          prefill={composerPrefill}
+          onSend={handleSend}
+        />
       </div>
 
       {/* Overlay Slide-Over Drawer: Never crushes the chat box! */}
@@ -1273,6 +1629,13 @@ export function RequirementGroupRoom({
                 onClick={() => setDrawerTab('flow')}
               >
                 <Workflow size={13} /> 进度
+              </button>
+              <button
+                type="button"
+                className={`drawer-tab ${drawerTab === 'artifacts' ? 'active' : ''}`}
+                onClick={() => setDrawerTab('artifacts')}
+              >
+                <FileText size={13} /> 产物{docArtifacts.length > 0 ? ` (${docArtifacts.length})` : ''}
               </button>
               <button
                 type="button"
@@ -1383,6 +1746,24 @@ export function RequirementGroupRoom({
                         {isOpen && st?.outputSummary && (
                           <pre className="drawer-stage-output">{st.outputSummary}</pre>
                         )}
+                        {st && artifactByStageUid.get(st.uid) && (
+                          <div
+                            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginTop: 6, paddingTop: 6, borderTop: '1px dashed var(--border)' }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <span className="muted mono" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              <FileText size={10} style={{ verticalAlign: '-1px', marginRight: 4 }} />
+                              {artifactByStageUid.get(st.uid)!.filePath?.split('/').pop() || artifactByStageUid.get(st.uid)!.title}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={() => openArtifactInDrawer(artifactByStageUid.get(st.uid)!.uid)}
+                            >
+                              阅读产物
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -1391,33 +1772,286 @@ export function RequirementGroupRoom({
             </div>
           )}
 
+          {drawerTab === 'artifacts' && (
+            <div className="group-drawer-body artifact-drawer-body">
+              {docArtifacts.length === 0 ? (
+                <div className="group-empty-state">
+                  <FileText size={22} className="muted" />
+                  <strong>暂无阶段产物文档</strong>
+                  <p className="muted" style={{ textAlign: 'center', margin: 0, maxWidth: 320 }}>
+                    每个阶段完成后，AI 生成的方案设计、实现说明、审查报告和测试结果都会自动落盘为 Markdown 文档（归档于 <code>~/.flowdeck/artifacts/</code>）并展示在这里。
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Stage Artifact Selector Pills */}
+                  <div className="artifact-pill-strip">
+                    {docArtifacts.map((art, idx) => {
+                      const km = artifactKindMeta(art.kind);
+                      const isSel = activeDocArtifact?.uid === art.uid;
+                      return (
+                        <button
+                          key={art.uid}
+                          type="button"
+                          className={`artifact-tab-pill ${isSel ? 'active' : ''}`}
+                          onClick={() => setSelectedArtifactUid(art.uid)}
+                        >
+                          <span className="mono muted" style={{ fontSize: 10.5 }}>#{idx + 1}</span>
+                          <span>{art.title}</span>
+                          <span className={`pill ${km.cls}`} style={{ fontSize: 10, padding: '0 5px' }}>{km.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {activeDocArtifact && (
+                    <div className="artifact-reader-card">
+                      <div className="artifact-reader-head">
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span className={`pill ${artifactKindMeta(activeDocArtifact.kind).cls}`}>
+                              {artifactKindMeta(activeDocArtifact.kind).label}
+                            </span>
+                            <strong style={{ fontSize: 13.5 }}>{activeDocArtifact.title}</strong>
+                          </div>
+                          <div className="artifact-path-row">
+                            <code className="mono" title={activeDocArtifact.filePath || ''}>
+                              {activeDocArtifact.filePath
+                                ? shortenHomePath(activeDocArtifact.filePath)
+                                : '~/.flowdeck/artifacts/（点击右侧「访达」可立即生成并定位 .md 文件）'}
+                            </code>
+                          </div>
+                        </div>
+                        <div className="artifact-reader-actions">
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => setArtifactViewMode((m) => (m === 'rendered' ? 'raw' : 'rendered'))}
+                            title="切换 Markdown 渲染 / 源码视图"
+                          >
+                            <Code2 size={11} /> {artifactViewMode === 'rendered' ? '源码' : '渲染'}
+                          </button>
+                          {activeDocArtifact.filePath && (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={() => handleCopyArtText('path', activeDocArtifact.filePath!)}
+                            >
+                              {copiedArtKey === 'path' ? <Check size={11} /> : <Copy size={11} />}
+                              {copiedArtKey === 'path' ? '已复制路径' : '复制路径'}
+                            </button>
+                          )}
+                          {coreMode !== 'server' && (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={() => handleRevealArtifact(activeDocArtifact.uid)}
+                              title="在访达中定位该 Markdown 产物文件"
+                            >
+                              <FolderOpen size={11} /> 访达打开
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => handleCopyArtText('body', activeDocArtifact.content)}
+                          >
+                            {copiedArtKey === 'body' ? <Check size={11} /> : <Copy size={11} />}
+                            {copiedArtKey === 'body' ? '已复制' : '复制全文'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => handleDownloadArtifact(activeDocArtifact)}
+                          >
+                            <Download size={11} /> 下载 .md
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="artifact-reader-content">
+                        {artifactViewMode === 'rendered' ? (
+                          <MarkdownBody content={activeDocArtifact.content || '（空产物）'} />
+                        ) : (
+                          <pre className="artifact-pre" style={{ margin: 0, maxHeight: 'none' }}>
+                            {activeDocArtifact.content || '（空产物）'}
+                          </pre>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
           {drawerTab === 'diff' && (
             <div className="group-drawer-body" style={{ padding: 0 }}>
               {activeRun ? (
-                <DiffViewer
-                  diffArtifact={latestDiffArtifact}
-                  comments={runDetail?.comments || []}
-                  branchName={activeRun.branchName}
-                  canRefresh={Boolean(activeRun.worktreePath)}
-                  onRefreshDiff={async () => {
-                    await fetchAPI(`/api/v1/runs/${activeRun.uid}/diff/refresh`, { method: 'POST', body: '{}' });
-                    await loadRoomData();
-                  }}
-                  onAddComment={async (payload) => {
-                    await fetchAPI(`/api/v1/runs/${activeRun.uid}/comments`, {
-                      method: 'POST',
-                      body: JSON.stringify(payload),
-                    });
-                    await loadRoomData();
-                  }}
-                  onToggleResolve={async (commentUid) => {
-                    await fetchAPI(`/api/v1/runs/${activeRun.uid}/comments/${commentUid}/resolve`, {
-                      method: 'POST',
-                      body: '{}',
-                    });
-                    await loadRoomData();
-                  }}
-                />
+                <>
+                  {/* P2: One-click Git Commit / Push / PR Draft Bar */}
+                  <div className="git-pr-bar">
+                    <button
+                      type="button"
+                      className={`btn btn-xs ${gitPanelOpen ? 'btn-ink' : ''}`}
+                      disabled={gitDraftLoading}
+                      onClick={async () => {
+                        if (gitPanelOpen) {
+                          setGitPanelOpen(false);
+                          return;
+                        }
+                        setGitPanelOpen(true);
+                        setGitDraftLoading(true);
+                        setErr(null);
+                        try {
+                          const d = await fetchAPI<GitCommitDraft>(`/api/v1/runs/${activeRun.uid}/git/commit-draft`, {
+                            method: 'POST',
+                            body: '{}',
+                          });
+                          setGitDraft(d);
+                          setGitCommitMsg(d.commitMessage || '');
+                        } catch (e2) {
+                          setErr(e2 instanceof Error ? e2.message : '生成 Git 提交草案失败');
+                        } finally {
+                          setGitDraftLoading(false);
+                        }
+                      }}
+                    >
+                      <GitMerge size={12} /> {gitDraftLoading ? '分析变更中...' : 'Git 提交 / PR 草案'}
+                    </button>
+                    {runDetail && runDetail.comments.filter((c) => !c.resolved).length > 0 && (
+                      <span className="pill is-amber" style={{ fontSize: 10.5 }}>
+                        待处理批注 {runDetail.comments.filter((c) => !c.resolved).length} 条
+                      </span>
+                    )}
+                  </div>
+
+                  {gitPanelOpen && gitDraft && (
+                    <div className="git-pr-panel">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <span className="mono" style={{ fontSize: 11.5 }}>
+                          分支 <strong>{gitDraft.branch}</strong> · {gitDraft.changedCount} 个待提交变更
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(`# ${gitDraft.prTitle}\n\n${gitDraft.prBody}`).catch(() => {});
+                            setCopiedPrBody(true);
+                            window.setTimeout(() => setCopiedPrBody(false), 1800);
+                            flash('已复制 PR 标题与 Markdown 说明');
+                          }}
+                        >
+                          {copiedPrBody ? <Check size={11} /> : <Copy size={11} />}
+                          {copiedPrBody ? '已复制 PR 草案' : '复制 PR Markdown'}
+                        </button>
+                      </div>
+                      <input
+                        className="input mono"
+                        style={{ fontSize: 12 }}
+                        value={gitCommitMsg}
+                        onChange={(e) => setGitCommitMsg(e.target.value)}
+                        placeholder="输入 Commit Message..."
+                      />
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={gitPushing || !gitCommitMsg.trim()}
+                          onClick={async () => {
+                            setGitPushing(true);
+                            setErr(null);
+                            try {
+                              const res = await fetchAPI<GitCommitPushResult>(`/api/v1/runs/${activeRun.uid}/git/commit-push`, {
+                                method: 'POST',
+                                body: JSON.stringify({ message: gitCommitMsg.trim(), push: false }),
+                              });
+                              flash(res.committed ? `已提交到本地分支 ${res.branch} (${res.commitSha})` : `工作区干净，当前 HEAD ${res.commitSha}`);
+                              setGitPanelOpen(false);
+                              await loadRoomData();
+                            } catch (e2) {
+                              setErr(e2 instanceof Error ? e2.message : 'Git 提交失败');
+                            } finally {
+                              setGitPushing(false);
+                            }
+                          }}
+                        >
+                          {gitPushing ? '提交中...' : '仅本地 Commit'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ink btn-xs"
+                          disabled={gitPushing || !gitCommitMsg.trim()}
+                          onClick={async () => {
+                            setGitPushing(true);
+                            setErr(null);
+                            try {
+                              const res = await fetchAPI<GitCommitPushResult>(`/api/v1/runs/${activeRun.uid}/git/commit-push`, {
+                                method: 'POST',
+                                body: JSON.stringify({ message: gitCommitMsg.trim(), push: true }),
+                              });
+                              flash(`已提交并推送分支 ${res.branch} (${res.commitSha})`);
+                              setGitPanelOpen(false);
+                              await loadRoomData();
+                            } catch (e2) {
+                              setErr(e2 instanceof Error ? e2.message : 'Commit & Push 失败');
+                            } finally {
+                              setGitPushing(false);
+                            }
+                          }}
+                        >
+                          <GitMerge size={11} /> {gitPushing ? '推送中...' : 'Commit & Push'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <DiffViewer
+                    diffArtifact={latestDiffArtifact}
+                    comments={runDetail?.comments || []}
+                    branchName={activeRun.branchName}
+                    canRefresh={Boolean(activeRun.worktreePath)}
+                    canRejectGate={liveRun?.status === 'WAITING_APPROVAL'}
+                    rejecting={actingGate}
+                    onRefreshDiff={async () => {
+                      await fetchAPI(`/api/v1/runs/${activeRun.uid}/diff/refresh`, { method: 'POST', body: '{}' });
+                      await loadRoomData();
+                    }}
+                    onAddComment={async (payload) => {
+                      await fetchAPI(`/api/v1/runs/${activeRun.uid}/comments`, {
+                        method: 'POST',
+                        body: JSON.stringify(payload),
+                      });
+                      await loadRoomData();
+                    }}
+                    onToggleResolve={async (commentUid) => {
+                      await fetchAPI(`/api/v1/runs/${activeRun.uid}/comments/${commentUid}/resolve`, {
+                        method: 'POST',
+                        body: '{}',
+                      });
+                      await loadRoomData();
+                    }}
+                    onDeleteComment={async (commentUid) => {
+                      await fetchAPI(`/api/v1/runs/${activeRun.uid}/comments/${commentUid}`, {
+                        method: 'DELETE',
+                      });
+                      await loadRoomData();
+                    }}
+                    onRejectWithComments={async (summary) => {
+                      await handleGateDecision('REJECT', summary);
+                      setDrawerTab(null);
+                    }}
+                    onSendCommentsToChat={(formattedFeedback) => {
+                      const coderBot =
+                        mentionableBots.find((b) => /coder|dev|implement|claude|codex/i.test(`${b.roleKey} ${b.name}`)) ||
+                        mentionableBots[0] ||
+                        null;
+                      setComposerPrefill({ bot: coderBot, text: formattedFeedback, seq: Date.now() });
+                      setDrawerTab(null);
+                      flash('已将行级批注填入群聊输入框，确认后按 Enter 发送');
+                    }}
+                  />
+                </>
               ) : (
                 <div className="group-empty-state">
                   <GitCompare size={22} className="muted" />
@@ -1442,7 +2076,7 @@ export function RequirementGroupRoom({
                   <Terminal size={22} className="muted" />
                   <strong>本地 Worktree 终端</strong>
                   <p className="muted" style={{ textAlign: 'center', margin: 0 }}>
-                    为当前需求创建隔离 Git Worktree，直接在终端运行命令或手动调整代码。
+                    为当前需求创建隔离 Git Worktree，直接在终端运行命令或一键接管 Claude / Codex 交互会话。
                   </p>
                   <button
                     type="button"
@@ -1455,14 +2089,28 @@ export function RequirementGroupRoom({
                 </div>
               ) : (
                 <>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span className="pill is-green mono"><GitBranch size={10} /> {localSession.branchName}</span>
-                    <span className="muted mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {localSession.worktreePath}
-                    </span>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <span className="pill is-green mono"><GitBranch size={10} /> {localSession.branchName}</span>
+                      <span className="muted mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {localSession.worktreePath}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      {(['shell', 'claude', 'codex'] as const).map((cmd) => (
+                        <button
+                          key={cmd}
+                          type="button"
+                          className={`btn btn-xs ${terminalCmd === cmd ? 'btn-ink' : ''}`}
+                          onClick={() => setTerminalCmd(cmd)}
+                        >
+                          {cmd === 'shell' ? 'Shell' : `接管 ${cmd}`}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   <div style={{ flex: 1, minHeight: 320, borderRadius: 8, overflow: 'hidden', border: '1px solid var(--border)' }}>
-                    <XTermPane sessionUid={localSession.uid} initialCmd={localSession.agentCommand || 'shell'} theme={theme} />
+                    <XTermPane key={`${localSession.uid}-${terminalCmd}`} sessionUid={localSession.uid} initialCmd={terminalCmd} theme={theme} />
                   </div>
                   <form onSubmit={handleLocalCommit} style={{ display: 'flex', gap: 6 }}>
                     <input

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/auth"
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
+	"github.com/Mrruigege/flowdeck/core/internal/executor"
 	"github.com/Mrruigege/flowdeck/core/internal/service"
 	"github.com/google/uuid"
 )
@@ -86,6 +88,11 @@ func (s *Server) handlePostRequirementMessageStream(w http.ResponseWriter, r *ht
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	// Flush a 2KB SSE comment prelude so WebKit/WKWebView fetch() never buffers initial small events.
+	_, _ = fmt.Fprintf(w, ":%s\n\n", strings.Repeat(" ", 2048))
+	flusher.Flush()
 
 	sendSSE := func(eventType string, payload any) {
 		b, err := json.Marshal(payload)
@@ -105,6 +112,115 @@ func (s *Server) handlePostRequirementMessageStream(w http.ResponseWriter, r *ht
 	}, sendSSE)
 	if err != nil {
 		sendSSE("error", map[string]any{"error": err.Error()})
+	}
+}
+
+// POST /api/v1/requirements/{uid}/messages/async — persists user message and kicks off background
+// @Bot execution into EventBroker, returning streamId immediately so native EventSource clients stream live.
+func (s *Server) handlePostRequirementMessageAsync(w http.ResponseWriter, r *http.Request) {
+	reqUID := r.PathValue("uid")
+	var in struct {
+		Content       string                   `json:"content"`
+		MentionBotUID string                   `json:"mentionBotUid"`
+		Attachments   []executor.AttachmentRef `json:"attachments"`
+		DryRun        bool                     `json:"dryRun"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	sender := "你"
+	if u := auth.UserFromContext(r.Context()); u != nil {
+		sender = fallback(u.DisplayName, u.Username)
+	}
+	res, err := s.workflow.StartGroupMessageAsync(service.PostGroupMessageInput{
+		RequirementUID: reqUID,
+		SenderName:     sender,
+		Content:        in.Content,
+		MentionBotUID:  in.MentionBotUID,
+		Attachments:    in.Attachments,
+		DryRun:         in.DryRun,
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
+	writeOK(w, res)
+}
+
+// GET /api/v1/requirements/{uid}/active-mention — returns any in-flight @Bot stream for this room
+// so navigating away and returning seamlessly re-attaches to the live EventSource card.
+func (s *Server) handleGetActiveMention(w http.ResponseWriter, r *http.Request) {
+	reqUID := strings.TrimSpace(r.PathValue("uid"))
+	writeOK(w, map[string]any{
+		"active": s.workflow.GetActiveMention(reqUID),
+	})
+}
+
+// GET /api/v1/mentions/{streamId}/stream — native SSE EventSource stream for real-time @Bot cards.
+func (s *Server) handleStreamMention(w http.ResponseWriter, r *http.Request) {
+	streamID := strings.TrimSpace(r.PathValue("streamId"))
+	if streamID == "" {
+		writeErr(w, http.StatusBadRequest, "streamId is required")
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	history, ch, unsub := s.workflow.Broker().Subscribe(streamID)
+	defer unsub()
+
+	sendEv := func(ev service.RunEvent) bool {
+		payload := ev.Meta
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return false
+		}
+		_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, string(raw))
+		flusher.Flush()
+		return ev.Type == "done" || ev.Type == "error"
+	}
+
+	for _, ev := range history {
+		if sendEv(ev) {
+			return
+		}
+	}
+
+	ticker := time.NewTicker(12 * time.Second)
+	defer ticker.Stop()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-ch:
+			if sendEv(ev) {
+				return
+			}
+		case <-ticker.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		}
 	}
 }
 
