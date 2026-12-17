@@ -1,0 +1,172 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    name: Prepare GitHub Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: FlowDeck ${{ steps.meta.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## FlowDeck ${{ steps.meta.outputs.tag }}
+
+            **本地优先、团队可协同的多 AI Agent 研发工作台**
+
+            ### 安装包下载指引
+            - **macOS (Apple Silicon M1/M2/M3/M4)**：`FlowDeck_*_aarch64.dmg`
+            - **macOS (Intel)**：`FlowDeck_*_x64.dmg`
+            - **Windows (x64)**：`FlowDeck_*_x64-setup.exe` 或 `FlowDeck_*_x64_en-US.msi`
+            - **服务端 / Runner / CLI 二进制**：`flowdeck-cli-${{ steps.meta.outputs.tag }}-<os>-<arch>.tar.gz` / `.zip`
+
+            > **macOS 提示**：首版未接入 Apple Developer 公证签名，拖入「应用程序」后如提示无法验证开发者，请执行一次：
+            > ```bash
+            > xattr -cr /Applications/FlowDeck.app
+            > ```
+
+  build-cli:
+    name: Build Core & CLI (${{ matrix.goos }}-${{ matrix.goarch }})
+    needs: create-release
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: darwin
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - name: Build binaries
+        working-directory: core
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+          mkdir -p ../release-out
+          go build -trimpath -ldflags="-s -w" -o "../release-out/flowdeck-core${EXT}" ./cmd/flowdeck-core
+          go build -trimpath -ldflags="-s -w" -o "../release-out/flowdeck${EXT}" ./cmd/flowdeck
+          cd ../release-out
+          if [ "$GOOS" = "windows" ]; then
+            zip "flowdeck-cli-${TAG}-${GOOS}-${GOARCH}.zip" "flowdeck-core${EXT}" "flowdeck${EXT}"
+          else
+            tar -czf "flowdeck-cli-${TAG}-${GOOS}-${GOARCH}.tar.gz" "flowdeck-core${EXT}" "flowdeck${EXT}"
+          fi
+          rm -f "flowdeck-core${EXT}" "flowdeck${EXT}"
+      - name: Upload CLI archive to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.create-release.outputs.tag }}
+          files: release-out/*
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    needs: create-release
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon
+            platform: macos-latest
+            goos: darwin
+            goarch: arm64
+            target: aarch64-apple-darwin
+          - label: macOS Intel
+            platform: macos-latest
+            goos: darwin
+            goarch: amd64
+            target: x86_64-apple-darwin
+          - label: Windows x64
+            platform: windows-latest
+            goos: windows
+            goarch: amd64
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install frontend & desktop dependencies
+        shell: bash
+        run: |
+          npm --prefix web ci
+          npm --prefix desktop ci
+
+      - name: Build Go Sidecar
+        shell: bash
+        working-directory: core
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+          mkdir -p ../desktop/src-tauri/binaries
+          go build -trimpath -ldflags="-s -w" -o "../desktop/src-tauri/binaries/flowdeck-core-${{ matrix.target }}${EXT}" ./cmd/flowdeck-core
+
+      - name: Build & Upload Tauri Desktop Bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ needs.create-release.outputs.tag }}
+          releaseName: FlowDeck ${{ needs.create-release.outputs.tag }}
+          releaseDraft: false
+          prerelease: false
+          args: --target ${{ matrix.target }}
