@@ -182,7 +182,7 @@ func TestIntermediateAndFinalHumanGateApproveRejectFlow(t *testing.T) {
 	}
 
 	// 2. Reject at design_confirm -> returns to `design` and pauses at `design_confirm` again
-	if _, err := wf.DecideHumanGate(context.Background(), run.UID, "REJECT", "补充鉴权设计", "dengrui"); err != nil {
+	if _, err := wf.DecideHumanGate(context.Background(), run.UID, "REJECT", "补充鉴权设计", "reviewer"); err != nil {
 		t.Fatalf("Reject at design_confirm failed: %v", err)
 	}
 	wf.WaitIdle()
@@ -197,7 +197,7 @@ func TestIntermediateAndFinalHumanGateApproveRejectFlow(t *testing.T) {
 	}
 
 	// 3. Approve at design_confirm -> advances to `implement` and pauses at final gate `approve`
-	if _, err := wf.DecideHumanGate(context.Background(), run.UID, "APPROVE", "方案通过", "dengrui"); err != nil {
+	if _, err := wf.DecideHumanGate(context.Background(), run.UID, "APPROVE", "方案通过", "reviewer"); err != nil {
 		t.Fatalf("Approve at design_confirm failed: %v", err)
 	}
 	wf.WaitIdle()
@@ -214,7 +214,7 @@ func TestIntermediateAndFinalHumanGateApproveRejectFlow(t *testing.T) {
 	}
 
 	// 4. Approve at final gate -> run APPROVED & requirement DONE
-	if _, err := wf.DecideHumanGate(context.Background(), run.UID, "APPROVE", "确认完结", "dengrui"); err != nil {
+	if _, err := wf.DecideHumanGate(context.Background(), run.UID, "APPROVE", "确认完结", "reviewer"); err != nil {
 		t.Fatalf("Approve at final gate failed: %v", err)
 	}
 	wf.WaitIdle()

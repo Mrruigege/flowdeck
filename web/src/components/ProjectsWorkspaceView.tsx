@@ -12,10 +12,14 @@ import {
   Settings2,
   Terminal,
   Trash2,
+  User,
+  UserCheck,
+  Users,
   X,
 } from 'lucide-react';
 import { fetchAPI, fetchLocalAPI } from '../api';
 import type {
+  AuthUser,
   BotAgent,
   Project,
   Requirement,
@@ -31,6 +35,8 @@ import { XTermPane } from './XTermPane';
 interface ProjectsWorkspaceViewProps {
   theme: 'dark' | 'light';
   coreMode: string;
+  teamUsers?: AuthUser[];
+  currentUser?: AuthUser | null;
   projects: Project[];
   requirements: Requirement[];
   runs: WorkflowRun[];
@@ -38,6 +44,8 @@ interface ProjectsWorkspaceViewProps {
   bots: BotAgent[];
   initialProjectUid?: string | null;
   initialReqUid?: string | null;
+  initialAssigneeUid?: string | null;
+  assigneeSignal?: number;
   openCreateModalSignal?: number;
   onLaunchGroup: (projectUid: string) => void;
   onRefreshGlobal: () => void;
@@ -63,6 +71,8 @@ function statusDotCls(status?: string): string {
 export function ProjectsWorkspaceView({
   theme,
   coreMode,
+  teamUsers = [],
+  currentUser = null,
   projects,
   requirements,
   runs,
@@ -70,11 +80,17 @@ export function ProjectsWorkspaceView({
   bots,
   initialProjectUid,
   initialReqUid,
+  initialAssigneeUid,
+  assigneeSignal,
   openCreateModalSignal,
   onLaunchGroup,
   onRefreshGlobal,
 }: ProjectsWorkspaceViewProps) {
+  const isTeam = coreMode === 'server';
   const [selectedProjUid, setSelectedProjUid] = useState<string | null>(initialProjectUid || null);
+  const [selectedMemberUid, setSelectedMemberUid] = useState<string | null>(initialAssigneeUid || null);
+  const [projMemberFilter, setProjMemberFilter] = useState<string>('ALL');
+  const [level1Mode, setLevel1Mode] = useState<'projects' | 'members'>('projects');
   const [selectedReqUid, setSelectedReqUid] = useState<string | null>(initialReqUid || null);
   const [selectedSessionUid, setSelectedSessionUid] = useState<string | null>(null);
   const [listCollapsed, setListCollapsed] = useState(false);
@@ -86,6 +102,7 @@ export function ProjectsWorkspaceView({
   const [pCode, setPCode] = useState('');
   const [pRepoPath, setPRepoPath] = useState('');
   const [pBaseBranch, setPBaseBranch] = useState('main');
+  const [pOwnerUid, setPOwnerUid] = useState('');
   const [pDesc, setPDesc] = useState('');
   const [pRules, setPRules] = useState('');
   const [savingProj, setSavingProj] = useState(false);
@@ -109,8 +126,18 @@ export function ProjectsWorkspaceView({
   useEffect(() => {
     if (initialProjectUid) {
       setSelectedProjUid(initialProjectUid);
+      setSelectedMemberUid(null);
     }
   }, [initialProjectUid]);
+
+  useEffect(() => {
+    if (initialAssigneeUid) {
+      setSelectedMemberUid(initialAssigneeUid);
+      setSelectedProjUid(null);
+      setSelectedReqUid(null);
+      setSelectedSessionUid(null);
+    }
+  }, [initialAssigneeUid, assigneeSignal]);
 
   useEffect(() => {
     if (initialReqUid) {
@@ -125,19 +152,91 @@ export function ProjectsWorkspaceView({
     }
   }, [openCreateModalSignal]);
 
+  const activeTeamUsers = useMemo(
+    () => teamUsers.filter((u) => u.active !== false),
+    [teamUsers],
+  );
+
+  const projectByUid = useMemo(() => {
+    const map = new Map<string, Project>();
+    for (const p of projects) map.set(p.uid, p);
+    return map;
+  }, [projects]);
+
+  const matchesMemberFilter = (r: Requirement, filterKey: string): boolean => {
+    if (filterKey === 'ALL') return true;
+    if (filterKey === '__unassigned__') {
+      return !r.assigneeUid && !r.assignee?.trim();
+    }
+    if (filterKey === '__review_me__') {
+      return Boolean(currentUser && r.reviewerUid === currentUser.uid);
+    }
+    const targetUser = teamUsers.find((u) => u.uid === filterKey);
+    if (r.assigneeUid) return r.assigneeUid === filterKey;
+    if (targetUser && r.assignee) {
+      const low = r.assignee.trim().toLowerCase();
+      return (
+        low === targetUser.username.toLowerCase() ||
+        (!!targetUser.displayName && low === targetUser.displayName.toLowerCase())
+      );
+    }
+    return false;
+  };
+
   const activeProject = useMemo(
     () => projects.find((p) => p.uid === selectedProjUid) || null,
     [projects, selectedProjUid],
   );
 
+  const activeMember = useMemo(
+    () => (selectedMemberUid ? teamUsers.find((u) => u.uid === selectedMemberUid) || null : null),
+    [teamUsers, selectedMemberUid],
+  );
+
   const projectReqs = useMemo(() => {
+    if (selectedMemberUid) {
+      return requirements.filter((r) => matchesMemberFilter(r, selectedMemberUid));
+    }
     if (!activeProject) return [];
-    return requirements.filter((r) => r.projectUid === activeProject.uid);
-  }, [requirements, activeProject]);
+    return requirements.filter(
+      (r) => r.projectUid === activeProject.uid && (!isTeam || matchesMemberFilter(r, projMemberFilter)),
+    );
+  }, [requirements, activeProject, selectedMemberUid, isTeam, projMemberFilter, teamUsers, currentUser]);
 
   const activeReq = useMemo(
     () => projectReqs.find((r) => r.uid === selectedReqUid) || projectReqs[0] || null,
     [projectReqs, selectedReqUid],
+  );
+
+  const activeReqProject = useMemo(
+    () => activeProject || (activeReq?.projectUid ? projectByUid.get(activeReq.projectUid) || null : null),
+    [activeProject, activeReq, projectByUid],
+  );
+
+  const memberSummaries = useMemo(() => {
+    if (!isTeam) return [];
+    const list = activeTeamUsers.map((u) => {
+      const owned = requirements.filter((r) => matchesMemberFilter(r, u.uid));
+      const reviewCount = requirements.filter((r) => r.reviewerUid === u.uid).length;
+      const waitingCount = owned.filter(
+        (r) =>
+          r.status === 'WAITING_REVIEW' ||
+          runs.some((run) => run.requirementUid === r.uid && run.status === 'WAITING_APPROVAL'),
+      ).length;
+      const runningCount = owned.filter(
+        (r) =>
+          r.status === 'RUNNING' ||
+          runs.some((run) => run.requirementUid === r.uid && run.status === 'RUNNING'),
+      ).length;
+      const doneCount = owned.filter((r) => r.status === 'DONE').length;
+      return { user: u, owned, reviewCount, waitingCount, runningCount, doneCount };
+    });
+    return list.sort((a, b) => b.owned.length - a.owned.length);
+  }, [isTeam, activeTeamUsers, requirements, runs, teamUsers, currentUser]);
+
+  const unassignedReqs = useMemo(
+    () => (isTeam ? requirements.filter((r) => !r.assigneeUid && !r.assignee?.trim()) : []),
+    [isTeam, requirements],
   );
 
   const loadSessions = async () => {
@@ -185,6 +284,7 @@ export function ProjectsWorkspaceView({
     setPCode('');
     setPRepoPath('');
     setPBaseBranch('main');
+    setPOwnerUid(currentUser?.uid || '');
     setPDesc('');
     setPRules('');
     setErr(null);
@@ -197,6 +297,7 @@ export function ProjectsWorkspaceView({
     setPCode(p.code);
     setPRepoPath(p.repoPath || '');
     setPBaseBranch(p.baseBranch || 'main');
+    setPOwnerUid(p.ownerUid || '');
     setPDesc(p.description || '');
     setPRules(p.projectRules || '');
     setErr(null);
@@ -217,6 +318,7 @@ export function ProjectsWorkspaceView({
             description: pDesc.trim(),
             repoPath: pRepoPath.trim(),
             baseBranch: pBaseBranch.trim() || 'main',
+            ownerUid: isTeam ? pOwnerUid : undefined,
             projectRules: pRules.trim(),
           }),
         });
@@ -225,17 +327,19 @@ export function ProjectsWorkspaceView({
         const created = await fetchAPI<Project>('/api/v1/projects', {
           method: 'POST',
           body: JSON.stringify({
-            scope: 'PERSONAL',
+            scope: isTeam ? 'TEAM' : 'PERSONAL',
             name: pName.trim(),
             code: pCode.trim(),
             description: pDesc.trim(),
             repoPath: pRepoPath.trim(),
             baseBranch: pBaseBranch.trim() || 'main',
+            ownerUid: isTeam ? pOwnerUid : undefined,
             projectRules: pRules.trim(),
           }),
         });
         setSelectedProjUid(created.uid);
-        flash(`已添加本地项目「${created.name}」`);
+        setSelectedMemberUid(null);
+        flash(`已添加${isTeam ? '团队' : '本地'}项目「${created.name}」`);
       }
       setProjModalOpen(false);
       onRefreshGlobal();
@@ -310,34 +414,156 @@ export function ProjectsWorkspaceView({
     return map;
   }, [requirements]);
 
-  // ==================== Level 1: Project Cards Grid ====================
-  if (!activeProject) {
+  // ==================== Level 1: Project Cards Grid / Team Member Board ====================
+  if (!activeProject && !selectedMemberUid) {
     return (
       <div className="page-shell">
         <div className="ws-topbar">
           <div className="ws-topbar-left">
             <FolderGit2 size={15} />
-            <h2 className="ws-title">我的项目（{projects.length}）</h2>
-            <span className="muted" style={{ fontSize: 12 }}>以本地 Git 项目为容器，管理需求群聊、Worktree 与项目规范</span>
+            <h2 className="ws-title">{isTeam ? `团队项目与成员（${projects.length}）` : `我的项目（${projects.length}）`}</h2>
+            {isTeam ? (
+              <div className="usage-window-tabs">
+                <button
+                  type="button"
+                  className={`usage-window-tab ${level1Mode === 'projects' ? 'active' : ''}`}
+                  onClick={() => setLevel1Mode('projects')}
+                >
+                  <FolderGit2 size={11} /> 按项目 ({projects.length})
+                </button>
+                <button
+                  type="button"
+                  className={`usage-window-tab ${level1Mode === 'members' ? 'active' : ''}`}
+                  onClick={() => setLevel1Mode('members')}
+                >
+                  <Users size={11} /> 按成员 ({activeTeamUsers.length})
+                </button>
+              </div>
+            ) : (
+              <span className="muted" style={{ fontSize: 12 }}>以本地 Git 项目为容器，管理需求群聊、Worktree 与项目规范</span>
+            )}
           </div>
-          <button type="button" className="btn btn-ink btn-xs" onClick={openCreateProject}>
-            <Plus size={12} /> 添加本地项目
-          </button>
+          <div className="ws-topbar-right">
+            {isTeam && currentUser && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => setSelectedMemberUid(currentUser.uid)}
+              >
+                <UserCheck size={12} /> 只看我负责的
+              </button>
+            )}
+            <button type="button" className="btn btn-ink btn-xs" onClick={openCreateProject}>
+              <Plus size={12} /> {isTeam ? '添加团队项目' : '添加本地项目'}
+            </button>
+          </div>
         </div>
 
         {toast && <div className="toast-strip">{toast}</div>}
         {err && <div className="alert-strip">{err}</div>}
 
         <div className="page-scroll">
-          {projects.length === 0 ? (
+          {isTeam && level1Mode === 'members' ? (
+            <div className="catalog-grid">
+              {memberSummaries.map(({ user, owned, reviewCount, waitingCount, runningCount, doneCount }) => {
+                const label = user.displayName || user.username;
+                const isMe = currentUser?.uid === user.uid;
+                return (
+                  <article
+                    key={user.uid}
+                    className="catalog-card"
+                    onClick={() => setSelectedMemberUid(user.uid)}
+                  >
+                    <div className="catalog-card-top">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                        <span className="team-member-avatar is-lg">{label.slice(0, 1).toUpperCase()}</span>
+                        <div style={{ minWidth: 0 }}>
+                          <strong style={{ fontSize: 14 }}>
+                            {label}
+                            {isMe && <span className="pill" style={{ fontSize: 10, marginLeft: 5 }}>我</span>}
+                          </strong>
+                          <div className="muted mono" style={{ fontSize: 11, marginTop: 2 }}>
+                            @{user.username} · {user.role}
+                          </div>
+                        </div>
+                      </div>
+                      <span className="pill mono">{owned.length} 需求</span>
+                    </div>
+
+                    <div className="team-member-card-stats" style={{ marginTop: 2 }}>
+                      <span className={runningCount > 0 ? 'is-accent' : 'muted'}>进行中 {runningCount}</span>
+                      <span className={waitingCount > 0 ? 'is-amber' : 'muted'}>待审批 {waitingCount}</span>
+                      <span className={doneCount > 0 ? 'is-green' : 'muted'}>已完成 {doneCount}</span>
+                      {reviewCount > 0 && <span className="muted">审阅 {reviewCount}</span>}
+                    </div>
+
+                    {owned.length > 0 ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        {owned.slice(0, 3).map((r) => (
+                          <div key={r.uid} className="member-board-req-row">
+                            <span className={`req-dot ${statusDotCls(r.status)}`} />
+                            <span className="mono muted" style={{ fontSize: 10.5 }}>{r.code}</span>
+                            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
+                              {r.title}
+                            </span>
+                          </div>
+                        ))}
+                        {owned.length > 3 && (
+                          <span className="muted" style={{ fontSize: 11 }}>还有 {owned.length - 3} 个需求...</span>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="muted" style={{ fontSize: 12 }}>名下暂无指派的需求</div>
+                    )}
+
+                    <div className="catalog-card-foot">
+                      <span className="muted" style={{ fontSize: 11.5 }}>点击进入个人需求工作台 →</span>
+                    </div>
+                  </article>
+                );
+              })}
+
+              {unassignedReqs.length > 0 && (
+                <article
+                  className="catalog-card"
+                  style={{ borderColor: 'rgba(245, 158, 11, 0.35)' }}
+                  onClick={() => setSelectedMemberUid('__unassigned__')}
+                >
+                  <div className="catalog-card-top">
+                    <div>
+                      <strong style={{ fontSize: 14, color: 'var(--amber)' }}>未指派负责人的需求</strong>
+                      <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>建议尽快认领或分配负责人</div>
+                    </div>
+                    <span className="pill is-amber mono">{unassignedReqs.length} 个</span>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {unassignedReqs.slice(0, 3).map((r) => (
+                      <div key={r.uid} className="member-board-req-row">
+                        <span className={`req-dot ${statusDotCls(r.status)}`} />
+                        <span className="mono muted" style={{ fontSize: 10.5 }}>{r.code}</span>
+                        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
+                          {r.title}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="catalog-card-foot">
+                    <span style={{ fontSize: 11.5, color: 'var(--amber)' }}>进入认领与分配 →</span>
+                  </div>
+                </article>
+              )}
+            </div>
+          ) : projects.length === 0 ? (
             <div className="group-empty-state">
               <div className="empty-state-icon"><FolderGit2 size={22} /></div>
-              <strong>还没有本地项目</strong>
+              <strong>{isTeam ? '还没有团队项目' : '还没有本地项目'}</strong>
               <p className="muted" style={{ maxWidth: 420, textAlign: 'center', margin: 0 }}>
-                绑定一个本机 Git 仓库目录后，就可以在项目里按流程模版拉起多个 Bot 协同开发，并自动隔离 Git Worktree 审阅 Diff。
+                {isTeam
+                  ? '创建一个团队项目并指定项目负责人后，团队成员即可在项目下按人指派需求、启动云端流水线与协同审阅。'
+                  : '绑定一个本机 Git 仓库目录后，就可以在项目里按流程模版拉起多个 Bot 协同开发，并自动隔离 Git Worktree 审阅 Diff。'}
               </p>
               <button type="button" className="btn btn-ink" onClick={openCreateProject}>
-                <Plus size={13} /> 添加第一个本地项目
+                <Plus size={13} /> {isTeam ? '添加第一个团队项目' : '添加第一个本地项目'}
               </button>
             </div>
           ) : (
@@ -349,7 +575,14 @@ export function ProjectsWorkspaceView({
                     <div className="catalog-card-top">
                       <div style={{ minWidth: 0 }}>
                         <strong style={{ fontSize: 14 }}>{p.name}</strong>
-                        <div className="muted mono" style={{ fontSize: 11, marginTop: 2 }}>{p.code}</div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                          <span className="muted mono" style={{ fontSize: 11 }}>{p.code}</span>
+                          {isTeam && p.ownerName && (
+                            <span className="member-pill" title="项目负责人">
+                              <User size={9} /> {p.ownerName}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <span className="pill mono"><GitBranch size={10} /> {p.baseBranch}</span>
                     </div>
@@ -394,7 +627,7 @@ export function ProjectsWorkspaceView({
       <div className="modal-backdrop" onClick={() => setProjModalOpen(false)}>
         <div className="modal-sheet" onClick={(e) => e.stopPropagation()}>
           <div className="dialog-head">
-            <strong>{editingProj ? `编辑项目：${editingProj.name}` : '添加本地项目'}</strong>
+            <strong>{editingProj ? `编辑项目：${editingProj.name}` : isTeam ? '添加团队项目' : '添加本地项目'}</strong>
             <button type="button" className="icon-btn" onClick={() => setProjModalOpen(false)}>
               <X size={15} />
             </button>
@@ -415,7 +648,7 @@ export function ProjectsWorkspaceView({
             </div>
             <div className="field-row">
               <label className="field" style={{ flex: 2 }}>
-                <span>本机 Git 仓库路径</span>
+                <span>{isTeam ? '代码仓库路径 / Runner 路径' : '本机 Git 仓库路径'}</span>
                 <input
                   className="input mono"
                   placeholder="/Users/you/project/my-repo"
@@ -428,6 +661,19 @@ export function ProjectsWorkspaceView({
                 <input className="input mono" value={pBaseBranch} onChange={(e) => setPBaseBranch(e.target.value)} />
               </label>
             </div>
+            {isTeam && (
+              <label className="field">
+                <span>项目负责人</span>
+                <select className="select" value={pOwnerUid} onChange={(e) => setPOwnerUid(e.target.value)}>
+                  <option value="">不指定</option>
+                  {activeTeamUsers.map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      {u.displayName || u.username} (@{u.username})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <label className="field">
               <span>项目简介</span>
               <input className="input" placeholder="一句话描述项目用途与技术栈" value={pDesc} onChange={(e) => setPDesc(e.target.value)} />
@@ -472,16 +718,17 @@ export function ProjectsWorkspaceView({
             type="button"
             className="icon-btn"
             title="新建需求"
-            onClick={() => onLaunchGroup(activeProject.uid)}
+            onClick={() => onLaunchGroup(activeProject?.uid || projects[0]?.uid || '')}
           >
             <Plus size={15} />
           </button>
           <button
             type="button"
             className="icon-btn"
-            title="返回全部项目"
+            title={selectedMemberUid ? '返回成员与项目总览' : '返回全部项目'}
             onClick={() => {
               setSelectedProjUid(null);
+              setSelectedMemberUid(null);
               setSelectedSessionUid(null);
             }}
           >
@@ -496,61 +743,144 @@ export function ProjectsWorkspaceView({
               className="btn btn-xs"
               onClick={() => {
                 setSelectedProjUid(null);
+                setSelectedMemberUid(null);
                 setSelectedSessionUid(null);
               }}
             >
-              <ArrowLeft size={12} /> 全部项目
+              <ArrowLeft size={12} /> {selectedMemberUid ? '返回总览' : '全部项目'}
             </button>
             <div style={{ display: 'flex', gap: 2 }}>
-              <button type="button" className="icon-btn" title="编辑项目配置" onClick={() => openEditProject(activeProject)}>
-                <Settings2 size={14} />
-              </button>
+              {activeProject && (
+                <button type="button" className="icon-btn" title="编辑项目配置" onClick={() => openEditProject(activeProject)}>
+                  <Settings2 size={14} />
+                </button>
+              )}
               <button type="button" className="icon-btn" title="收起需求列表" onClick={() => setListCollapsed(true)}>
                 <PanelLeftClose size={14} />
               </button>
             </div>
           </div>
 
-        <div className="project-pane-summary">
-          <strong style={{ fontSize: 13.5 }}>{activeProject.name}</strong>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-            <span className="pill mono"><GitBranch size={10} /> {activeProject.baseBranch}</span>
-            <span className="muted mono" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {activeProject.repoPath || activeProject.code}
-            </span>
-          </div>
-          <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+        {selectedMemberUid ? (
+          <div className="project-pane-summary">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Users size={13} color="var(--accent)" />
+              <strong style={{ fontSize: 13.5 }}>
+                {selectedMemberUid === '__unassigned__'
+                  ? '未指派的需求'
+                  : selectedMemberUid === '__review_me__'
+                    ? '待我审批的需求'
+                    : activeMember
+                      ? `${activeMember.displayName || activeMember.username} 的需求`
+                      : '成员需求视图'}
+              </strong>
+            </div>
+            <select
+              className="select"
+              style={{ fontSize: 12, padding: '4px 8px' }}
+              value={selectedMemberUid}
+              onChange={(e) => {
+                setSelectedMemberUid(e.target.value);
+                setSelectedReqUid(null);
+              }}
+            >
+              {currentUser && (
+                <option value={currentUser.uid}>我负责的（{currentUser.displayName || currentUser.username}）</option>
+              )}
+              {currentUser && <option value="__review_me__">待我审批的</option>}
+              {activeTeamUsers
+                .filter((u) => u.uid !== currentUser?.uid)
+                .map((u) => (
+                  <option key={u.uid} value={u.uid}>
+                    {u.displayName || u.username} (@{u.username})
+                  </option>
+                ))}
+              <option value="__unassigned__">未指派负责人</option>
+            </select>
             <button
               type="button"
               className="btn btn-ink btn-xs"
-              style={{ flex: 1, justifyContent: 'center' }}
-              onClick={() => onLaunchGroup(activeProject.uid)}
+              style={{ width: '100%', justifyContent: 'center' }}
+              onClick={() => onLaunchGroup(projects[0]?.uid || '')}
             >
               <Plus size={12} /> 新建需求群
             </button>
-            <button
-              type="button"
-              className="btn btn-xs"
-              title="开一个隔离 Git Worktree 自由终端"
-              disabled={creatingSess}
-              onClick={handleCreateFreeWorktree}
-            >
-              <Terminal size={12} /> 终端
-            </button>
           </div>
-        </div>
+        ) : activeProject ? (
+          <div className="project-pane-summary">
+            <strong style={{ fontSize: 13.5 }}>{activeProject.name}</strong>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+              <span className="pill mono"><GitBranch size={10} /> {activeProject.baseBranch}</span>
+              {isTeam && activeProject.ownerName && (
+                <span className="member-pill" title="项目负责人">
+                  <User size={9} /> {activeProject.ownerName}
+                </span>
+              )}
+              <span className="muted mono" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {activeProject.repoPath || activeProject.code}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+              <button
+                type="button"
+                className="btn btn-ink btn-xs"
+                style={{ flex: 1, justifyContent: 'center' }}
+                onClick={() => onLaunchGroup(activeProject.uid)}
+              >
+                <Plus size={12} /> 新建需求群
+              </button>
+              {!isTeam && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  title="开一个隔离 Git Worktree 自由终端"
+                  disabled={creatingSess}
+                  onClick={handleCreateFreeWorktree}
+                >
+                  <Terminal size={12} /> 终端
+                </button>
+              )}
+            </div>
+            {isTeam && (
+              <select
+                className="select"
+                style={{ fontSize: 11.5, padding: '4px 8px', marginTop: 2 }}
+                value={projMemberFilter}
+                onChange={(e) => setProjMemberFilter(e.target.value)}
+                title="按负责人筛选本项目需求"
+              >
+                <option value="ALL">全部成员</option>
+                {currentUser && <option value={currentUser.uid}>我负责的</option>}
+                {currentUser && <option value="__review_me__">待我审批</option>}
+                {activeTeamUsers
+                  .filter((u) => u.uid !== currentUser?.uid)
+                  .map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      负责人：{u.displayName || u.username}
+                    </option>
+                  ))}
+                <option value="__unassigned__">未指派负责人</option>
+              </select>
+            )}
+          </div>
+        ) : null}
 
         <div className="project-pane-list">
           <div className="nav-section-head">
             <span>需求群聊 ({projectReqs.length})</span>
           </div>
           {projectReqs.length === 0 ? (
-            <button type="button" className="proj-req-empty" onClick={() => onLaunchGroup(activeProject.uid)}>
-              + 发起首个需求群聊
+            <button
+              type="button"
+              className="proj-req-empty"
+              onClick={() => onLaunchGroup(activeProject?.uid || projects[0]?.uid || '')}
+            >
+              {selectedMemberUid ? '该成员暂无匹配需求 · 点击新建' : '+ 发起首个需求群聊'}
             </button>
           ) : (
             projectReqs.map((r) => {
               const active = !activeSession && activeReq?.uid === r.uid;
+              const reqProj = r.projectUid ? projectByUid.get(r.projectUid) : null;
               return (
                 <button
                   key={r.uid}
@@ -562,8 +892,25 @@ export function ProjectsWorkspaceView({
                   }}
                 >
                   <span className={`req-dot ${statusDotCls(r.status)}`} />
-                  <span className="proj-req-title">{r.title}</span>
-                  <span className="muted mono" style={{ fontSize: 10 }}>{r.code}</span>
+                  <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span className="proj-req-title">{r.title}</span>
+                    {isTeam && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 10, color: 'var(--text-3)' }}>
+                        <span className="mono">{r.code}</span>
+                        {selectedMemberUid && reqProj && (
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            · {reqProj.name}
+                          </span>
+                        )}
+                        {!selectedMemberUid && (
+                          <span className={!r.assignee ? 'is-amber-text' : ''}>
+                            · {r.assignee || '未指派'}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {!isTeam && <span className="muted mono" style={{ fontSize: 10 }}>{r.code}</span>}
                 </button>
               );
             })
@@ -665,8 +1012,10 @@ export function ProjectsWorkspaceView({
           <RequirementGroupRoom
             theme={theme}
             coreMode={coreMode}
+            teamUsers={teamUsers}
+            currentUser={currentUser}
             requirement={activeReq}
-            project={activeProject}
+            project={activeReqProject}
             runs={runs}
             templates={templates}
             bots={bots}
@@ -675,17 +1024,29 @@ export function ProjectsWorkspaceView({
         ) : (
           <div className="group-empty-state" style={{ flex: 1 }}>
             <div className="empty-state-icon"><MessageSquare size={22} /></div>
-            <strong>项目「{activeProject.name}」还没有需求群聊</strong>
+            <strong>
+              {selectedMemberUid
+                ? '当前筛选条件下暂无需求'
+                : `项目「${activeProject?.name || ''}」还没有需求群聊`}
+            </strong>
             <p className="muted" style={{ maxWidth: 420, textAlign: 'center', margin: 0 }}>
-              点击下方按钮发起一个需求群，选一条流程模版并挂上你的本地 BOTS，自动在隔离 Worktree 里接力编码与审阅。
+              {selectedMemberUid
+                ? '可切换上方成员下拉框查看其他团队成员，或点击下方直接发起新需求并指定负责人。'
+                : '点击下方按钮发起一个需求群，选一条流程模版并挂上你的 BOTS，自动在隔离 Worktree 里接力编码与审阅。'}
             </p>
             <div style={{ display: 'flex', gap: 8 }}>
-              <button type="button" className="btn btn-ink" onClick={() => onLaunchGroup(activeProject.uid)}>
-                <Plus size={13} /> 发起首个需求群
+              <button
+                type="button"
+                className="btn btn-ink"
+                onClick={() => onLaunchGroup(activeProject?.uid || projects[0]?.uid || '')}
+              >
+                <Plus size={13} /> 发起需求群
               </button>
-              <button type="button" className="btn" onClick={handleCreateFreeWorktree}>
-                <Terminal size={13} /> 先开自由 Worktree 终端
-              </button>
+              {!isTeam && activeProject && (
+                <button type="button" className="btn" onClick={handleCreateFreeWorktree}>
+                  <Terminal size={13} /> 先开自由 Worktree 终端
+                </button>
+              )}
             </div>
           </div>
         )}

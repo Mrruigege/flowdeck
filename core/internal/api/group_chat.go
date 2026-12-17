@@ -120,10 +120,11 @@ func (s *Server) handlePostRequirementMessageStream(w http.ResponseWriter, r *ht
 func (s *Server) handlePostRequirementMessageAsync(w http.ResponseWriter, r *http.Request) {
 	reqUID := r.PathValue("uid")
 	var in struct {
-		Content       string                   `json:"content"`
-		MentionBotUID string                   `json:"mentionBotUid"`
-		Attachments   []executor.AttachmentRef `json:"attachments"`
-		DryRun        bool                     `json:"dryRun"`
+		Content        string                   `json:"content"`
+		MentionBotUID  string                   `json:"mentionBotUid"`
+		Attachments    []executor.AttachmentRef `json:"attachments"`
+		PermissionMode string                   `json:"permissionMode"`
+		DryRun         bool                     `json:"dryRun"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
@@ -139,6 +140,7 @@ func (s *Server) handlePostRequirementMessageAsync(w http.ResponseWriter, r *htt
 		Content:        in.Content,
 		MentionBotUID:  in.MentionBotUID,
 		Attachments:    in.Attachments,
+		PermissionMode: executor.NormalizePermissionMode(in.PermissionMode, false),
 		DryRun:         in.DryRun,
 	})
 	if err != nil {
@@ -159,6 +161,12 @@ func (s *Server) handleGetActiveMention(w http.ResponseWriter, r *http.Request) 
 	writeOK(w, map[string]any{
 		"active": s.workflow.GetActiveMention(reqUID),
 	})
+}
+
+func (s *Server) handleStopRequirementMention(w http.ResponseWriter, r *http.Request) {
+	reqUID := strings.TrimSpace(r.PathValue("uid"))
+	stopped := s.workflow.StopActiveMention(reqUID)
+	writeOK(w, map[string]any{"stopped": stopped})
 }
 
 // GET /api/v1/mentions/{streamId}/stream — native SSE EventSource stream for real-time @Bot cards.
@@ -235,6 +243,9 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 		Title            string            `json:"title"`
 		Description      string            `json:"description"`
 		Priority         string            `json:"priority"`
+		AssigneeUID      string            `json:"assigneeUid"`
+		Assignee         string            `json:"assignee"`
+		ReviewerUID      string            `json:"reviewerUid"`
 		RepoPath         string            `json:"repoPath"`
 		TemplateUID      string            `json:"templateUid"`
 		NodeBotOverrides map[string]string `json:"nodeBotOverrides"`
@@ -297,11 +308,21 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 	}
 
 	sender := "开发者"
-	assignee := ""
+	creatorUID := ""
+	assigneeUID := ""
+	assignee := strings.TrimSpace(in.Assignee)
 	if u := auth.UserFromContext(r.Context()); u != nil {
 		sender = fallback(u.DisplayName, u.Username)
-		assignee = u.Username
+		creatorUID = u.UID
+		assigneeUID = u.UID
+		if assignee == "" {
+			assignee = sender
+		}
 	}
+	if strings.TrimSpace(in.AssigneeUID) != "" {
+		assigneeUID, assignee = s.resolveUserLabel(in.AssigneeUID)
+	}
+	reviewerUID, reviewerName := s.resolveUserLabel(in.ReviewerUID)
 
 	var total int64
 	s.db.Model(&domain.Requirement{}).Count(&total)
@@ -327,7 +348,12 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 		Status:        "BACKLOG",
 		Priority:      fallback(strings.ToUpper(strings.TrimSpace(in.Priority)), "MEDIUM"),
 		SourceType:    "MANUAL",
+		AssigneeUID:   assigneeUID,
 		Assignee:      assignee,
+		CreatorUID:    creatorUID,
+		CreatorName:   sender,
+		ReviewerUID:   reviewerUID,
+		ReviewerName:  reviewerName,
 		RepoPath:      repoPath,
 		ExecutionMode: "HYBRID",
 	}

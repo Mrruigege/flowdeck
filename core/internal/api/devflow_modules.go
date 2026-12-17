@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/auth"
+	"github.com/Mrruigege/flowdeck/core/internal/config"
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/executor"
 	"github.com/Mrruigege/flowdeck/core/internal/service"
@@ -47,6 +49,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		BaseBranch    string       `json:"baseBranch"`
 		BranchPrefix  string       `json:"branchPrefix"`
 		MergeStrategy string       `json:"mergeStrategy"`
+		OwnerUID      string       `json:"ownerUid"`
 		ProjectRules  string       `json:"projectRules"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -72,6 +75,13 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	if code == "" {
 		code = "prj-" + uuid.NewString()[:6]
 	}
+	ownerUID, ownerName := s.resolveUserLabel(in.OwnerUID)
+	if ownerUID == "" {
+		if u := auth.UserFromContext(r.Context()); u != nil {
+			ownerUID = u.UID
+			ownerName = fallback(u.DisplayName, u.Username)
+		}
+	}
 	proj := domain.Project{
 		UID:           "prj_" + uuid.NewString()[:8],
 		Code:          code,
@@ -84,6 +94,8 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		BaseBranch:    fallback(strings.TrimSpace(in.BaseBranch), "main"),
 		BranchPrefix:  fallback(strings.TrimSpace(in.BranchPrefix), "flowdeck/"),
 		MergeStrategy: fallback(strings.ToUpper(strings.TrimSpace(in.MergeStrategy)), "CREATE_MR"),
+		OwnerUID:      ownerUID,
+		OwnerName:     ownerName,
 		ProjectRules:  strings.TrimSpace(in.ProjectRules),
 	}
 	if err := s.db.Create(&proj).Error; err != nil {
@@ -108,6 +120,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		BaseBranch    *string `json:"baseBranch"`
 		BranchPrefix  *string `json:"branchPrefix"`
 		MergeStrategy *string `json:"mergeStrategy"`
+		OwnerUID      *string `json:"ownerUid"`
 		ProjectRules  *string `json:"projectRules"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -135,6 +148,11 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.MergeStrategy != nil {
 		updates["merge_strategy"] = strings.ToUpper(strings.TrimSpace(*in.MergeStrategy))
+	}
+	if in.OwnerUID != nil {
+		oUID, oName := s.resolveUserLabel(*in.OwnerUID)
+		updates["owner_uid"] = oUID
+		updates["owner_name"] = oName
 	}
 	if in.ProjectRules != nil {
 		updates["project_rules"] = strings.TrimSpace(*in.ProjectRules)
@@ -405,7 +423,13 @@ func (s *Server) handleListMCPLogs(w http.ResponseWriter, r *http.Request) {
 // ==================== AI Chat Workbench ====================
 
 func (s *Server) handleListChatSessions(w http.ResponseWriter, r *http.Request) {
-	list, err := s.chat.ListSessions()
+	userFilter := ""
+	if s.cfg.Mode == config.ModeServer {
+		if u := auth.UserFromContext(r.Context()); u != nil {
+			userFilter = u.UID
+		}
+	}
+	list, err := s.chat.ListSessionsForUser(userFilter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -425,7 +449,11 @@ func (s *Server) handleCreateChatSession(w http.ResponseWriter, r *http.Request)
 	if u := auth.UserFromContext(r.Context()); u != nil {
 		userUID = u.UID
 	}
-	sess, err := s.chat.CreateSession(userUID, in.BotUID, in.ProjectUID, in.Title, in.Scope)
+	scope := in.Scope
+	if s.cfg.Mode == config.ModeServer {
+		scope = domain.ScopeTeam
+	}
+	sess, err := s.chat.CreateSession(userUID, in.BotUID, in.ProjectUID, in.Title, scope)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -433,8 +461,32 @@ func (s *Server) handleCreateChatSession(w http.ResponseWriter, r *http.Request)
 	writeOK(w, sess)
 }
 
+func (s *Server) ensureChatSessionAccess(w http.ResponseWriter, r *http.Request, sessionUID string) bool {
+	if s.cfg.Mode != config.ModeServer {
+		return true
+	}
+	user := auth.UserFromContext(r.Context())
+	if user == nil {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return false
+	}
+	var sess domain.ChatSession
+	if err := s.db.Where("uid = ?", sessionUID).First(&sess).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "chat session not found")
+		return false
+	}
+	if sess.UserUID != "" && sess.UserUID != user.UID && user.Role != domain.RoleAdmin {
+		writeErr(w, http.StatusForbidden, "无权访问其他成员的私有对话")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleUpdateChatSession(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	if !s.ensureChatSessionAccess(w, r, uid) {
+		return
+	}
 	var in struct {
 		Title      *string `json:"title"`
 		ProjectUID *string `json:"projectUid"`
@@ -451,8 +503,44 @@ func (s *Server) handleUpdateChatSession(w http.ResponseWriter, r *http.Request)
 	writeOK(w, sess)
 }
 
+func (s *Server) handleSwitchChatSessionBot(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var in struct {
+		BotUID       string `json:"botUid"`
+		CarryContext *bool  `json:"carryContext"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if strings.TrimSpace(in.BotUID) == "" {
+		writeErr(w, http.StatusBadRequest, "botUid is required")
+		return
+	}
+	carry := true
+	if in.CarryContext != nil {
+		carry = *in.CarryContext
+	}
+	sess, notice, err := s.chat.SwitchSessionBot(uid, in.BotUID, carry)
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{
+		"session":       sess,
+		"noticeMessage": notice,
+	})
+}
+
 func (s *Server) handleDeleteChatSession(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	if !s.ensureChatSessionAccess(w, r, uid) {
+		return
+	}
 	if err := s.chat.DeleteSession(uid); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -462,16 +550,21 @@ func (s *Server) handleDeleteChatSession(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleSendChatMessageAsync(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	if !s.ensureChatSessionAccess(w, r, uid) {
+		return
+	}
 	var in struct {
-		Content     string                   `json:"content"`
-		Attachments []executor.AttachmentRef `json:"attachments"`
-		DryRun      bool                     `json:"dryRun"`
+		Content        string                   `json:"content"`
+		Attachments    []executor.AttachmentRef `json:"attachments"`
+		PermissionMode string                   `json:"permissionMode"`
+		DryRun         bool                     `json:"dryRun"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	res, err := s.chat.StartMessageAsyncWithAttachments(uid, in.Content, in.Attachments, in.DryRun)
+	permMode := executor.NormalizePermissionMode(in.PermissionMode, false)
+	res, err := s.chat.StartMessageAsyncWithOptions(uid, in.Content, in.Attachments, permMode, in.DryRun)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "not found") {
@@ -488,6 +581,12 @@ func (s *Server) handleGetActiveChatStream(w http.ResponseWriter, r *http.Reques
 	writeOK(w, map[string]any{
 		"active": s.chat.GetActiveStream(uid),
 	})
+}
+
+func (s *Server) handleStopChatStream(w http.ResponseWriter, r *http.Request) {
+	uid := strings.TrimSpace(r.PathValue("uid"))
+	stopped := s.chat.StopActiveStream(uid)
+	writeOK(w, map[string]any{"stopped": stopped})
 }
 
 func (s *Server) handleStreamChat(w http.ResponseWriter, r *http.Request) {
@@ -554,6 +653,9 @@ func (s *Server) handleStreamChat(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListChatMessages(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	if !s.ensureChatSessionAccess(w, r, uid) {
+		return
+	}
 	msgs, err := s.chat.ListMessages(uid)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -826,12 +928,52 @@ func (s *Server) handleMarkAllInboxRead(w http.ResponseWriter, r *http.Request) 
 // ==================== Delivery & AI Analytics ====================
 
 func (s *Server) handleAnalyticsOverview(w http.ResponseWriter, r *http.Request) {
-	overview, err := service.ComputeAnalytics(s.db)
+	days := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			days = n
+		}
+	}
+	overview, err := service.ComputeAnalyticsWithWindow(s.db, days)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeOK(w, overview)
+}
+
+func (s *Server) handleAnalyticsCalls(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	days := 0
+	if raw := strings.TrimSpace(q.Get("days")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			days = n
+		}
+	}
+	page := 1
+	if raw := strings.TrimSpace(q.Get("page")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			page = n
+		}
+	}
+	pageSize := 10
+	if raw := strings.TrimSpace(q.Get("pageSize")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			pageSize = n
+		}
+	}
+	res, err := service.QueryUsageCalls(s.db, service.UsageCallsQuery{
+		WindowDays: days,
+		Source:     strings.TrimSpace(q.Get("source")),
+		Query:      strings.TrimSpace(q.Get("q")),
+		Page:       page,
+		PageSize:   pageSize,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, res)
 }
 
 func errString(err error) string {

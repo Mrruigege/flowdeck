@@ -3,6 +3,7 @@ import { Loader2, Paperclip, Send } from 'lucide-react';
 import type { AttachmentRef, BotAgent } from '../types';
 import { AttachmentStrip, extractClipboardFiles, uploadFilesList } from './AttachmentStrip';
 import { BotAvatar } from './BotAvatar';
+import { PermissionModePicker, type PermissionMode } from './PermissionModePicker';
 
 interface MentionComposerProps {
   bots: BotAgent[];
@@ -10,6 +11,8 @@ interface MentionComposerProps {
   resetKey: string;
   placeholder?: string;
   prefill?: { bot?: BotAgent | null; text: string; seq: number } | null;
+  permissionMode: PermissionMode;
+  onPermissionModeChange: (next: PermissionMode) => void;
   onSend: (payload: { text: string; mentionBotUid: string; attachments?: AttachmentRef[] }) => void;
 }
 
@@ -43,6 +46,8 @@ export function MentionComposer({
   resetKey,
   placeholder = '输入消息，键入 @ 选择机器人，支持拖拽文件或 Cmd+V 粘贴截图（Enter 发送）',
   prefill,
+  permissionMode,
+  onPermissionModeChange,
   onSend,
 }: MentionComposerProps) {
   const editorRef = useRef<HTMLDivElement | null>(null);
@@ -592,24 +597,31 @@ export function MentionComposer({
               window.setTimeout(() => setPopupOpen(false), 120);
             }}
           />
-          <button
-            type="button"
-            className="icon-btn"
-            style={{ marginBottom: 6, flexShrink: 0 }}
-            title="上传文件或图片作为上下文附件（也支持拖拽或 Cmd+V 粘贴截图）"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={uploadingAtt}
-          >
-            <Paperclip size={15} />
-          </button>
-          <button
-            type="submit"
-            className="btn btn-ink group-send-btn"
-            disabled={sending || uploadingAtt || (!hasContent && attachments.length === 0)}
-          >
-            {sending ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
-            <span>{sending ? '回复中' : '发送'}</span>
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4, flexShrink: 0 }}>
+            <PermissionModePicker
+              value={permissionMode}
+              onChange={onPermissionModeChange}
+              disabled={sending}
+              align="right"
+            />
+            <button
+              type="button"
+              className="icon-btn"
+              title="上传文件或图片作为上下文附件（也支持拖拽或 Cmd+V 粘贴截图）"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploadingAtt}
+            >
+              <Paperclip size={15} />
+            </button>
+            <button
+              type="submit"
+              className="btn btn-ink group-send-btn"
+              disabled={sending || uploadingAtt || (!hasContent && attachments.length === 0)}
+            >
+              {sending ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
+              <span>{sending ? '回复中' : '发送'}</span>
+            </button>
+          </div>
         </div>
       </div>
     </form>

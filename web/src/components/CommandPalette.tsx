@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
   BookOpen,
   Bot,
   Clock,
@@ -120,6 +121,7 @@ export function CommandPalette({
       { id: 'nav-projects', group: '工作台导航', title: '我的项目', keywords: 'projects repo 项目', icon: <FolderGit2 size={14} />, run: () => onNavigate('projects') },
       { id: 'nav-chat', group: '工作台导航', title: 'Agent 对话', keywords: 'chat agent 对话', icon: <MessageSquare size={14} />, run: () => onNavigate('chat') },
       { id: 'nav-automations', group: '工作台导航', title: '定时任务', keywords: 'cron schedule autopilot automation 定时 自动化', icon: <Clock size={14} />, run: () => onNavigate('automations') },
+      { id: 'nav-usage', group: '工作台导航', title: '用量监控', subtitle: 'Token 消耗、成本估算、调用耗时与 MCP 健康度', keywords: 'usage token monitor analytics cost metrics 用量 监控 消耗 统计', icon: <BarChart3 size={14} />, run: () => onNavigate('usage') },
       { id: 'nav-bots', group: '工作台导航', title: '我的 BOTS', keywords: 'bots agents cli acp 机器人', icon: <Bot size={14} />, run: () => onNavigate('bots') },
       { id: 'nav-pipelines', group: '工作台导航', title: '流程模版', keywords: 'pipelines workflow templates 流程 模板', icon: <Workflow size={14} />, run: () => onNavigate('pipelines') },
       { id: 'nav-mcp', group: '工作台导航', title: 'MCP 中心', keywords: 'mcp servers tools http 中心', icon: <Plug size={14} />, run: () => onNavigate('mcp') },
@@ -156,8 +158,8 @@ export function CommandPalette({
         id: `chat-${cs.uid}`,
         group: 'Agent 对话记录',
         title: cs.title || '未命名对话',
-        subtitle: `${cs.botName} · ${cs.messageCount} 条消息`,
-        keywords: `${cs.title} ${cs.botName}`,
+        subtitle: cs.summary ? `${cs.summary} · ${cs.botName}` : `${cs.botName} · ${cs.messageCount} 条消息`,
+        keywords: `${cs.title} ${cs.summary || ''} ${cs.botName}`,
         icon: <MessageSquare size={14} color="var(--cyan)" />,
         run: () => onOpenChatSession(cs.uid),
       });

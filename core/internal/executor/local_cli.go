@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -61,6 +62,7 @@ func (e *LocalCLIExecutor) Execute(ctx context.Context, req ExecutionRequest, em
 	})
 
 	cmd := exec.CommandContext(ctx, resolvedBin, args...)
+	configureCancelableProcess(cmd)
 	if strings.TrimSpace(req.WorkDir) != "" {
 		cmd.Dir = req.WorkDir
 	}
@@ -90,6 +92,13 @@ func (e *LocalCLIExecutor) Execute(ctx context.Context, req ExecutionRequest, em
 	}
 
 	claudeParser := newClaudeStreamParser()
+	if provider == "codex" {
+		if cfgModel := strings.TrimSpace(req.Model); cfgModel != "" {
+			safeEmit(StreamEvent{Type: "model", Content: cfgModel, Meta: map[string]any{"provider": "codex"}})
+		} else if detected := DetectCodexConfigModel(); detected != "" {
+			safeEmit(StreamEvent{Type: "model", Content: detected, Meta: map[string]any{"provider": "codex"}})
+		}
+	}
 
 	wg.Add(2)
 	go func() {
@@ -152,6 +161,8 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 		fullPrompt = req.SystemPrompt + "\n\n" + promptWithAtt
 	}
 
+	permMode := NormalizePermissionMode(string(req.PermissionMode), req.ReadOnly)
+
 	switch provider {
 	case "claude":
 		args := []string{"-p", promptWithAtt, "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
@@ -161,11 +172,13 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 		if strings.TrimSpace(req.SystemPrompt) != "" {
 			args = append(args, "--append-system-prompt", strings.TrimSpace(req.SystemPrompt))
 		}
-		if req.ReadOnly {
+		switch permMode {
+		case PermissionReview:
 			args = append(args, "--permission-mode", "plan")
-		} else {
-			// Non-interactive `-p` mode cannot show terminal approval prompts; allow Bash/git/Edit/MCP
-			// execution cleanly in writable stages and direct @Bot group commands.
+		case PermissionTurbo:
+			args = append(args, "--dangerously-skip-permissions")
+		default:
+			// Auto mode: allow workspace edits/bash/MCP cleanly without blocking non-interactive `-p` mode.
 			args = append(args, "--permission-mode", "bypassPermissions")
 		}
 		if strings.TrimSpace(req.Model) != "" {
@@ -179,8 +192,13 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 		}
 		return bin, args
 	case "codex":
-		if resumeID := strings.TrimSpace(req.ResumeSessionID); resumeID != "" {
+		if resumeID := strings.TrimSpace(req.ResumeSessionID); resumeID != "" && permMode != PermissionReview {
 			args := []string{"exec", "resume", "--json"}
+			if permMode == PermissionTurbo {
+				args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+			} else {
+				args = append(args, "--trust")
+			}
 			if !isGitDir(req.WorkDir) {
 				args = append(args, "--skip-git-repo-check")
 			}
@@ -188,10 +206,14 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 			return bin, args
 		}
 		args := []string{"exec", "--json"}
-		if req.ReadOnly {
+		switch permMode {
+		case PermissionReview:
 			args = append(args, "-s", "read-only")
-		} else if strings.TrimSpace(req.WorkDir) != "" {
-			args = append(args, "-s", "workspace-write")
+		case PermissionTurbo:
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+		default:
+			// Auto mode: always grant workspace-write + trust even if no explicit project directory was bound.
+			args = append(args, "-s", "workspace-write", "--trust")
 		}
 		if !isGitDir(req.WorkDir) {
 			args = append(args, "--skip-git-repo-check")
@@ -295,6 +317,7 @@ type claudeStreamParser struct {
 	streamedThinkingIDs map[string]bool
 	seenToolIDs         map[string]bool
 	emittedSessionID    bool
+	emittedModel        string
 }
 
 func newClaudeStreamParser() *claudeStreamParser {
@@ -311,21 +334,40 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 		return false
 	}
 	var envelope struct {
-		Type         string          `json:"type"`
-		Subtype      string          `json:"subtype"`
-		SessionID    string          `json:"session_id"`
-		Result       string          `json:"result"`
-		ToolName     string          `json:"tool_name"`
-		APIMessageID string          `json:"api_message_id"`
-		Message      json.RawMessage `json:"message"`
-		Event        json.RawMessage `json:"event"`
+		Type         string                     `json:"type"`
+		Subtype      string                     `json:"subtype"`
+		SessionID    string                     `json:"session_id"`
+		Model        string                     `json:"model"`
+		Result       string                     `json:"result"`
+		ToolName     string                     `json:"tool_name"`
+		APIMessageID string                     `json:"api_message_id"`
+		Message      json.RawMessage            `json:"message"`
+		Event        json.RawMessage            `json:"event"`
+		ModelUsage   map[string]json.RawMessage `json:"modelUsage"`
 		Usage        *struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens              int `json:"input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal([]byte(trimmed), &envelope); err != nil || envelope.Type == "" {
 		return false
+	}
+	emitModel := func(m string) {
+		m = strings.TrimSpace(m)
+		if m == "" || m == p.emittedModel {
+			return
+		}
+		p.emittedModel = m
+		emit(StreamEvent{
+			Type:    "model",
+			Content: m,
+			Meta:    map[string]any{"provider": "claude"},
+		})
+	}
+	if envelope.Model != "" {
+		emitModel(envelope.Model)
 	}
 	if !p.emittedSessionID && strings.TrimSpace(envelope.SessionID) != "" {
 		p.emittedSessionID = true
@@ -394,6 +436,7 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 	case "assistant":
 		var msg struct {
 			ID      string `json:"id"`
+			Model   string `json:"model"`
 			Content []struct {
 				Type     string         `json:"type"`
 				ID       string         `json:"id"`
@@ -403,11 +446,16 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 				Input    map[string]any `json:"input"`
 			} `json:"content"`
 			Usage *struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
+				InputTokens              int `json:"input_tokens"`
+				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+				OutputTokens             int `json:"output_tokens"`
 			} `json:"usage"`
 		}
 		if len(envelope.Message) > 0 && json.Unmarshal(envelope.Message, &msg) == nil {
+			if msg.Model != "" {
+				emitModel(msg.Model)
+			}
 			alreadyStreamed := msg.ID != "" && p.streamedMsgIDs[msg.ID]
 			alreadyStreamedThinking := msg.ID != "" && p.streamedThinkingIDs[msg.ID]
 			for _, block := range msg.Content {
@@ -438,14 +486,17 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 					}
 				}
 			}
-			if msg.Usage != nil && (msg.Usage.InputTokens > 0 || msg.Usage.OutputTokens > 0) {
-				emit(StreamEvent{
-					Type: "usage",
-					Meta: map[string]any{
-						"promptTokens":     msg.Usage.InputTokens,
-						"completionTokens": msg.Usage.OutputTokens,
-					},
-				})
+			if msg.Usage != nil {
+				totalIn := msg.Usage.InputTokens + msg.Usage.CacheCreationInputTokens + msg.Usage.CacheReadInputTokens
+				if totalIn > 0 || msg.Usage.OutputTokens > 0 {
+					emit(StreamEvent{
+						Type: "usage",
+						Meta: map[string]any{
+							"promptTokens":     totalIn,
+							"completionTokens": msg.Usage.OutputTokens,
+						},
+					})
+				}
 			}
 		}
 		return true
@@ -483,14 +534,21 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 		return true
 
 	case "result":
+		for modelKey := range envelope.ModelUsage {
+			emitModel(modelKey)
+			break
+		}
 		if envelope.Usage != nil {
-			emit(StreamEvent{
-				Type: "usage",
-				Meta: map[string]any{
-					"promptTokens":     envelope.Usage.InputTokens,
-					"completionTokens": envelope.Usage.OutputTokens,
-				},
-			})
+			totalIn := envelope.Usage.InputTokens + envelope.Usage.CacheCreationInputTokens + envelope.Usage.CacheReadInputTokens
+			if totalIn > 0 || envelope.Usage.OutputTokens > 0 {
+				emit(StreamEvent{
+					Type: "usage",
+					Meta: map[string]any{
+						"promptTokens":     totalIn,
+						"completionTokens": envelope.Usage.OutputTokens,
+					},
+				})
+			}
 		}
 		return true
 
@@ -498,6 +556,14 @@ func (p *claudeStreamParser) parseLine(line string, emit func(StreamEvent)) bool
 		if envelope.Subtype == "permission_denied" {
 			var reason string
 			_ = json.Unmarshal(envelope.Message, &reason)
+			emit(StreamEvent{
+				Type:    "permission_denied",
+				Content: fallbackStr(strings.TrimSpace(reason), "操作被权限策略拦截"),
+				Meta: map[string]any{
+					"toolName": envelope.ToolName,
+					"reason":   reason,
+				},
+			})
 			emit(StreamEvent{
 				Type:    "thinking",
 				Content: fmt.Sprintf("[权限提示 %s] %s", envelope.ToolName, reason),
@@ -526,6 +592,7 @@ func parseCodexStreamLine(line string, emit func(StreamEvent)) bool {
 	var ev struct {
 		Type     string `json:"type"`
 		ThreadID string `json:"thread_id"`
+		Model    string `json:"model"`
 		Item     *struct {
 			ID               string `json:"id"`
 			Type             string `json:"type"`
@@ -550,6 +617,13 @@ func parseCodexStreamLine(line string, emit func(StreamEvent)) bool {
 	}
 	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil || ev.Type == "" {
 		return false
+	}
+	if strings.TrimSpace(ev.Model) != "" {
+		emit(StreamEvent{
+			Type:    "model",
+			Content: strings.TrimSpace(ev.Model),
+			Meta:    map[string]any{"provider": "codex"},
+		})
 	}
 
 	switch ev.Type {
@@ -805,4 +879,43 @@ func appendAttachmentsToPrompt(prompt string, attachments []AttachmentRef) strin
 		b.WriteString(fmt.Sprintf("- [%s] %s (%s): `%s`\n", kind, att.Name, fallbackStr(att.Mime, "application/octet-stream"), att.Path))
 	}
 	return b.String()
+}
+
+// DetectCodexConfigModel reads the top-level `model = "..."` setting from ~/.codex/config.toml
+// when the user didn't explicitly override a model on the Bot, so analytics reflect the real model
+// (e.g. gpt-5.3-codex / o4-mini) instead of mislabeling "codex" as a model.
+func DetectCodexConfigModel() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		// Stop at first [section] so we only read top-level default model.
+		if strings.HasPrefix(t, "[") {
+			break
+		}
+		if strings.HasPrefix(t, "model") {
+			parts := strings.SplitN(t, "=", 2)
+			if len(parts) != 2 || strings.TrimSpace(parts[0]) != "model" {
+				continue
+			}
+			val := strings.TrimSpace(parts[1])
+			if idx := strings.Index(val, "#"); idx >= 0 {
+				val = strings.TrimSpace(val[:idx])
+			}
+			val = strings.Trim(val, "\"'")
+			if val != "" {
+				return val
+			}
+		}
+	}
+	return ""
 }

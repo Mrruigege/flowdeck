@@ -1,13 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Bot, FolderGit2, GitBranch, Play, ShieldCheck, Sparkles, Workflow, X } from 'lucide-react';
+import { ArrowRight, Bot, FolderGit2, GitBranch, Play, ShieldCheck, Sparkles, UserCheck, Users, Workflow, X } from 'lucide-react';
 import { fetchAPI } from '../api';
-import type { BotAgent, Project, Requirement, WorkflowRun, WorkflowTemplate } from '../types';
+import type { AuthUser, BotAgent, Project, Requirement, WorkflowRun, WorkflowTemplate } from '../types';
 import { parseTemplateGraph, resolveBotForNode } from '../utils/workflow';
 
 interface LaunchGroupModalProps {
   open: boolean;
   activeScope?: 'PERSONAL' | 'TEAM';
   defaultProjectUid?: string;
+  teamUsers?: AuthUser[];
+  currentUser?: AuthUser | null;
   projects: Project[];
   templates: WorkflowTemplate[];
   bots: BotAgent[];
@@ -19,6 +21,8 @@ export function LaunchGroupModal({
   open,
   activeScope = 'PERSONAL',
   defaultProjectUid,
+  teamUsers = [],
+  currentUser = null,
   projects,
   templates,
   bots,
@@ -30,15 +34,30 @@ export function LaunchGroupModal({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState<'HIGH' | 'MEDIUM' | 'LOW'>('MEDIUM');
+  const [assigneeUid, setAssigneeUid] = useState(currentUser?.uid || '');
+  const [reviewerUid, setReviewerUid] = useState('');
   const [submitting, setSubmitting] = useState<'run' | 'draft' | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  const activeTeamUsers = useMemo(
+    () => teamUsers.filter((u) => u.active !== false),
+    [teamUsers],
+  );
+  const isTeam = activeScope === 'TEAM';
 
   useEffect(() => {
     if (!open) return;
     setErr(null);
     setProjectUid(defaultProjectUid || projects[0]?.uid || '');
     setTemplateUid((prev) => (prev && templates.some((t) => t.uid === prev) ? prev : templates[0]?.uid || ''));
-  }, [open, defaultProjectUid, projects, templates]);
+    if (isTeam) {
+      setAssigneeUid((prev) => {
+        if (prev && activeTeamUsers.some((u) => u.uid === prev)) return prev;
+        return currentUser?.uid || activeTeamUsers[0]?.uid || '';
+      });
+      setReviewerUid('');
+    }
+  }, [open, defaultProjectUid, projects, templates, isTeam, currentUser, activeTeamUsers]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.uid === projectUid) || null,
@@ -71,6 +90,10 @@ export function LaunchGroupModal({
       setErr('请填写需求标题或需求描述');
       return;
     }
+    if (isTeam && activeTeamUsers.length > 0 && !assigneeUid) {
+      setErr('团队空间需求必须指定一位负责人');
+      return;
+    }
     if (submitting) return;
     setSubmitting(autoStart ? 'run' : 'draft');
     setErr(null);
@@ -85,6 +108,8 @@ export function LaunchGroupModal({
             title: title.trim(),
             description: description.trim(),
             priority,
+            assigneeUid: isTeam ? assigneeUid : undefined,
+            reviewerUid: isTeam && reviewerUid ? reviewerUid : undefined,
             repoPath: primaryRepoPath,
             templateUid: selectedTemplate?.uid || '',
             autoStart,
@@ -149,6 +174,53 @@ export function LaunchGroupModal({
               </select>
             </label>
           </div>
+
+          {isTeam && (
+            <div className="field-row">
+              <label className="field">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <UserCheck size={12} /> 需求负责人 <em style={{ color: 'var(--red)', fontStyle: 'normal' }}>*</em>
+                </span>
+                <select
+                  className="select"
+                  value={assigneeUid}
+                  onChange={(e) => setAssigneeUid(e.target.value)}
+                  required={activeTeamUsers.length > 0}
+                >
+                  {activeTeamUsers.length === 0 ? (
+                    <option value={currentUser?.uid || ''}>
+                      {currentUser ? `${currentUser.displayName || currentUser.username} (我)` : '当前用户'}
+                    </option>
+                  ) : (
+                    activeTeamUsers.map((u) => (
+                      <option key={u.uid} value={u.uid}>
+                        {u.displayName || u.username} (@{u.username})
+                        {currentUser?.uid === u.uid ? ' · 我' : ''}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </label>
+
+              <label className="field">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Users size={12} /> 卡点审批人（可选）
+                </span>
+                <select
+                  className="select"
+                  value={reviewerUid}
+                  onChange={(e) => setReviewerUid(e.target.value)}
+                >
+                  <option value="">不单独指定（负责人/维护者可审）</option>
+                  {activeTeamUsers.map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      {u.displayName || u.username} (@{u.username})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
 
           {primaryRepoPath && (
             <div className="launch-repo-badge">

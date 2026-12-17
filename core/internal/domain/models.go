@@ -82,7 +82,12 @@ type Requirement struct {
 	Priority      string    `gorm:"size:16;default:MEDIUM;not null" json:"priority"`
 	SourceType    string    `gorm:"size:32;default:MANUAL;not null" json:"sourceType"` // MANUAL | CLI | GITHUB_ISSUE | JIRA | WEBHOOK | PROMOTED
 	SourceRef     string    `gorm:"size:255" json:"sourceRef,omitempty"`
+	AssigneeUID   string    `gorm:"size:64;index" json:"assigneeUid,omitempty"`
 	Assignee      string    `gorm:"size:128" json:"assignee,omitempty"`
+	CreatorUID    string    `gorm:"size:64;index" json:"creatorUid,omitempty"`
+	CreatorName   string    `gorm:"size:128" json:"creatorName,omitempty"`
+	ReviewerUID   string    `gorm:"size:64;index" json:"reviewerUid,omitempty"`
+	ReviewerName  string    `gorm:"size:128" json:"reviewerName,omitempty"`
 	RepoPath      string    `gorm:"size:512" json:"repoPath,omitempty"`
 	ExecutionMode string    `gorm:"size:32;default:HYBRID;not null" json:"executionMode"` // LOCAL | REMOTE | HYBRID
 	OriginUID     string    `gorm:"size:64;index" json:"originUid,omitempty"`            // Set when promoted from Personal -> Team
@@ -353,6 +358,8 @@ type Project struct {
 	BaseBranch    string              `gorm:"size:128;default:main;not null" json:"baseBranch"`
 	BranchPrefix  string              `gorm:"size:64;default:flowdeck/;not null" json:"branchPrefix"`
 	MergeStrategy string              `gorm:"size:32;default:CREATE_MR;not null" json:"mergeStrategy"`
+	OwnerUID      string              `gorm:"size:64;index" json:"ownerUid,omitempty"`
+	OwnerName     string              `gorm:"size:128" json:"ownerName,omitempty"`
 	ProjectRules  string              `gorm:"type:text" json:"projectRules,omitempty"`
 	Repositories  []ProjectRepository `gorm:"-" json:"repositories,omitempty"`
 	CreatedAt     time.Time           `json:"createdAt"`
@@ -422,6 +429,8 @@ type ChatSession struct {
 	BotName       string     `gorm:"size:128" json:"botName"`
 	ProjectUID            string     `gorm:"size:64;index" json:"projectUid,omitempty"`
 	Title                 string     `gorm:"size:200;default:新对话;not null" json:"title"`
+	Summary               string     `gorm:"size:320" json:"summary,omitempty"`
+	ContextStartMsgID     uint64     `gorm:"default:0;not null" json:"contextStartMsgId,omitempty"`
 	NativeSessionID       string     `gorm:"size:128" json:"nativeSessionId,omitempty"`
 	NativeSessionProvider string     `gorm:"size:64" json:"nativeSessionProvider,omitempty"`
 	NativeSessionWorkDir  string     `gorm:"size:512" json:"nativeSessionWorkDir,omitempty"`
@@ -436,7 +445,10 @@ type ChatMessage struct {
 	ID               uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
 	UID              string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
 	SessionUID       string    `gorm:"size:64;not null;index" json:"sessionUid"`
-	Role             string    `gorm:"size:16;not null" json:"role"` // user | assistant
+	Role             string    `gorm:"size:16;not null" json:"role"` // user | assistant | system
+	BotUID           string    `gorm:"size:64;index" json:"botUid,omitempty"`
+	BotName          string    `gorm:"size:128" json:"botName,omitempty"`
+	RoleKey          string    `gorm:"size:64" json:"roleKey,omitempty"`
 	Content          string    `gorm:"type:text;not null" json:"content"`
 	ToolEventsJSON   string    `gorm:"type:text" json:"toolEventsJson,omitempty"`
 	ElapsedMs        int64     `gorm:"default:0;not null" json:"elapsedMs"`

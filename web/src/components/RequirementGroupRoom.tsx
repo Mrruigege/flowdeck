@@ -21,6 +21,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  UserCheck,
   Workflow,
   X,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ import { fetchAPI, fetchLocalAPI, mentionStreamURL, runStreamURL } from '../api'
 import type {
   Artifact,
   AttachmentRef,
+  AuthUser,
   BotAgent,
   GitCommitDraft,
   GitCommitPushResult,
@@ -56,10 +58,16 @@ import {
   upsertToolStep,
   type AgentArtifactAttachment,
   type AgentCardStatus,
+  type LivePermissionPrompt,
 } from './AgentStreamCard';
 import { AttachmentStrip } from './AttachmentStrip';
 import { DiffViewer } from './DiffViewer';
 import { MentionComposer } from './MentionComposer';
+import {
+  loadSavedPermissionMode,
+  savePermissionMode,
+  type PermissionMode,
+} from './PermissionModePicker';
 import { XTermPane } from './XTermPane';
 
 interface LiveCardState {
@@ -73,11 +81,14 @@ interface LiveCardState {
   toolSteps: ToolStep[];
   promptTokens?: number;
   completionTokens?: number;
+  pendingPermission?: LivePermissionPrompt | null;
 }
 
 interface RequirementGroupRoomProps {
   theme: 'dark' | 'light';
   coreMode: string;
+  teamUsers?: AuthUser[];
+  currentUser?: AuthUser | null;
   requirement: Requirement;
   project: Project | null;
   runs: WorkflowRun[];
@@ -130,6 +141,8 @@ function statusMeta(status?: string): { label: string; cls: string } {
 export function RequirementGroupRoom({
   theme,
   coreMode,
+  teamUsers = [],
+  currentUser = null,
   requirement,
   project,
   runs,
@@ -137,15 +150,23 @@ export function RequirementGroupRoom({
   bots,
   onRefreshGlobal,
 }: RequirementGroupRoomProps) {
+  const isTeam = coreMode === 'server';
+  const [updatingOwner, setUpdatingOwner] = useState(false);
+  const activeTeamUsers = useMemo(
+    () => teamUsers.filter((u) => u.active !== false),
+    [teamUsers],
+  );
   const [messages, setMessages] = useState<RequirementMessage[]>([]);
   const [runDetail, setRunDetail] = useState<RunDetail | null>(null);
   // Default CLOSED so the chat room is spacious and clean on open!
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null);
   const [drawerWide, setDrawerWide] = useState(false);
   const [expandedStageUid, setExpandedStageUid] = useState<string | null>(null);
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(() => loadSavedPermissionMode());
 
   // Sending state
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const sendingRef = useRef(false);
 
   // Gate actions & Apply-to-Repo
@@ -316,8 +337,10 @@ export function RequirementGroupRoom({
           }
           sendingRef.current = false;
           setSending(false);
+          setStopping(false);
           if (refresh) {
             void loadRoomDataRef.current();
+            onRefreshGlobalRef.current();
           }
           resolve();
         };
@@ -410,6 +433,29 @@ export function RequirementGroupRoom({
                 }
               : prev,
           );
+        });
+
+        es.addEventListener('permission_request', (raw) => {
+          const data = parsePayload(raw as MessageEvent);
+          if (!data?.id) return;
+          setLiveMentionCard((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pendingPermission: {
+                    id: String(data.id),
+                    toolName: String(data.toolName || 'tool'),
+                    toolKind: typeof data.toolKind === 'string' ? data.toolKind : undefined,
+                    title: String(data.title || data.toolName || '写操作授权'),
+                    summary: typeof data.summary === 'string' ? data.summary : undefined,
+                  },
+                }
+              : prev,
+          );
+        });
+
+        es.addEventListener('permission_resolved', () => {
+          setLiveMentionCard((prev) => (prev ? { ...prev, pendingPermission: null } : prev));
         });
 
         es.addEventListener('done', (raw) => {
@@ -937,7 +983,39 @@ export function RequirementGroupRoom({
     };
   }, [graphNodes, liveRun?.status, liveRun?.currentNodeKey]);
 
-  const handleSend = async (payload: { text: string; mentionBotUid: string; attachments?: AttachmentRef[] }) => {
+  const handleStopMention = async () => {
+    if (stopping) return;
+    setStopping(true);
+    try {
+      await fetchAPI(`/api/v1/requirements/${requirement.uid}/mentions/stop`, {
+        method: 'POST',
+        body: '{}',
+      });
+    } catch {
+      setStopping(false);
+    }
+  };
+
+  const handleDecidePermission = async (id: string, decision: 'allow_once' | 'allow_always' | 'deny') => {
+    try {
+      await fetchAPI(`/api/v1/permissions/${id}/decide`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      setLiveMentionCard((prev) => (prev ? { ...prev, pendingPermission: null } : prev));
+      if (decision === 'allow_always') {
+        savePermissionMode('turbo');
+        setPermissionMode('turbo');
+      }
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '提交权限授权失败');
+    }
+  };
+
+  const handleSend = async (
+    payload: { text: string; mentionBotUid: string; attachments?: AttachmentRef[] },
+    overrideMode?: PermissionMode,
+  ) => {
     const text = payload.text.trim();
     const atts = payload.attachments || [];
     if ((!text && atts.length === 0) || sendingRef.current) return;
@@ -945,6 +1023,7 @@ export function RequirementGroupRoom({
     setSending(true);
     setErr(null);
 
+    const effectiveMode = overrideMode || permissionMode;
     const effectiveMentionBotUid = payload.mentionBotUid || '';
     const optimisticBot =
       (effectiveMentionBotUid
@@ -979,6 +1058,7 @@ export function RequirementGroupRoom({
           content: text || '请查看并分析附加的文件/图片。',
           mentionBotUid: effectiveMentionBotUid,
           attachments: atts,
+          permissionMode: effectiveMode,
           dryRun: false,
         }),
       });
@@ -1007,6 +1087,26 @@ export function RequirementGroupRoom({
       sendingRef.current = false;
       setSending(false);
     }
+  };
+
+  const handleAuthorizeGroupContinue = async (
+    botUid: string,
+    botName: string,
+    targetMode: PermissionMode,
+    persistMode: boolean,
+  ) => {
+    if (sendingRef.current) return;
+    if (persistMode) {
+      savePermissionMode(targetMode);
+      setPermissionMode(targetMode);
+    }
+    const body =
+      targetMode === 'turbo'
+        ? persistMode
+          ? `@${botName} 已切换为全权 (Turbo) 模式，请立即继续完成刚才受限的写入或命令操作。`
+          : `@${botName} 已仅允许本次操作临时放行，请立即继续完成刚才受限的写入或命令操作。`
+        : `@${botName} 已允许本次写入，请立即按上述方案执行修改并落盘。`;
+    await handleSend({ text: body, mentionBotUid: botUid }, targetMode);
   };
 
   const handleGateDecision = async (decision: 'APPROVE' | 'REJECT', overrideComment?: string) => {
@@ -1134,6 +1234,25 @@ export function RequirementGroupRoom({
     }
   };
 
+  const handleUpdateOwnership = async (patch: { assigneeUid?: string; reviewerUid?: string }) => {
+    if (updatingOwner) return;
+    setUpdatingOwner(true);
+    setErr(null);
+    try {
+      await fetchAPI(`/api/v1/requirements/${requirement.uid}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      flash(patch.assigneeUid !== undefined ? '已更新需求负责人' : '已更新卡点审批人');
+      await loadRoomData();
+      onRefreshGlobal();
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '更新成员归属失败');
+    } finally {
+      setUpdatingOwner(false);
+    }
+  };
+
   const stMeta = statusMeta(liveRun?.status || requirement.status);
 
   return (
@@ -1145,6 +1264,44 @@ export function RequirementGroupRoom({
           <div className="group-room-head-left">
             <h2 className="group-room-title" title={requirement.title}>{requirement.title}</h2>
             <span className={`pill ${stMeta.cls}`}>{stMeta.label}</span>
+            {isTeam && (
+              <div className="room-owner-group">
+                <label className={`room-owner-select ${!requirement.assigneeUid && !requirement.assignee ? 'is-missing' : ''}`} title="需求负责人（点击可转派）">
+                  <UserCheck size={11} />
+                  <select
+                    value={requirement.assigneeUid || ''}
+                    disabled={updatingOwner || activeTeamUsers.length === 0}
+                    onChange={(e) => handleUpdateOwnership({ assigneeUid: e.target.value })}
+                  >
+                    {!requirement.assigneeUid && (
+                      <option value="">{requirement.assignee || '未指派负责人'}</option>
+                    )}
+                    {activeTeamUsers.map((u) => (
+                      <option key={u.uid} value={u.uid}>
+                        {u.displayName || u.username}{currentUser?.uid === u.uid ? ' (我)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {activeTeamUsers.length > 0 && (
+                  <label className="room-owner-select is-reviewer" title="卡点审批人（可选）">
+                    <ShieldCheck size={11} />
+                    <select
+                      value={requirement.reviewerUid || ''}
+                      disabled={updatingOwner}
+                      onChange={(e) => handleUpdateOwnership({ reviewerUid: e.target.value })}
+                    >
+                      <option value="">审批：默认</option>
+                      {activeTeamUsers.map((u) => (
+                        <option key={u.uid} value={u.uid}>
+                          审批：{u.displayName || u.username}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+            )}
             {progressBadge && (
               <button
                 type="button"
@@ -1538,6 +1695,15 @@ export function RequirementGroupRoom({
                     }
                   : undefined;
 
+              const isLatestMsg = m.uid === messages[messages.length - 1]?.uid && !sending && !liveMentionCard && Boolean(m.botUid);
+              const escalationHint = isLatestMsg
+                ? meta.permissionMode === 'review'
+                  ? 'review_plan'
+                  : meta.permissionBlocked
+                    ? 'blocked_need_turbo'
+                    : null
+                : null;
+
               return (
                 <div key={m.uid} className="gmsg-row is-agent">
                   <AgentStreamCard
@@ -1545,7 +1711,7 @@ export function RequirementGroupRoom({
                     botAvatar={(m.botUid ? botAvatarByIdentity.byUid.get(m.botUid) : undefined) || botAvatarByIdentity.byName.get(m.senderName)}
                     roleKey={m.roleKey}
                     stageName={meta.stageName}
-                    status={meta.status === 'FAILED' ? 'error' : 'done'}
+                    status={meta.status === 'FAILED' ? 'error' : meta.status === 'CANCELLED' ? 'cancelled' : 'done'}
                     content={m.content}
                     thinking={thinkingText}
                     toolSteps={toolSteps}
@@ -1564,6 +1730,12 @@ export function RequirementGroupRoom({
                     onRevealArtifact={
                       coreMode !== 'server' && artifactAttachment?.uid
                         ? () => handleRevealArtifact(artifactAttachment.uid!)
+                        : undefined
+                    }
+                    escalationHint={escalationHint}
+                    onAuthorizeContinue={
+                      escalationHint && m.botUid
+                        ? (mode, persist) => void handleAuthorizeGroupContinue(m.botUid!, m.senderName, mode, persist)
                         : undefined
                     }
                   />
@@ -1603,6 +1775,10 @@ export function RequirementGroupRoom({
                 toolSteps={liveMentionCard.toolSteps}
                 promptTokens={liveMentionCard.promptTokens}
                 completionTokens={liveMentionCard.completionTokens}
+                pendingPermission={liveMentionCard.pendingPermission}
+                onDecidePermission={(id, dec) => void handleDecidePermission(id, dec)}
+                onStop={() => void handleStopMention()}
+                stopping={stopping}
               />
             </div>
           )}
@@ -1614,6 +1790,8 @@ export function RequirementGroupRoom({
           sending={sending}
           resetKey={requirement.uid}
           prefill={composerPrefill}
+          permissionMode={permissionMode}
+          onPermissionModeChange={setPermissionMode}
           onSend={handleSend}
         />
       </div>

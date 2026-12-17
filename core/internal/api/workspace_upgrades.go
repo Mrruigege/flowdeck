@@ -132,6 +132,33 @@ func (s *Server) handleResetChatNativeSession(w http.ResponseWriter, r *http.Req
 	writeOK(w, sess)
 }
 
+// POST /api/v1/permissions/{id}/decide — resolves a live interactive tool permission prompt (allow_once | allow_always | deny).
+func (s *Server) handleDecidePermission(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var in struct {
+		Decision string `json:"decision"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	dec := executor.DecisionDeny
+	switch strings.ToLower(strings.TrimSpace(in.Decision)) {
+	case "allow_once", "allow", "approve":
+		dec = executor.DecisionAllowOnce
+	case "allow_always", "turbo":
+		dec = executor.DecisionAllowAlways
+	default:
+		dec = executor.DecisionDeny
+	}
+	ok := executor.GlobalPermissionBroker().Decide(id, dec)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "permission request not found or already resolved")
+		return
+	}
+	writeOK(w, map[string]any{"id": id, "decision": string(dec)})
+}
+
 // GET /api/v1/chat/sessions/{uid}/terminal/ws — interactive PTY terminal bound to a ChatSession's project directory,
 // optionally resuming the exact native Claude/Codex session when ?takeover=1 is passed.
 func (s *Server) handleChatTerminalWS(w http.ResponseWriter, r *http.Request) {

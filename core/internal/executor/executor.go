@@ -31,12 +31,14 @@ type ExecutionRequest struct {
 	BaseURL         string
 	APIKeyEnv       string
 	MCPConfigPath   string
-	ResumeSessionID string
-	Attachments     []AttachmentRef
-	ReadOnly        bool
-	DryRun          bool
-	Attempt         int
-	Env             map[string]string
+	ResumeSessionID     string
+	Attachments         []AttachmentRef
+	ReadOnly            bool
+	PermissionMode      PermissionMode
+	InteractiveApproval bool
+	DryRun              bool
+	Attempt             int
+	Env                 map[string]string
 }
 
 type StreamEvent struct {

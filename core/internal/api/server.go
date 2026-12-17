@@ -108,8 +108,10 @@ func (s *Server) routes() {
 
 	// Authenticated user & RBAC management
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireRole(domain.RoleViewer, s.handleMe))
-	s.mux.HandleFunc("GET /api/v1/users", s.requireRole(domain.RoleMember, s.handleListUsers))
+	s.mux.HandleFunc("POST /api/v1/auth/tokens", s.requireRole(domain.RoleMember, s.handleIssueAuthToken))
+	s.mux.HandleFunc("GET /api/v1/users", s.requireRole(domain.RoleViewer, s.handleListUsers))
 	s.mux.HandleFunc("PATCH /api/v1/users/{uid}/role", s.requireRole(domain.RoleAdmin, s.handleUpdateUserRole))
+	s.mux.HandleFunc("PATCH /api/v1/users/{uid}/active", s.requireRole(domain.RoleAdmin, s.handleUpdateUserActive))
 
 	// Capabilities & Spaces
 	s.mux.HandleFunc("GET /api/v1/capabilities/local", s.requireRole(domain.RoleViewer, s.handleLocalCapabilities))
@@ -127,6 +129,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/messages/stream", s.requireRole(domain.RoleMember, s.handlePostRequirementMessageStream))
 	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/messages/async", s.requireRole(domain.RoleMember, s.handlePostRequirementMessageAsync))
 	s.mux.HandleFunc("GET /api/v1/requirements/{uid}/active-mention", s.requireRole(domain.RoleViewer, s.handleGetActiveMention))
+	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/mentions/stop", s.requireRole(domain.RoleMember, s.handleStopRequirementMention))
 	s.mux.HandleFunc("GET /api/v1/mentions/{streamId}/stream", s.requireRole(domain.RoleViewer, s.handleStreamMention))
 
 	// Bots, Templates, Memories, Artifacts
@@ -227,8 +230,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/chat/sessions/{uid}/messages", s.requireRole(domain.RoleMember, s.handleSendChatMessage))
 	s.mux.HandleFunc("POST /api/v1/chat/sessions/{uid}/messages/async", s.requireRole(domain.RoleMember, s.handleSendChatMessageAsync))
 	s.mux.HandleFunc("GET /api/v1/chat/sessions/{uid}/active-stream", s.requireRole(domain.RoleViewer, s.handleGetActiveChatStream))
+	s.mux.HandleFunc("POST /api/v1/chat/sessions/{uid}/stop", s.requireRole(domain.RoleMember, s.handleStopChatStream))
 	s.mux.HandleFunc("GET /api/v1/chat/streams/{streamId}/stream", s.requireRole(domain.RoleViewer, s.handleStreamChat))
 	s.mux.HandleFunc("POST /api/v1/chat/sessions/{uid}/reset-native", s.requireRole(domain.RoleMember, s.handleResetChatNativeSession))
+	s.mux.HandleFunc("POST /api/v1/chat/sessions/{uid}/switch-bot", s.requireRole(domain.RoleMember, s.handleSwitchChatSessionBot))
+	s.mux.HandleFunc("POST /api/v1/permissions/{id}/decide", s.requireRole(domain.RoleMember, s.handleDecidePermission))
 	s.mux.HandleFunc("GET /api/v1/chat/sessions/{uid}/terminal/ws", s.requireRole(domain.RoleMember, s.handleChatTerminalWS))
 
 	s.mux.HandleFunc("GET /api/v1/autopilots", s.requireRole(domain.RoleViewer, s.handleListAutopilots))
@@ -266,8 +272,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/local/import-from-team/bot", s.requireRole(domain.RoleMember, s.handleImportTeamBotToLocal))
 	s.mux.HandleFunc("POST /api/v1/local/import-from-team/skill", s.requireRole(domain.RoleMember, s.handleImportTeamSkillToLocal))
 	s.mux.HandleFunc("POST /api/v1/local/import-from-team/mcp", s.requireRole(domain.RoleMember, s.handleImportTeamMCPToLocal))
+	s.mux.HandleFunc("POST /api/v1/local/import-from-team/mcp-server", s.requireRole(domain.RoleMember, s.handleImportTeamMCPServerToLocal))
+	s.mux.HandleFunc("POST /api/v1/local/import-from-team/memory", s.requireRole(domain.RoleMember, s.handleImportTeamMemoryToLocal))
 
 	s.mux.HandleFunc("GET /api/v1/analytics/overview", s.requireRole(domain.RoleViewer, s.handleAnalyticsOverview))
+	s.mux.HandleFunc("GET /api/v1/analytics/calls", s.requireRole(domain.RoleViewer, s.handleAnalyticsCalls))
 }
 
 func (s *Server) requireRole(minRole domain.Role, next http.HandlerFunc) http.HandlerFunc {
@@ -381,6 +390,60 @@ func (s *Server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, user)
 }
 
+func (s *Server) handleUpdateUserActive(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var in struct {
+		Active bool `json:"active"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	cur := auth.UserFromContext(r.Context())
+	if cur != nil && cur.UID == uid && !in.Active {
+		writeErr(w, http.StatusBadRequest, "不能禁用当前正在登录的管理员账号")
+		return
+	}
+	var user domain.User
+	if err := s.db.Where("uid = ?", uid).First(&user).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if err := s.db.Model(&user).Update("active", in.Active).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	user.Active = in.Active
+	writeOK(w, user)
+}
+
+func (s *Server) handleIssueAuthToken(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	if user == nil {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var in struct {
+		Label   string `json:"label"`
+		TTLDays int    `json:"ttlDays"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	label := fallback(strings.TrimSpace(in.Label), "runner-token")
+	ttl := 90 * 24 * time.Hour
+	if in.TTLDays > 0 && in.TTLDays <= 365 {
+		ttl = time.Duration(in.TTLDays) * 24 * time.Hour
+	}
+	raw, err := s.authSvc.IssueToken(user.UID, label, ttl)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{
+		"token": raw,
+		"label": label,
+	})
+}
+
 func (s *Server) handleListRunners(w http.ResponseWriter, r *http.Request) {
 	var list []domain.RunnerNode
 	if err := s.db.Order("CASE WHEN status = 'ONLINE' THEN 0 WHEN status = 'BUSY' THEN 1 ELSE 2 END, last_heartbeat_at DESC").Find(&list).Error; err != nil {
@@ -469,7 +532,9 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		Priority      string `json:"priority"`
 		SourceType    string `json:"sourceType"`
 		SourceRef     string `json:"sourceRef"`
+		AssigneeUID   string `json:"assigneeUid"`
 		Assignee      string `json:"assignee"`
+		ReviewerUID   string `json:"reviewerUid"`
 		RepoPath      string `json:"repoPath"`
 		ExecutionMode string `json:"executionMode"`
 	}
@@ -508,12 +573,20 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	assignee := strings.TrimSpace(in.Assignee)
-	if assignee == "" {
-		if u := auth.UserFromContext(r.Context()); u != nil {
-			assignee = u.Username
-		}
+	var creatorUID, creatorName string
+	if u := auth.UserFromContext(r.Context()); u != nil {
+		creatorUID = u.UID
+		creatorName = fallback(strings.TrimSpace(u.DisplayName), u.Username)
 	}
+	assigneeUID, assignee := s.resolveUserLabel(in.AssigneeUID)
+	if assignee == "" {
+		assignee = strings.TrimSpace(in.Assignee)
+	}
+	if assigneeUID == "" && assignee == "" && creatorUID != "" {
+		assigneeUID = creatorUID
+		assignee = creatorName
+	}
+	reviewerUID, reviewerName := s.resolveUserLabel(in.ReviewerUID)
 
 	var total int64
 	s.db.Model(&domain.Requirement{}).Count(&total)
@@ -529,7 +602,12 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		Priority:      fallback(strings.ToUpper(strings.TrimSpace(in.Priority)), "MEDIUM"),
 		SourceType:    fallback(strings.ToUpper(strings.TrimSpace(in.SourceType)), "MANUAL"),
 		SourceRef:     strings.TrimSpace(in.SourceRef),
+		AssigneeUID:   assigneeUID,
 		Assignee:      assignee,
+		CreatorUID:    creatorUID,
+		CreatorName:   creatorName,
+		ReviewerUID:   reviewerUID,
+		ReviewerName:  reviewerName,
 		RepoPath:      strings.TrimSpace(in.RepoPath),
 		ExecutionMode: fallback(strings.ToUpper(strings.TrimSpace(in.ExecutionMode)), "HYBRID"),
 	}
@@ -538,6 +616,18 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeOK(w, req)
+}
+
+func (s *Server) resolveUserLabel(userUID string) (string, string) {
+	uid := strings.TrimSpace(userUID)
+	if uid == "" {
+		return "", ""
+	}
+	var u domain.User
+	if err := s.db.Where("uid = ?", uid).First(&u).Error; err == nil {
+		return u.UID, fallback(strings.TrimSpace(u.DisplayName), u.Username)
+	}
+	return uid, uid
 }
 
 func (s *Server) handleUpdateRequirement(w http.ResponseWriter, r *http.Request) {
@@ -552,7 +642,9 @@ func (s *Server) handleUpdateRequirement(w http.ResponseWriter, r *http.Request)
 		Description *string `json:"description"`
 		Priority    *string `json:"priority"`
 		RepoPath    *string `json:"repoPath"`
+		AssigneeUID *string `json:"assigneeUid"`
 		Assignee    *string `json:"assignee"`
+		ReviewerUID *string `json:"reviewerUid"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
@@ -571,8 +663,32 @@ func (s *Server) handleUpdateRequirement(w http.ResponseWriter, r *http.Request)
 	if in.RepoPath != nil {
 		updates["repo_path"] = strings.TrimSpace(*in.RepoPath)
 	}
-	if in.Assignee != nil {
+	var changeNotes []string
+	if in.AssigneeUID != nil {
+		aUID, aName := s.resolveUserLabel(*in.AssigneeUID)
+		if aUID != req.AssigneeUID {
+			updates["assignee_uid"] = aUID
+			updates["assignee"] = aName
+			if aName != "" {
+				changeNotes = append(changeNotes, fmt.Sprintf("负责人已变更为「%s」", aName))
+			} else {
+				changeNotes = append(changeNotes, "已清空负责人")
+			}
+		}
+	} else if in.Assignee != nil {
 		updates["assignee"] = strings.TrimSpace(*in.Assignee)
+	}
+	if in.ReviewerUID != nil {
+		rUID, rName := s.resolveUserLabel(*in.ReviewerUID)
+		if rUID != req.ReviewerUID {
+			updates["reviewer_uid"] = rUID
+			updates["reviewer_name"] = rName
+			if rName != "" {
+				changeNotes = append(changeNotes, fmt.Sprintf("审批人已指定为「%s」", rName))
+			} else {
+				changeNotes = append(changeNotes, "已清空指定审批人")
+			}
+		}
 	}
 	if len(updates) > 0 {
 		if err := s.db.Model(&req).Updates(updates).Error; err != nil {
@@ -580,6 +696,19 @@ func (s *Server) handleUpdateRequirement(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		_ = s.db.Where("uid = ?", uid).First(&req).Error
+		if len(changeNotes) > 0 {
+			actor := "系统"
+			if u := auth.UserFromContext(r.Context()); u != nil {
+				actor = fallback(u.DisplayName, u.Username)
+			}
+			_, _ = s.workflow.AppendGroupMessage(service.GroupMessageInput{
+				RequirementUID: req.UID,
+				MsgKind:        "system",
+				SenderType:     "system",
+				SenderName:     actor,
+				Content:        fmt.Sprintf("%s：%s", actor, strings.Join(changeNotes, " · ")),
+			})
+		}
 	}
 	writeOK(w, req)
 }

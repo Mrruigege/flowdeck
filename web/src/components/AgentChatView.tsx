@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   Bot,
   Check,
-  ChevronDown,
+  ChevronUp,
   FolderGit2,
+  History,
   Loader2,
   MessageSquare,
-  PanelLeftClose,
-  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Paperclip,
   Pencil,
   Plug,
@@ -23,26 +25,35 @@ import {
 import { chatStreamURL, chatTerminalWSURL, fetchAPI } from '../api';
 import type { AttachmentRef, BotAgent, ChatMessage, ChatSession, Project, ToolStep } from '../types';
 import { AttachmentStrip, extractClipboardFiles, uploadFilesList } from './AttachmentStrip';
-import { BotAvatar } from './BotAvatar';
 import { XTermPane } from './XTermPane';
 import {
   AgentStreamCard,
   applyToolResult,
   upsertToolStep,
   type AgentCardStatus,
+  type LivePermissionPrompt,
 } from './AgentStreamCard';
+import {
+  PermissionModePicker,
+  loadSavedPermissionMode,
+  savePermissionMode,
+  type PermissionMode,
+} from './PermissionModePicker';
 
 interface AgentChatViewProps {
   theme: 'dark' | 'light';
+  coreMode?: string;
   bots: BotAgent[];
   projects: Project[];
   focusSessionUid?: string | null;
   focusSignal?: number;
   onSessionsCountChange?: (count: number) => void;
+  onWorkspaceDataChanged?: () => void;
 }
 
 interface LiveChatCard {
   key: string;
+  botUid?: string;
   botName: string;
   roleKey?: string;
   status: AgentCardStatus;
@@ -51,9 +62,20 @@ interface LiveChatCard {
   toolSteps: ToolStep[];
   promptTokens?: number;
   completionTokens?: number;
+  pendingPermission?: LivePermissionPrompt | null;
 }
 
-function parseSavedTrace(raw?: string): { toolSteps: ToolStep[]; thinking: string; attachments: AttachmentRef[] } {
+interface ParsedTrace {
+  toolSteps: ToolStep[];
+  thinking: string;
+  attachments: AttachmentRef[];
+  event?: string;
+  carryContext?: boolean;
+  permissionMode?: PermissionMode | string;
+  permissionBlocked?: boolean;
+}
+
+function parseSavedTrace(raw?: string): ParsedTrace {
   if (!raw || !raw.trim()) return { toolSteps: [], thinking: '', attachments: [] };
   try {
     const parsed = JSON.parse(raw) as any;
@@ -62,6 +84,10 @@ function parseSavedTrace(raw?: string): { toolSteps: ToolStep[]; thinking: strin
         toolSteps: Array.isArray(parsed.toolSteps) ? (parsed.toolSteps as ToolStep[]) : [],
         thinking: typeof parsed.thinking === 'string' ? parsed.thinking : '',
         attachments: Array.isArray(parsed.attachments) ? (parsed.attachments as AttachmentRef[]) : [],
+        event: typeof parsed.event === 'string' ? parsed.event : undefined,
+        carryContext: typeof parsed.carryContext === 'boolean' ? parsed.carryContext : undefined,
+        permissionMode: typeof parsed.permissionMode === 'string' ? parsed.permissionMode : undefined,
+        permissionBlocked: typeof parsed.permissionBlocked === 'boolean' ? parsed.permissionBlocked : undefined,
       };
     }
   } catch {
@@ -75,16 +101,35 @@ function formatSessionTime(iso?: string): string {
   try {
     const d = new Date(iso);
     const now = new Date();
-    const sameDay =
-      d.getFullYear() === now.getFullYear() &&
-      d.getMonth() === now.getMonth() &&
-      d.getDate() === now.getDate();
-    if (sameDay) {
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diffDays = Math.round((startOfToday - startOfDay) / 86400000);
+    if (diffDays === 0) {
       return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    }
+    if (diffDays === 1) {
+      return '昨天';
     }
     return d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
   } catch {
     return '';
+  }
+}
+
+function getTimeBucketLabel(iso?: string): string {
+  if (!iso) return '更早';
+  try {
+    const d = new Date(iso);
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diffDays = Math.round((startOfToday - startOfDay) / 86400000);
+    if (diffDays <= 0) return '今天';
+    if (diffDays === 1) return '昨天';
+    if (diffDays <= 7) return '近 7 天';
+    return '更早';
+  } catch {
+    return '更早';
   }
 }
 
@@ -105,44 +150,91 @@ function countCSV(csv?: string): number {
     .filter(Boolean).length;
 }
 
+function providerDotColor(provider?: string): string {
+  const p = (provider || '').toLowerCase();
+  if (p.includes('claude') || p.includes('anthropic')) return '#e08b4f';
+  if (p.includes('codex') || p.includes('openai') || p.includes('gpt')) return '#34d399';
+  if (p.includes('gemini') || p.includes('google')) return '#60a5fa';
+  if (p.includes('deepseek') || p.includes('qwen') || p.includes('kimi')) return '#a78bfa';
+  if (p.includes('ollama')) return '#facc15';
+  return 'var(--accent)';
+}
+
 export function AgentChatView({
   theme,
+  coreMode = 'local',
   bots,
   projects,
   focusSessionUid,
   focusSignal,
   onSessionsCountChange,
+  onWorkspaceDataChanged,
 }: AgentChatViewProps) {
   const availableBots = useMemo(
-    () => bots.filter((b) => b.enabled && b.executorKind !== 'remote_runner'),
-    [bots],
+    () =>
+      bots.filter(
+        (b) => b.enabled && (coreMode === 'server' || b.executorKind !== 'remote_runner'),
+      ),
+    [bots, coreMode],
   );
   const botByUid = useMemo(() => {
     const map = new Map<string, BotAgent>();
     for (const b of bots) map.set(b.uid, b);
     return map;
   }, [bots]);
+  const projectByUid = useMemo(() => {
+    const map = new Map<string, Project>();
+    for (const p of projects) map.set(p.uid, p);
+    return map;
+  }, [projects]);
 
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [creatingNew, setCreatingNew] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [historyCollapsed, setHistoryCollapsed] = useState(false);
   const [search, setSearch] = useState('');
 
-  // New conversation defaults & scalable searchable Bot picker popover
+  // Bottom Antigravity-style Agent Switcher & Permission Mode state
   const [pickBotUid, setPickBotUid] = useState<string>('');
   const [pickProjectUid, setPickProjectUid] = useState<string>('');
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(() => loadSavedPermissionMode());
   const [botPickerOpen, setBotPickerOpen] = useState(false);
+  const [carryContextOnSwitch, setCarryContextOnSwitch] = useState(true);
+  const [switchingBot, setSwitchingBot] = useState(false);
+  const [botSearch, setBotSearch] = useState('');
+  const botPickerRef = useRef<HTMLDivElement | null>(null);
+
   // Attachments (drag & drop / Cmd+V screenshot / file picker)
   const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
   const [uploadingAtt, setUploadingAtt] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   // Terminal Takeover dock
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalMode, setTerminalMode] = useState<'takeover' | 'shell'>('takeover');
   const [terminalNonce, setTerminalNonce] = useState(0);
+
+  // Active conversation state
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingMsgs, setLoadingMsgs] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [liveCard, setLiveCard] = useState<LiveChatCard | null>(null);
+
+  // Inline title rename
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [err, setErr] = useState<string | null>(null);
+
+  const sendingRef = useRef(false);
+  const esRef = useRef<EventSource | null>(null);
+  const attachedStreamRef = useRef<string>('');
+  const streamBoxRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const shouldForceScrollRef = useRef(true);
 
   useEffect(() => {
     if (!focusSignal) return;
@@ -157,28 +249,6 @@ export function AgentChatView({
       setSelectedUid(focusSessionUid);
     }
   }, [focusSessionUid, focusSignal]);
-  const [botSearch, setBotSearch] = useState('');
-  const botPickerRef = useRef<HTMLDivElement | null>(null);
-
-  // Active conversation state
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [loadingMsgs, setLoadingMsgs] = useState(false);
-  const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
-  const [liveCard, setLiveCard] = useState<LiveChatCard | null>(null);
-
-  // Inline title rename
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useState('');
-
-  const [err, setErr] = useState<string | null>(null);
-
-  const sendingRef = useRef(false);
-  const esRef = useRef<EventSource | null>(null);
-  const attachedStreamRef = useRef<string>('');
-  const streamBoxRef = useRef<HTMLDivElement | null>(null);
-  const isNearBottomRef = useRef(true);
-  const shouldForceScrollRef = useRef(true);
 
   useEffect(() => {
     if (!pickBotUid && availableBots.length > 0) {
@@ -186,7 +256,7 @@ export function AgentChatView({
     }
   }, [availableBots, pickBotUid]);
 
-  // Close searchable Bot picker on outside click or Escape
+  // Close searchable Bot switcher on outside click or Escape
   useEffect(() => {
     if (!botPickerOpen) return;
     const onDown = (ev: MouseEvent) => {
@@ -224,20 +294,23 @@ export function AgentChatView({
     el.scrollTop = el.scrollHeight;
   }, []);
 
-  const loadSessions = useCallback(async (selectFirstIfEmpty = false) => {
-    try {
-      const list = await fetchAPI<ChatSession[]>('/api/v1/chat/sessions');
-      setSessions(list);
-      onSessionsCountChange?.(list.length);
-      if (selectFirstIfEmpty && list.length > 0) {
-        setSelectedUid((cur) => cur || list[0].uid);
+  const loadSessions = useCallback(
+    async (selectFirstIfEmpty = false) => {
+      try {
+        const list = await fetchAPI<ChatSession[]>('/api/v1/chat/sessions');
+        setSessions(list);
+        onSessionsCountChange?.(list.length);
+        if (selectFirstIfEmpty && list.length > 0) {
+          setSelectedUid((cur) => cur || list[0].uid);
+        }
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : '加载对话列表失败');
+      } finally {
+        setLoadingSessions(false);
       }
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : '加载对话列表失败');
-    } finally {
-      setLoadingSessions(false);
-    }
-  }, [onSessionsCountChange]);
+    },
+    [onSessionsCountChange],
+  );
 
   const loadSessionsRef = useRef(loadSessions);
   loadSessionsRef.current = loadSessions;
@@ -270,10 +343,12 @@ export function AgentChatView({
 
   const loadMessagesRef = useRef(loadMessages);
   loadMessagesRef.current = loadMessages;
+  const onWorkspaceDataChangedRef = useRef(onWorkspaceDataChanged);
+  onWorkspaceDataChangedRef.current = onWorkspaceDataChanged;
 
   // Attach native EventSource to an in-flight chat stream (works on send AND tab-switch recovery!)
   const attachChatStream = useCallback(
-    (streamId: string, sessUid: string, botName: string, roleKey?: string): Promise<void> => {
+    (streamId: string, sessUid: string, botName: string, roleKey?: string, botUid?: string): Promise<void> => {
       if (!streamId) return Promise.resolve();
       if (attachedStreamRef.current === streamId && esRef.current) {
         return Promise.resolve();
@@ -287,6 +362,7 @@ export function AgentChatView({
       setSending(true);
       setLiveCard({
         key: streamId,
+        botUid,
         botName,
         roleKey,
         status: 'thinking',
@@ -309,9 +385,11 @@ export function AgentChatView({
           if (attachedStreamRef.current === streamId) attachedStreamRef.current = '';
           sendingRef.current = false;
           setSending(false);
+          setStopping(false);
           if (refresh) {
             void loadMessagesRef.current(sessUid);
             void loadSessionsRef.current(false);
+            onWorkspaceDataChangedRef.current?.();
           }
           resolve();
         };
@@ -334,6 +412,7 @@ export function AgentChatView({
           if (!data) return;
           setLiveCard((prev) => ({
             key: streamId,
+            botUid: data.botUid || prev?.botUid || botUid,
             botName: data.botName || botName,
             roleKey: data.roleKey || roleKey,
             status: prev?.content ? 'streaming' : prev?.toolSteps?.length ? 'tool' : 'thinking',
@@ -406,6 +485,29 @@ export function AgentChatView({
           );
         });
 
+        es.addEventListener('permission_request', (raw) => {
+          const data = parsePayload(raw as MessageEvent);
+          if (!data?.id) return;
+          setLiveCard((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pendingPermission: {
+                    id: String(data.id),
+                    toolName: String(data.toolName || 'tool'),
+                    toolKind: typeof data.toolKind === 'string' ? data.toolKind : undefined,
+                    title: String(data.title || data.toolName || '写操作授权'),
+                    summary: typeof data.summary === 'string' ? data.summary : undefined,
+                  },
+                }
+              : prev,
+          );
+        });
+
+        es.addEventListener('permission_resolved', () => {
+          setLiveCard((prev) => (prev ? { ...prev, pendingPermission: null } : prev));
+        });
+
         es.addEventListener('done', (raw) => {
           const data = parsePayload(raw as MessageEvent);
           setLiveCard(null);
@@ -453,8 +555,10 @@ export function AgentChatView({
     attachedStreamRef.current = '';
     sendingRef.current = false;
     setSending(false);
+    setStopping(false);
     setLiveCard(null);
     setEditingTitle(false);
+    setBotPickerOpen(false);
     setErr(null);
     isNearBottomRef.current = true;
     shouldForceScrollRef.current = true;
@@ -468,12 +572,18 @@ export function AgentChatView({
     void loadMessages(uid);
 
     fetchAPI<{
-      active: { streamId: string; botName: string; roleKey?: string } | null;
+      active: { streamId: string; botUid?: string; botName: string; roleKey?: string } | null;
     }>(`/api/v1/chat/sessions/${uid}/active-stream`)
       .then((res) => {
         if (cancelled) return;
         if (res?.active?.streamId) {
-          void attachChatStream(res.active.streamId, uid, res.active.botName, res.active.roleKey);
+          void attachChatStream(
+            res.active.streamId,
+            uid,
+            res.active.botName,
+            res.active.roleKey,
+            res.active.botUid,
+          );
         }
       })
       .catch(() => {
@@ -502,10 +612,81 @@ export function AgentChatView({
     }
   }, [messages.length, liveCard?.content, liveCard?.thinking, liveCard?.toolSteps.length, scrollToBottom]);
 
-  const handleSend = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const text = draft.trim();
-    if ((!text && attachments.length === 0) || sendingRef.current) return;
+  const handleSwitchBot = async (nextBot: BotAgent, overrideCarry?: boolean) => {
+    if (!activeSession) {
+      setPickBotUid(nextBot.uid);
+      setBotPickerOpen(false);
+      return;
+    }
+    if (sendingRef.current || switchingBot) return;
+    const carry = overrideCarry ?? carryContextOnSwitch;
+    if (activeSession.botUid === nextBot.uid && carry) {
+      setBotPickerOpen(false);
+      return;
+    }
+    setSwitchingBot(true);
+    setErr(null);
+    try {
+      const res = await fetchAPI<{
+        session: ChatSession;
+        noticeMessage?: ChatMessage | null;
+      }>(`/api/v1/chat/sessions/${activeSession.uid}/switch-bot`, {
+        method: 'POST',
+        body: JSON.stringify({
+          botUid: nextBot.uid,
+          carryContext: carry,
+        }),
+      });
+      if (res.session?.uid) {
+        setSessions((prev) => prev.map((s) => (s.uid === res.session.uid ? res.session : s)));
+      }
+      if (res.noticeMessage?.uid) {
+        isNearBottomRef.current = true;
+        setMessages((prev) =>
+          prev.some((m) => m.uid === res.noticeMessage!.uid) ? prev : [...prev, res.noticeMessage!],
+        );
+      }
+      setBotPickerOpen(false);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '切换 Agent 失败');
+    } finally {
+      setSwitchingBot(false);
+    }
+  };
+
+  const handleStop = async () => {
+    const uid = activeSession?.uid || selectedUid;
+    if (!uid || stopping) return;
+    setStopping(true);
+    try {
+      await fetchAPI(`/api/v1/chat/sessions/${uid}/stop`, {
+        method: 'POST',
+        body: '{}',
+      });
+    } catch {
+      setStopping(false);
+    }
+  };
+
+  const handleDecidePermission = async (id: string, decision: 'allow_once' | 'allow_always' | 'deny') => {
+    try {
+      await fetchAPI(`/api/v1/permissions/${id}/decide`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      setLiveCard((prev) => (prev ? { ...prev, pendingPermission: null } : prev));
+      if (decision === 'allow_always') {
+        savePermissionMode('turbo');
+        setPermissionMode('turbo');
+      }
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '提交权限授权失败');
+    }
+  };
+
+  const sendChatText = async (rawText: string, outgoingAttachments: AttachmentRef[], overrideMode?: PermissionMode) => {
+    const text = rawText.trim();
+    if ((!text && outgoingAttachments.length === 0) || sendingRef.current) return;
 
     const targetBot = activeBot;
     if (!targetBot) {
@@ -513,25 +694,22 @@ export function AgentChatView({
       return;
     }
 
-    const outgoingAttachments = [...attachments];
+    const effectiveMode = overrideMode || permissionMode;
     sendingRef.current = true;
     setSending(true);
     setErr(null);
-    setDraft('');
-    setAttachments([]);
     isNearBottomRef.current = true;
     shouldForceScrollRef.current = true;
 
     try {
       let targetSession = activeSession;
       if (!targetSession) {
-        // Auto-create a persistent ChatSession on the very first message!
         const created = await fetchAPI<ChatSession>('/api/v1/chat/sessions', {
           method: 'POST',
           body: JSON.stringify({
             botUid: targetBot.uid,
             projectUid: pickProjectUid,
-            scope: 'PERSONAL',
+            scope: coreMode === 'server' ? 'TEAM' : 'PERSONAL',
           }),
         });
         targetSession = created;
@@ -544,12 +722,14 @@ export function AgentChatView({
       // Optimistic live card at 0ms
       setLiveCard({
         key: 'chat_live',
+        botUid: targetBot.uid,
         botName: targetBot.name,
         roleKey: targetBot.roleKey,
         status: 'thinking',
         content: '',
         thinking: '',
         toolSteps: [],
+        pendingPermission: null,
       });
 
       const started = await fetchAPI<{
@@ -563,6 +743,7 @@ export function AgentChatView({
         body: JSON.stringify({
           content: text || '请查看并分析附加的文件/图片。',
           attachments: outgoingAttachments,
+          permissionMode: effectiveMode,
           dryRun: false,
         }),
       });
@@ -585,6 +766,7 @@ export function AgentChatView({
         targetSession.uid,
         started.botName || targetBot.name,
         started.roleKey || targetBot.roleKey,
+        targetBot.uid,
       );
     } catch (e2) {
       setLiveCard(null);
@@ -592,6 +774,31 @@ export function AgentChatView({
       sendingRef.current = false;
       setSending(false);
     }
+  };
+
+  const handleSend = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const text = draft.trim();
+    if ((!text && attachments.length === 0) || sendingRef.current) return;
+    const outgoingAttachments = [...attachments];
+    setDraft('');
+    setAttachments([]);
+    await sendChatText(text, outgoingAttachments);
+  };
+
+  const handleAuthorizeContinue = async (targetMode: PermissionMode, persistMode: boolean) => {
+    if (sendingRef.current) return;
+    if (persistMode) {
+      savePermissionMode(targetMode);
+      setPermissionMode(targetMode);
+    }
+    const prompt =
+      targetMode === 'turbo'
+        ? persistMode
+          ? '已切换为全权 (Turbo) 模式，请立即继续并完成刚才受限的文件修改或命令操作。'
+          : '已仅允许本次操作临时放行，请立即继续并完成刚才受限的文件修改或命令操作。'
+        : '已允许本次写入，请立即按上述方案执行修改并落盘。';
+    await sendChatText(prompt, [], targetMode);
   };
 
   const handleRenameSession = async () => {
@@ -670,184 +877,92 @@ export function AgentChatView({
     }
   };
 
+  const startNewChat = () => {
+    setCreatingNew(true);
+    setSelectedUid(null);
+    setMessages([]);
+    setTerminalOpen(false);
+    setErr(null);
+  };
+
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return sessions;
     return sessions.filter(
       (s) =>
         s.title.toLowerCase().includes(q) ||
+        (s.summary || '').toLowerCase().includes(q) ||
         (s.botName || '').toLowerCase().includes(q),
     );
   }, [sessions, search]);
 
+  const groupedSessions = useMemo(() => {
+    const order = ['今天', '昨天', '近 7 天', '更早'];
+    const map = new Map<string, ChatSession[]>();
+    for (const s of filteredSessions) {
+      const label = getTimeBucketLabel(s.lastMessageAt || s.createdAt);
+      const arr = map.get(label) || [];
+      arr.push(s);
+      map.set(label, arr);
+    }
+    return order
+      .map((label) => ({ label, items: map.get(label) || [] }))
+      .filter((g) => g.items.length > 0);
+  }, [filteredSessions]);
+
+  const hasConversationTurns = useMemo(
+    () => messages.some((m) => m.role === 'user' || m.role === 'assistant'),
+    [messages],
+  );
+
+  const liveBot = liveCard?.botUid ? botByUid.get(liveCard.botUid) : activeBot;
+
   return (
     <div className="agent-chat-shell">
-      {/* Left: Saved Persistent Conversations Sidebar */}
-      {!sidebarCollapsed && (
-        <aside className="chat-history-pane">
-          <div className="chat-history-head">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <MessageSquare size={14} />
-              <strong style={{ fontSize: 13 }}>历史对话 ({sessions.length})</strong>
-            </div>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button
-                type="button"
-                className="btn btn-ink btn-xs"
-                onClick={() => {
-                  setCreatingNew(true);
-                  setSelectedUid(null);
-                  setMessages([]);
-                  setErr(null);
-                }}
-              >
-                <Plus size={12} /> 新建
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                title="收起对话列表"
-                onClick={() => setSidebarCollapsed(true)}
-              >
-                <PanelLeftClose size={14} />
-              </button>
-            </div>
-          </div>
-
-          <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--border)' }}>
-            <div className="sidebar-search">
-              <Search size={12} />
-              <input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索对话或机器人..."
-              />
-            </div>
-          </div>
-
-          <div className="chat-history-list">
-            {loadingSessions ? (
-              <div className="muted" style={{ padding: 16, fontSize: 12, textAlign: 'center' }}>
-                加载中...
-              </div>
-            ) : filteredSessions.length === 0 ? (
-              <div className="muted" style={{ padding: 20, fontSize: 12, textAlign: 'center', lineHeight: 1.55 }}>
-                {sessions.length === 0
-                  ? '暂无保存的对话\n在右侧选一个 Bot 即可开始持久化对话'
-                  : '没有匹配的对话记录'}
-              </div>
-            ) : (
-              filteredSessions.map((sess) => {
-                const isSel = !creatingNew && selectedUid === sess.uid;
-                const bot = botByUid.get(sess.botUid);
-                return (
-                  <div
-                    key={sess.uid}
-                    className={`chat-session-item ${isSel ? 'active' : ''}`}
-                    onClick={() => {
-                      setCreatingNew(false);
-                      setSelectedUid(sess.uid);
-                    }}
-                  >
-                    <BotAvatar
-                      name={sess.botName || 'A'}
-                      roleKey={bot?.roleKey}
-                      avatar={bot?.avatar}
-                      size={28}
-                      radius={7}
-                    />
-                    <div className="chat-session-meta">
-                      <div className="chat-session-title" title={sess.title}>
-                        {sess.title}
-                      </div>
-                      <div className="chat-session-sub">
-                        <span className="chat-session-bot">{sess.botName}</span>
-                        <span>·</span>
-                        <span>{formatSessionTime(sess.lastMessageAt || sess.createdAt)}</span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="chat-session-del"
-                      title="删除对话"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleDeleteSession(sess);
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </aside>
-      )}
-
-      {/* Right: Main Persistent Conversation Stage */}
+      {/* Main Conversation Stage (Primary Left/Center Pane) */}
       <div className="chat-stage-pane">
         <header className="group-room-head chat-room-head">
           <div className="group-room-head-left chat-room-head-left">
-            {sidebarCollapsed && (
-              <button
-                type="button"
-                className="icon-btn"
-                title="展开历史对话列表"
-                onClick={() => setSidebarCollapsed(false)}
-              >
-                <PanelLeftOpen size={15} />
-              </button>
-            )}
             {activeSession ? (
-              <>
-                <BotAvatar
-                  name={activeSession.botName || 'A'}
-                  roleKey={activeBot?.roleKey}
-                  avatar={activeBot?.avatar}
-                  size={24}
-                  radius={7}
-                />
-                {editingTitle ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <input
-                      className="input"
-                      style={{ height: 26, width: 220, fontSize: 12.5 }}
-                      value={titleDraft}
-                      autoFocus
-                      onChange={(e) => setTitleDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === 'Enter') void handleRenameSession();
-                        if (e.key === 'Escape') setEditingTitle(false);
-                      }}
-                    />
-                    <button type="button" className="icon-btn" onClick={() => void handleRenameSession()} title="保存标题">
-                      <Check size={13} />
-                    </button>
-                    <button type="button" className="icon-btn" onClick={() => setEditingTitle(false)} title="取消">
-                      <X size={13} />
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="pipeline-title-trigger"
-                    title="点击重命名对话"
-                    onClick={() => {
-                      setTitleDraft(activeSession.title);
-                      setEditingTitle(true);
+              editingTitle ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <input
+                    className="input"
+                    style={{ height: 26, width: 240, fontSize: 12.5 }}
+                    value={titleDraft}
+                    autoFocus
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Enter') void handleRenameSession();
+                      if (e.key === 'Escape') setEditingTitle(false);
                     }}
-                  >
-                    <span className="group-room-title">{activeSession.title}</span>
-                    <Pencil size={11} className="muted" style={{ flexShrink: 0 }} />
+                  />
+                  <button type="button" className="icon-btn" onClick={() => void handleRenameSession()} title="保存标题">
+                    <Check size={13} />
                   </button>
-                )}
-              </>
+                  <button type="button" className="icon-btn" onClick={() => setEditingTitle(false)} title="取消">
+                    <X size={13} />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="pipeline-title-trigger"
+                  title="点击重命名对话"
+                  onClick={() => {
+                    setTitleDraft(activeSession.title);
+                    setEditingTitle(true);
+                  }}
+                >
+                  <span className="group-room-title">{activeSession.title}</span>
+                  <Pencil size={11} className="muted" style={{ flexShrink: 0 }} />
+                </button>
+              )
             ) : (
               <>
                 <MessageSquare size={15} className="muted" style={{ flexShrink: 0 }} />
-                <h2 className="ws-title">新建对话</h2>
+                <h2 className="ws-title">新对话</h2>
               </>
             )}
           </div>
@@ -857,7 +972,7 @@ export function AgentChatView({
               className="chat-proj-bind"
               title={(() => {
                 const pUid = activeSession ? activeSession.projectUid || '' : pickProjectUid;
-                const p = projects.find((x) => x.uid === pUid);
+                const p = projectByUid.get(pUid);
                 return p
                   ? `已关联项目「${p.name}」${p.repoPath ? ` (${p.repoPath})` : ''}`
                   : '可选：关联本地项目，让 Agent 在该仓库目录中工作并读取项目规范';
@@ -906,28 +1021,27 @@ export function AgentChatView({
                 >
                   <Terminal size={12} /> 终端接管
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  style={{ flexShrink: 0 }}
-                  onClick={() => {
-                    setCreatingNew(true);
-                    setSelectedUid(null);
-                    setMessages([]);
-                    setTerminalOpen(false);
-                    setErr(null);
-                  }}
-                >
+                <button type="button" className="btn btn-xs" style={{ flexShrink: 0 }} onClick={startNewChat}>
                   <Plus size={12} /> 新建对话
                 </button>
               </>
+            )}
+            {historyCollapsed && (
+              <button
+                type="button"
+                className="icon-btn"
+                title="展开右侧对话历史"
+                onClick={() => setHistoryCollapsed(false)}
+              >
+                <PanelRightOpen size={15} />
+              </button>
             )}
           </div>
         </header>
 
         {err && <div className="alert-strip">{err}</div>}
 
-        {/* Chat Stream OR New Session Welcome */}
+        {/* Chat Stream OR New Session Landing */}
         <div
           ref={streamBoxRef}
           className="group-chat-stream"
@@ -940,24 +1054,19 @@ export function AgentChatView({
             <div className="chat-new-landing">
               {activeBot ? (
                 <div className="chat-active-agent-hero">
-                  <BotAvatar
-                    name={activeBot.name}
-                    roleKey={activeBot.roleKey}
-                    avatar={activeBot.avatar}
-                    size={52}
-                    radius={14}
-                  />
-                  <div style={{ textAlign: 'center', width: '100%' }}>
-                    <strong style={{ fontSize: 16 }}>{activeBot.name}</strong>
-                    <div className="muted" style={{ fontSize: 12.5, marginTop: 4, maxWidth: 460, marginInline: 'auto' }}>
-                      {activeBot.description || '已自动装载该 Agent 绑定的 MCP 服务、Skills 与规范记忆。'}
-                    </div>
+                  <div className="chat-hero-kicker">
+                    <span
+                      className="chat-engine-dot"
+                      style={{ background: providerDotColor(activeBot.provider) }}
+                    />
+                    <span className="mono">{activeBot.provider}</span>
+                    {activeBot.model && <span className="muted mono">· {activeBot.model}</span>}
+                  </div>
+                  <strong style={{ fontSize: 17, letterSpacing: '-0.01em' }}>{activeBot.name}</strong>
+                  <div className="muted" style={{ fontSize: 12.5, maxWidth: 460, textAlign: 'center', lineHeight: 1.6 }}>
+                    {activeBot.description || '已自动装载该 Agent 绑定的 MCP 服务、Skills 与规范记忆。'}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
-                    <span className="pill mono" title={activeBot.model || activeBot.provider}>
-                      {activeBot.provider}
-                      {activeBot.model ? ` · ${activeBot.model}` : ''}
-                    </span>
                     {countCSV(activeBot.mcpServerUidsCsv) + countCSV(activeBot.mcpToolUidsCsv) > 0 && (
                       <span className="pill is-cyan">
                         <Plug size={10} /> 已挂载 {countCSV(activeBot.mcpServerUidsCsv) + countCSV(activeBot.mcpToolUidsCsv)} 项 MCP
@@ -970,7 +1079,7 @@ export function AgentChatView({
                     )}
                   </div>
                   <p className="muted" style={{ margin: '4px 0 0', fontSize: 11.5, textAlign: 'center' }}>
-                    在下方输入框左下角可随时切换 Agent · 首轮回复后自动提炼对话主题并保存
+                    对话过程中可随时在输入框左下角切换 Agent，并自由控制是否携带上下文交接
                   </p>
                 </div>
               ) : (
@@ -994,12 +1103,22 @@ export function AgentChatView({
               </div>
               <strong>{activeSession.botName}</strong>
               <p className="muted" style={{ margin: 0, textAlign: 'center', maxWidth: 420 }}>
-                在下方直接输入问题或指令，所有对话轮次都会自动保存。
+                在下方直接输入问题或指令，随时可切换不同 Agent 协同完成任务。
               </p>
             </div>
           ) : (
-            messages.map((m) => {
+            messages.map((m, idx) => {
               const trace = parseSavedTrace(m.toolEventsJson);
+              if (m.role === 'system') {
+                return (
+                  <div key={m.uid} className="chat-switch-divider">
+                    <span className={`chat-switch-divider-pill ${trace.carryContext === false ? 'is-fresh' : ''}`}>
+                      <ArrowLeftRight size={11} />
+                      <span>{m.content}</span>
+                    </span>
+                  </div>
+                );
+              }
               if (m.role === 'user') {
                 return (
                   <div key={m.uid} className="gmsg-row is-user">
@@ -1012,13 +1131,22 @@ export function AgentChatView({
                   </div>
                 );
               }
+              const msgBot = (m.botUid ? botByUid.get(m.botUid) : null) || activeBot;
+              const isLatestAssistant = idx === messages.length - 1 && !sending && !liveCard;
+              const escalationHint = isLatestAssistant
+                ? trace.permissionMode === 'review'
+                  ? 'review_plan'
+                  : trace.permissionBlocked
+                    ? 'blocked_need_turbo'
+                    : null
+                : null;
               return (
                 <div key={m.uid} className="gmsg-row is-agent">
                   <AgentStreamCard
-                    botName={activeSession.botName}
-                    botAvatar={activeBot?.avatar}
-                    roleKey={activeBot?.roleKey}
-                    status={m.status === 'FAILED' ? 'error' : 'done'}
+                    botName={m.botName || activeSession.botName}
+                    botAvatar={msgBot?.avatar}
+                    roleKey={m.roleKey || msgBot?.roleKey}
+                    status={m.status === 'FAILED' ? 'error' : m.status === 'CANCELLED' ? 'cancelled' : 'done'}
                     content={m.content}
                     thinking={trace.thinking}
                     toolSteps={trace.toolSteps}
@@ -1026,6 +1154,10 @@ export function AgentChatView({
                     promptTokens={m.promptTokens > 0 ? m.promptTokens : undefined}
                     completionTokens={m.completionTokens > 0 ? m.completionTokens : undefined}
                     timeLabel={formatMsgTime(m.createdAt)}
+                    escalationHint={escalationHint}
+                    onAuthorizeContinue={
+                      escalationHint ? (mode, persist) => void handleAuthorizeContinue(mode, persist) : undefined
+                    }
                   />
                 </div>
               );
@@ -1036,7 +1168,7 @@ export function AgentChatView({
             <div className="gmsg-row is-agent">
               <AgentStreamCard
                 botName={liveCard.botName}
-                botAvatar={activeBot?.avatar}
+                botAvatar={liveBot?.avatar}
                 roleKey={liveCard.roleKey}
                 status={liveCard.status}
                 content={liveCard.content}
@@ -1044,12 +1176,16 @@ export function AgentChatView({
                 toolSteps={liveCard.toolSteps}
                 promptTokens={liveCard.promptTokens}
                 completionTokens={liveCard.completionTokens}
+                pendingPermission={liveCard.pendingPermission}
+                onDecidePermission={(id, dec) => void handleDecidePermission(id, dec)}
+                onStop={() => void handleStop()}
+                stopping={stopping}
               />
             </div>
           )}
         </div>
 
-        {/* Optional Interactive Terminal Takeover Dock (Chat UI <-> Terminal) */}
+        {/* Optional Interactive Terminal Takeover Dock */}
         {terminalOpen && activeSession && (
           <div className="chat-term-dock">
             <div className="chat-term-dock-head">
@@ -1105,7 +1241,7 @@ export function AgentChatView({
           </div>
         )}
 
-        {/* Clean Composer with Drag/Paste Attachments + Bottom-Left Agent Picker */}
+        {/* Antigravity-Style Composer with Always-Available Bottom Agent Switcher */}
         <form
           className="group-composer"
           onSubmit={handleSend}
@@ -1145,7 +1281,7 @@ export function AgentChatView({
               rows={2}
               placeholder={
                 activeBot
-                  ? `向「${activeBot.name}」发送消息，支持拖拽文件或 Cmd+V 粘贴截图（Enter 发送，Shift+Enter 换行）`
+                  ? `向「${activeBot.name}」提问或下达指令（支持拖拽文件 / Cmd+V 截图，Enter 发送）`
                   : '请先在下方选择一个 Agent...'
               }
               value={draft}
@@ -1168,124 +1304,169 @@ export function AgentChatView({
 
             <div className="chat-composer-bar">
               <div className="chat-composer-bar-left">
-                {!activeSession ? (
-                  <div ref={botPickerRef} className="chat-bot-picker-wrap">
-                    <button
-                      type="button"
-                      className={`chat-bot-picker-trigger ${botPickerOpen ? 'open' : ''}`}
-                      onClick={() => {
-                        setBotPickerOpen((v) => !v);
-                        setBotSearch('');
-                      }}
-                      title={activeBot ? `${activeBot.name} (${activeBot.provider}${activeBot.model ? ` / ${activeBot.model}` : ''})` : '选择 Agent'}
-                    >
-                      {activeBot ? (
-                        <>
-                          <BotAvatar
-                            name={activeBot.name}
-                            roleKey={activeBot.roleKey}
-                            avatar={activeBot.avatar}
-                            size={20}
-                            radius={6}
-                          />
-                          <span className="chat-bot-trigger-name">{activeBot.name}</span>
-                          <span className="chat-bot-trigger-engine mono">{activeBot.provider}</span>
-                        </>
-                      ) : (
-                        <>
-                          <Bot size={13} />
-                          <span>选择 Agent</span>
-                        </>
-                      )}
-                      <ChevronDown size={12} className="muted" style={{ flexShrink: 0 }} />
-                    </button>
-
-                    {botPickerOpen && (
-                      <div className="chat-bot-popover is-upward" role="listbox">
-                        <div className="chat-bot-popover-search">
-                          <Search size={12} className="muted" />
-                          <input
-                            value={botSearch}
-                            autoFocus
-                            onChange={(e) => setBotSearch(e.target.value)}
-                            placeholder={`搜索 ${availableBots.length} 个 Agent（名称 / 角色 / 模型）...`}
-                          />
-                          {botSearch && (
-                            <button type="button" className="icon-btn" onClick={() => setBotSearch('')}>
-                              <X size={11} />
-                            </button>
-                          )}
-                        </div>
-                        <div className="chat-bot-popover-list">
-                          {filteredPickerBots.length === 0 ? (
-                            <div className="muted" style={{ padding: '14px 10px', fontSize: 12, textAlign: 'center' }}>
-                              没有匹配的 Agent
-                            </div>
-                          ) : (
-                            filteredPickerBots.map((b) => {
-                              const isPicked = (activeBot?.uid || '') === b.uid;
-                              const mcpCnt = countCSV(b.mcpServerUidsCsv) + countCSV(b.mcpToolUidsCsv);
-                              const skillCnt = countCSV(b.skillUidsCsv);
-                              return (
-                                <button
-                                  key={b.uid}
-                                  type="button"
-                                  className={`chat-bot-popover-item ${isPicked ? 'active' : ''}`}
-                                  onClick={() => {
-                                    setPickBotUid(b.uid);
-                                    setBotPickerOpen(false);
-                                  }}
-                                >
-                                  <BotAvatar name={b.name} roleKey={b.roleKey} avatar={b.avatar} size={28} radius={7} />
-                                  <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                      <strong style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                        {b.name}
-                                      </strong>
-                                      {mcpCnt > 0 && (
-                                        <span className="pill is-cyan" style={{ fontSize: 10, padding: '0 5px', flexShrink: 0 }}>
-                                          MCP {mcpCnt}
-                                        </span>
-                                      )}
-                                      {skillCnt > 0 && (
-                                        <span className="pill is-violet" style={{ fontSize: 10, padding: '0 5px', flexShrink: 0 }}>
-                                          Skill {skillCnt}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="muted mono" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 2 }}>
-                                      {b.provider}{b.model ? ` · ${b.model}` : ''}{b.description ? ` — ${b.description}` : ''}
-                                    </div>
-                                  </div>
-                                  {isPicked && <Check size={13} color="var(--accent)" style={{ flexShrink: 0 }} />}
-                                </button>
-                              );
-                            })
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="chat-locked-agent-pill" title={activeBot?.model || activeSession.botName}>
-                    <BotAvatar
-                      name={activeSession.botName}
-                      roleKey={activeBot?.roleKey}
-                      avatar={activeBot?.avatar}
-                      size={18}
-                      radius={5}
+                {/* Always-available upward Agent / Model Switcher */}
+                <div ref={botPickerRef} className="chat-bot-picker-wrap">
+                  <button
+                    type="button"
+                    className={`chat-bot-picker-trigger ${botPickerOpen ? 'open' : ''}`}
+                    disabled={sending || switchingBot}
+                    onClick={() => {
+                      setBotPickerOpen((v) => !v);
+                      setBotSearch('');
+                    }}
+                    title={
+                      sending
+                        ? '当前正在回复中，等待本轮完成后即可切换 Agent'
+                        : activeBot
+                          ? `点击切换 Agent（当前：${activeBot.name} · ${activeBot.provider}${activeBot.model ? ` / ${activeBot.model}` : ''}）`
+                          : '选择 Agent'
+                    }
+                  >
+                    <span
+                      className="chat-engine-dot"
+                      style={{ background: providerDotColor(activeBot?.provider) }}
                     />
-                    <span className="chat-bot-trigger-name">{activeSession.botName}</span>
+                    <span className="chat-bot-trigger-name">
+                      {activeBot ? activeBot.name : activeSession?.botName || '选择 Agent'}
+                    </span>
                     {activeBot && (
                       <span className="chat-bot-trigger-engine mono">
-                        {activeBot.provider}{activeBot.model ? ` · ${activeBot.model}` : ''}
+                        {activeBot.provider}
+                        {activeBot.model ? ` · ${activeBot.model}` : ''}
                       </span>
                     )}
-                  </div>
-                )}
+                    <ChevronUp
+                      size={12}
+                      className={`muted chat-bot-chevron ${botPickerOpen ? 'open' : ''}`}
+                      style={{ flexShrink: 0 }}
+                    />
+                  </button>
+
+                  {botPickerOpen && (
+                    <div className="chat-bot-popover is-upward" role="listbox">
+                      <div className="chat-bot-popover-search">
+                        <Search size={12} className="muted" />
+                        <input
+                          value={botSearch}
+                          autoFocus
+                          onChange={(e) => setBotSearch(e.target.value)}
+                          placeholder={`切换 Agent（共 ${availableBots.length} 个，搜名称 / 引擎 / 模型）...`}
+                        />
+                        {botSearch && (
+                          <button type="button" className="icon-btn" onClick={() => setBotSearch('')}>
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Context Handoff Policy Bar (shown when switching inside an ongoing conversation) */}
+                      {activeSession && hasConversationTurns && (
+                        <div className="chat-handoff-bar">
+                          <div className="chat-handoff-row">
+                            <label className="chat-handoff-toggle">
+                              <input
+                                type="checkbox"
+                                checked={carryContextOnSwitch}
+                                onChange={(e) => setCarryContextOnSwitch(e.target.checked)}
+                              />
+                              <span>切换时携带当前上下文</span>
+                            </label>
+                            {activeBot && (
+                              <button
+                                type="button"
+                                className="chat-handoff-reset-btn"
+                                title="不换 Agent，仅清空此前上下文从下一条全新开始"
+                                onClick={() => void handleSwitchBot(activeBot, false)}
+                              >
+                                <RotateCcw size={10} /> 清空上下文
+                              </button>
+                            )}
+                          </div>
+                          <div className="chat-handoff-hint">
+                            {carryContextOnSwitch
+                              ? '开启：自动把历史对话结论与工具操作交接给新 Agent，并启用其自身 MCP/Skills'
+                              : '关闭：切换后从下条消息起启用全新上下文，不继承此前对话'}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="chat-bot-popover-list">
+                        {filteredPickerBots.length === 0 ? (
+                          <div className="muted" style={{ padding: '14px 10px', fontSize: 12, textAlign: 'center' }}>
+                            没有匹配的 Agent
+                          </div>
+                        ) : (
+                          filteredPickerBots.map((b) => {
+                            const isPicked = (activeBot?.uid || activeSession?.botUid || '') === b.uid;
+                            const mcpCnt = countCSV(b.mcpServerUidsCsv) + countCSV(b.mcpToolUidsCsv);
+                            const skillCnt = countCSV(b.skillUidsCsv);
+                            return (
+                              <button
+                                key={b.uid}
+                                type="button"
+                                className={`chat-bot-popover-item ${isPicked ? 'active' : ''}`}
+                                onClick={() => void handleSwitchBot(b)}
+                              >
+                                <span
+                                  className="chat-engine-dot is-list"
+                                  style={{ background: providerDotColor(b.provider) }}
+                                />
+                                <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                    <strong
+                                      style={{
+                                        fontSize: 12.5,
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                    >
+                                      {b.name}
+                                    </strong>
+                                    {mcpCnt > 0 && (
+                                      <span className="pill is-cyan" style={{ fontSize: 10, padding: '0 5px', flexShrink: 0 }}>
+                                        MCP {mcpCnt}
+                                      </span>
+                                    )}
+                                    {skillCnt > 0 && (
+                                      <span className="pill is-violet" style={{ fontSize: 10, padding: '0 5px', flexShrink: 0 }}>
+                                        Skill {skillCnt}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div
+                                    className="muted mono"
+                                    style={{
+                                      fontSize: 10.5,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                      marginTop: 2,
+                                    }}
+                                  >
+                                    {b.provider}
+                                    {b.model ? ` · ${b.model}` : ''}
+                                    {b.description ? ` — ${b.description}` : ''}
+                                  </div>
+                                </div>
+                                {isPicked && <Check size={13} color="var(--accent)" style={{ flexShrink: 0 }} />}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <PermissionModePicker
+                  value={permissionMode}
+                  onChange={setPermissionMode}
+                  disabled={sending}
+                  align="right"
+                />
                 <button
                   type="button"
                   className="icon-btn"
@@ -1308,6 +1489,129 @@ export function AgentChatView({
           </div>
         </form>
       </div>
+
+      {/* Right: Antigravity-Style Text-Only Conversation History Rail (No Avatars, Title + Gist Summary) */}
+      {!historyCollapsed && (
+        <aside className="chat-history-pane is-right">
+          <div className="chat-history-head">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <History size={14} className="muted" />
+              <strong style={{ fontSize: 12.5 }}>对话历史</strong>
+              <span className="pill" style={{ fontSize: 10, padding: '0 5px' }}>
+                {sessions.length}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button type="button" className="btn btn-ink btn-xs" onClick={startNewChat}>
+                <Plus size={12} /> 新建
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                title="收起对话历史"
+                onClick={() => setHistoryCollapsed(true)}
+              >
+                <PanelRightClose size={14} />
+              </button>
+            </div>
+          </div>
+
+          <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--border)' }}>
+            <div className="sidebar-search">
+              <Search size={12} />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索对话主题、摘要或 Agent..."
+              />
+              {search && (
+                <button type="button" className="icon-btn" style={{ width: 16, height: 16 }} onClick={() => setSearch('')}>
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="chat-history-list">
+            {loadingSessions ? (
+              <div className="muted" style={{ padding: 16, fontSize: 12, textAlign: 'center' }}>
+                加载中...
+              </div>
+            ) : filteredSessions.length === 0 ? (
+              <div className="muted" style={{ padding: 20, fontSize: 12, textAlign: 'center', lineHeight: 1.6 }}>
+                {sessions.length === 0
+                  ? '暂无保存的对话\n在左侧发送首条消息即可自动保存并提炼主题摘要'
+                  : '没有匹配的对话记录'}
+              </div>
+            ) : (
+              groupedSessions.map((group) => (
+                <div key={group.label} className="chat-history-group">
+                  <div className="chat-history-group-label">{group.label}</div>
+                  {group.items.map((sess) => {
+                    const isSel = !creatingNew && selectedUid === sess.uid;
+                    const proj = sess.projectUid ? projectByUid.get(sess.projectUid) : null;
+                    const turns = Math.floor((sess.messageCount || 0) / 2);
+                    return (
+                      <div
+                        key={sess.uid}
+                        className={`chat-session-item is-clean ${isSel ? 'active' : ''}`}
+                        onClick={() => {
+                          setCreatingNew(false);
+                          setSelectedUid(sess.uid);
+                        }}
+                      >
+                        <div className="chat-session-top">
+                          <div className="chat-session-title" title={sess.title}>
+                            {sess.title}
+                          </div>
+                          <span className="chat-session-time">
+                            {formatSessionTime(sess.lastMessageAt || sess.createdAt)}
+                          </span>
+                          <button
+                            type="button"
+                            className="chat-session-del"
+                            title="删除对话"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteSession(sess);
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+
+                        {sess.summary && (
+                          <div className="chat-session-gist" title={sess.summary}>
+                            {sess.summary}
+                          </div>
+                        )}
+
+                        <div className="chat-session-sub">
+                          <span className="chat-session-bot-tag">{sess.botName}</span>
+                          {proj && (
+                            <>
+                              <span className="chat-session-dot">·</span>
+                              <span className="chat-session-proj" title={proj.name}>
+                                {proj.name}
+                              </span>
+                            </>
+                          )}
+                          {turns > 0 && (
+                            <>
+                              <span className="chat-session-dot">·</span>
+                              <span>{turns} 轮</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+      )}
     </div>
   );
 }

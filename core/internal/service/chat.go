@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -17,14 +18,15 @@ import (
 	"gorm.io/gorm"
 )
 
-// ActiveChatStream describes an in-flight background Agent chat response for tab-switch recovery.
+// ActiveChatStream describes an in-flight background Agent chat response for tab-switch recovery & stop.
 type ActiveChatStream struct {
-	StreamID   string    `json:"streamId"`
-	SessionUID string    `json:"sessionUid"`
-	BotUID     string    `json:"botUid"`
-	BotName    string    `json:"botName"`
-	RoleKey    string    `json:"roleKey,omitempty"`
-	StartedAt  time.Time `json:"startedAt"`
+	StreamID   string             `json:"streamId"`
+	SessionUID string             `json:"sessionUid"`
+	BotUID     string             `json:"botUid"`
+	BotName    string             `json:"botName"`
+	RoleKey    string             `json:"roleKey,omitempty"`
+	StartedAt  time.Time          `json:"startedAt"`
+	cancel     context.CancelFunc `json:"-"`
 }
 
 // AsyncChatMessageResult returns immediately after saving the user message and launching streaming execution.
@@ -97,6 +99,22 @@ func (c *ChatService) clearActiveStream(sessionUID, streamID string) {
 	if cur, ok := c.activeMap[strings.TrimSpace(sessionUID)]; ok && cur.StreamID == streamID {
 		delete(c.activeMap, strings.TrimSpace(sessionUID))
 	}
+}
+
+// StopActiveStream cancels the currently streaming Agent execution for a chat session.
+func (c *ChatService) StopActiveStream(sessionUID string) bool {
+	c.activeMu.RLock()
+	cur := c.activeMap[strings.TrimSpace(sessionUID)]
+	var cancelFn context.CancelFunc
+	if cur != nil {
+		cancelFn = cur.cancel
+	}
+	c.activeMu.RUnlock()
+	if cancelFn == nil {
+		return false
+	}
+	cancelFn()
+	return true
 }
 
 func (c *ChatService) writeBotMCPConfig(bot *domain.BotAgent) string {
@@ -172,9 +190,62 @@ func (c *ChatService) CreateSession(userUID, botUID, projectUID, title string, s
 }
 
 func (c *ChatService) ListSessions() ([]domain.ChatSession, error) {
+	return c.ListSessionsForUser("")
+}
+
+func (c *ChatService) ListSessionsForUser(userUID string) ([]domain.ChatSession, error) {
 	var list []domain.ChatSession
-	err := c.db.Order("COALESCE(last_message_at, created_at) DESC, id DESC").Find(&list).Error
-	return list, err
+	q := c.db.Order("COALESCE(last_message_at, created_at) DESC, id DESC")
+	if uid := strings.TrimSpace(userUID); uid != "" {
+		q = q.Where("user_uid = ?", uid)
+	}
+	err := q.Find(&list).Error
+	if err != nil || len(list) == 0 {
+		return list, err
+	}
+	// Lazily backfill missing conversation summaries for legacy sessions so the history list always shows a clean gist.
+	missingUIDs := make([]string, 0)
+	for _, s := range list {
+		if strings.TrimSpace(s.Summary) == "" && s.MessageCount > 0 {
+			missingUIDs = append(missingUIDs, s.UID)
+		}
+	}
+	if len(missingUIDs) > 0 {
+		var msgs []domain.ChatMessage
+		if c.db.Where("session_uid IN ? AND role IN ?", missingUIDs, []string{"user", "assistant"}).
+			Order("id DESC").
+			Find(&msgs).Error == nil {
+			latestUser := map[string]string{}
+			latestAsst := map[string]string{}
+			for _, m := range msgs {
+				if m.Role == "user" {
+					if _, ok := latestUser[m.SessionUID]; !ok {
+						latestUser[m.SessionUID] = m.Content
+					}
+				} else if m.Role == "assistant" {
+					if _, ok := latestAsst[m.SessionUID]; !ok {
+						latestAsst[m.SessionUID] = m.Content
+					}
+				}
+			}
+			for i := range list {
+				if strings.TrimSpace(list[i].Summary) != "" {
+					continue
+				}
+				uTxt := latestUser[list[i].UID]
+				aTxt := latestAsst[list[i].UID]
+				if uTxt == "" && aTxt == "" {
+					continue
+				}
+				gist := deriveConversationSummary(uTxt, aTxt)
+				if gist != "" {
+					list[i].Summary = gist
+					_ = c.db.Model(&domain.ChatSession{}).Where("uid = ?", list[i].UID).Update("summary", gist).Error
+				}
+			}
+		}
+	}
+	return list, nil
 }
 
 func (c *ChatService) ListMessages(sessionUID string) ([]domain.ChatMessage, error) {
@@ -232,6 +303,103 @@ func (c *ChatService) ResetNativeSession(sessionUID string) (*domain.ChatSession
 	return &sess, nil
 }
 
+// SwitchSessionBot switches the active BotAgent of a persistent ChatSession mid-conversation.
+// When carryContext is true, prior messages after ContextStartMsgID are handed off cleanly to the
+// incoming Agent (while clearing the old CLI native session ID to avoid cross-provider session clashes).
+// When carryContext is false, ContextStartMsgID is advanced to the latest message so the incoming
+// Agent starts with a clean context while keeping earlier messages visible in the timeline.
+func (c *ChatService) SwitchSessionBot(sessionUID, nextBotUID string, carryContext bool) (*domain.ChatSession, *domain.ChatMessage, error) {
+	if c.GetActiveStream(sessionUID) != nil {
+		return nil, nil, fmt.Errorf("当前对话正在回复中，请等待本轮完成后再切换 Agent")
+	}
+	var sess domain.ChatSession
+	if err := c.db.Where("uid = ?", sessionUID).First(&sess).Error; err != nil {
+		return nil, nil, fmt.Errorf("chat session not found")
+	}
+	var nextBot domain.BotAgent
+	if err := c.db.Where("uid = ?", strings.TrimSpace(nextBotUID)).First(&nextBot).Error; err != nil {
+		return nil, nil, fmt.Errorf("target bot not found")
+	}
+
+	prevBotUID := sess.BotUID
+	prevBotName := sess.BotName
+	if prevBotUID == nextBot.UID && carryContext {
+		return &sess, nil, nil
+	}
+
+	var carriedCount int64
+	_ = c.db.Model(&domain.ChatMessage{}).
+		Where("session_uid = ? AND role IN ? AND id > ?", sess.UID, []string{"user", "assistant"}, sess.ContextStartMsgID).
+		Count(&carriedCount).Error
+
+	updates := map[string]any{
+		"bot_uid":                 nextBot.UID,
+		"bot_name":                nextBot.Name,
+		"native_session_id":       "",
+		"native_session_provider": "",
+		"native_session_work_dir": "",
+	}
+
+	var nextCtxStartID uint64 = sess.ContextStartMsgID
+	if !carryContext {
+		var latest domain.ChatMessage
+		if err := c.db.Where("session_uid = ?", sess.UID).Order("id DESC").First(&latest).Error; err == nil {
+			nextCtxStartID = latest.ID
+			updates["context_start_msg_id"] = nextCtxStartID
+		}
+	}
+
+	if err := c.db.Model(&sess).Updates(updates).Error; err != nil {
+		return nil, nil, err
+	}
+	sess.BotUID = nextBot.UID
+	sess.BotName = nextBot.Name
+	sess.NativeSessionID = ""
+	sess.NativeSessionProvider = ""
+	sess.NativeSessionWorkDir = ""
+	sess.ContextStartMsgID = nextCtxStartID
+
+	var noticeMsg *domain.ChatMessage
+	if sess.MessageCount > 0 || carriedCount > 0 {
+		var text string
+		if prevBotUID == nextBot.UID && !carryContext {
+			text = fmt.Sprintf("已为「%s」开启全新上下文（不再携带此前对话）", nextBot.Name)
+		} else if carryContext && carriedCount > 0 {
+			turns := (carriedCount + 1) / 2
+			text = fmt.Sprintf("已切换至「%s」· 自动携带前 %d 轮对话上下文", nextBot.Name, turns)
+		} else if carryContext {
+			text = fmt.Sprintf("已切换至「%s」", nextBot.Name)
+		} else {
+			text = fmt.Sprintf("已切换至「%s」· 全新上下文（不携带此前历史）", nextBot.Name)
+		}
+		metaJSON, _ := json.Marshal(map[string]any{
+			"event":           "agent_switch",
+			"fromBotUid":      prevBotUID,
+			"fromBotName":     prevBotName,
+			"toBotUid":        nextBot.UID,
+			"toBotName":       nextBot.Name,
+			"carryContext":    carryContext,
+			"carriedMessages": carriedCount,
+		})
+		msg := domain.ChatMessage{
+			UID:            "msg_" + uuid.NewString()[:8],
+			SessionUID:     sess.UID,
+			Role:           "system",
+			BotUID:         nextBot.UID,
+			BotName:        nextBot.Name,
+			RoleKey:        nextBot.RoleKey,
+			Content:        text,
+			ToolEventsJSON: string(metaJSON),
+			Status:         "DONE",
+		}
+		if err := c.db.Create(&msg).Error; err == nil {
+			noticeMsg = &msg
+		}
+	}
+
+	return &sess, noticeMsg, nil
+}
+
 func (c *ChatService) DeleteSession(sessionUID string) error {
 	return c.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("session_uid = ?", sessionUID).Delete(&domain.ChatMessage{}).Error; err != nil {
@@ -276,16 +444,21 @@ func (c *ChatService) SendMessageWithAttachments(
 	if _, err := c.createUserMessageAndAutoTitle(&sess, content, attachments); err != nil {
 		return nil, err
 	}
-	return c.executeAssistantTurn(ctx, &sess, &bot, content, attachments, dryRun, emit, nil)
+	return c.executeAssistantTurn(ctx, &sess, &bot, content, attachments, executor.PermissionAuto, dryRun, emit, nil)
 }
 
 // StartMessageAsync persists the user message immediately and launches the Bot response
 // in the background publishing structured SSE events to EventBroker for native EventSource streaming.
 func (c *ChatService) StartMessageAsync(sessionUID, content string, dryRun bool) (*AsyncChatMessageResult, error) {
-	return c.StartMessageAsyncWithAttachments(sessionUID, content, nil, dryRun)
+	return c.StartMessageAsyncWithOptions(sessionUID, content, nil, executor.PermissionAuto, dryRun)
 }
 
 func (c *ChatService) StartMessageAsyncWithAttachments(sessionUID, content string, attachments []executor.AttachmentRef, dryRun bool) (*AsyncChatMessageResult, error) {
+	return c.StartMessageAsyncWithOptions(sessionUID, content, attachments, executor.PermissionAuto, dryRun)
+}
+
+func (c *ChatService) StartMessageAsyncWithOptions(sessionUID, content string, attachments []executor.AttachmentRef, permMode executor.PermissionMode, dryRun bool) (*AsyncChatMessageResult, error) {
+	permMode = executor.NormalizePermissionMode(string(permMode), false)
 	content = strings.TrimSpace(content)
 	if content == "" && len(attachments) == 0 {
 		return nil, fmt.Errorf("message content is required")
@@ -330,6 +503,8 @@ func (c *ChatService) StartMessageAsyncWithAttachments(sessionUID, content strin
 		"model":        bot.Model,
 	})
 
+	runCtx, cancel := context.WithCancel(context.Background())
+
 	c.setActiveStream(sess.UID, &ActiveChatStream{
 		StreamID:   streamID,
 		SessionUID: sess.UID,
@@ -337,6 +512,7 @@ func (c *ChatService) StartMessageAsyncWithAttachments(sessionUID, content strin
 		BotName:    bot.Name,
 		RoleKey:    bot.RoleKey,
 		StartedAt:  time.Now().UTC(),
+		cancel:     cancel,
 	})
 
 	sessCopy := sess
@@ -347,8 +523,9 @@ func (c *ChatService) StartMessageAsyncWithAttachments(sessionUID, content strin
 	c.bgWG.Add(1)
 	go func() {
 		defer c.bgWG.Done()
+		defer cancel()
 		defer c.clearActiveStream(sessCopy.UID, streamID)
-		assistantMsg, execErr := c.executeAssistantTurn(context.Background(), &sessCopy, &botCopy, content, attCopy, dryRun, nil, publishEvent)
+		assistantMsg, execErr := c.executeAssistantTurn(runCtx, &sessCopy, &botCopy, content, attCopy, permMode, dryRun, nil, publishEvent)
 		if execErr != nil && assistantMsg == nil {
 			publishEvent("error", map[string]any{"error": execErr.Error()})
 			return
@@ -357,6 +534,7 @@ func (c *ChatService) StartMessageAsyncWithAttachments(sessionUID, content strin
 			"userMessage":      userMsgCopy,
 			"assistantMessage": assistantMsg,
 			"session":          sessCopy,
+			"interrupted":      errors.Is(runCtx.Err(), context.Canceled),
 		})
 	}()
 
@@ -388,20 +566,33 @@ func (c *ChatService) createUserMessageAndAutoTitle(sess *domain.ChatSession, co
 		return nil, err
 	}
 
-	// Set a clean temporary topic placeholder on first turn; final concise topic will be distilled once the Agent replies.
+	// Set a clean temporary topic & summary placeholder on first turn; final concise topic/summary will be distilled once the Agent replies.
+	sessUpdates := map[string]any{}
 	if sess.MessageCount == 0 && (strings.TrimSpace(sess.Title) == "" || strings.HasPrefix(sess.Title, "新对话")) {
 		tempTitle := deriveConciseTopic(content, "")
 		if tempTitle != "" {
-			_ = c.db.Model(sess).Update("title", tempTitle).Error
+			sessUpdates["title"] = tempTitle
 			sess.Title = tempTitle
 		}
+	}
+	if strings.TrimSpace(sess.Summary) == "" {
+		if tempGist := deriveConversationSummary(content, ""); tempGist != "" {
+			sessUpdates["summary"] = tempGist
+			sess.Summary = tempGist
+		}
+	}
+	if len(sessUpdates) > 0 {
+		_ = c.db.Model(sess).Updates(sessUpdates).Error
 	}
 	return &userMsg, nil
 }
 
 var (
 	chatTitleTagRe    = regexp.MustCompile(`(?is)\s*<!--\s*TITLE\s*:\s*([^<>]+?)\s*-->\s*`)
+	chatSummaryTagRe  = regexp.MustCompile(`(?is)\s*<!--\s*SUMMARY\s*:\s*([^<>]+?)\s*-->\s*`)
 	codeFenceStripRe  = regexp.MustCompile("(?s)```.*?```")
+	inlineCodeStripRe = regexp.MustCompile("`([^`]+)`")
+	mdLinkStripRe     = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
 	urlStripRe        = regexp.MustCompile(`https?://\S+`)
 	leadingFluffRe    = regexp.MustCompile(`^(?:你好[，,！!\s]*|您好[，,！!\s]*|hi[,\s]*|hello[,\s]*|请问[，,\s]*|麻烦[你您]?|请[你您]?|帮我|帮忙|能不能|可以帮我|我想让你|我想|我需要|想要|现在需要|看一下|看看|查一下|查查)+`)
 	genericHeadingSet = map[string]bool{
@@ -411,16 +602,120 @@ var (
 	}
 )
 
-// extractAndStripTitleTag parses a trailing `<!--TITLE:...-->` marker produced by the LLM
-// and returns (cleanedReply, extractedTitle).
-func extractAndStripTitleTag(reply string) (string, string) {
-	m := chatTitleTagRe.FindStringSubmatch(reply)
-	if len(m) < 2 {
-		return reply, ""
+// extractAndStripMetaTags parses trailing `<!--TITLE:...-->` and `<!--SUMMARY:...-->` markers
+// produced by the LLM and returns (cleanedReply, extractedTitle, extractedSummary).
+func extractAndStripMetaTags(reply string) (string, string, string) {
+	cleaned := reply
+	var title, summary string
+	if m := chatTitleTagRe.FindStringSubmatch(cleaned); len(m) >= 2 {
+		title = sanitizeTopicTitle(m[1])
+		cleaned = chatTitleTagRe.ReplaceAllString(cleaned, "\n")
 	}
-	cleaned := strings.TrimSpace(chatTitleTagRe.ReplaceAllString(reply, "\n"))
-	title := sanitizeTopicTitle(m[1])
+	if m := chatSummaryTagRe.FindStringSubmatch(cleaned); len(m) >= 2 {
+		summary = sanitizeConversationSummary(m[1])
+		cleaned = chatSummaryTagRe.ReplaceAllString(cleaned, "\n")
+	}
+	return strings.TrimSpace(cleaned), title, summary
+}
+
+// extractAndStripTitleTag keeps backwards compatibility with callers/tests expecting only title extraction.
+func extractAndStripTitleTag(reply string) (string, string) {
+	cleaned, title, _ := extractAndStripMetaTags(reply)
 	return cleaned, title
+}
+
+func sanitizeConversationSummary(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = codeFenceStripRe.ReplaceAllString(s, " ")
+	s = mdLinkStripRe.ReplaceAllString(s, "$1")
+	s = inlineCodeStripRe.ReplaceAllString(s, "$1")
+	s = urlStripRe.ReplaceAllString(s, " ")
+	s = strings.NewReplacer("**", "", "__", "", "###", "", "##", "", "#", "", "> ", "", "\r", " ", "\n", " ").Replace(s)
+	s = strings.Join(strings.Fields(s), " ")
+	s = strings.TrimLeft(s, "-*•·:： ")
+	runes := []rune(s)
+	if len(runes) > 68 {
+		s = strings.TrimRight(string(runes[:66]), "，,、;；:： ") + "…"
+	}
+	return strings.TrimSpace(s)
+}
+
+// deriveConversationSummary distills a clean 1-line semantic gist of a conversation turn
+// for display in the Antigravity-style conversation history list.
+func deriveConversationSummary(userText, assistantReply string) string {
+	// Prefer the first substantive prose line from the assistant's reply (skipping bare headings / code blocks).
+	if strings.TrimSpace(assistantReply) != "" {
+		stripped := codeFenceStripRe.ReplaceAllString(assistantReply, "\n")
+		for _, line := range strings.Split(stripped, "\n") {
+			t := strings.TrimSpace(line)
+			if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "|") || strings.HasPrefix(t, "---") {
+				continue
+			}
+			cand := sanitizeConversationSummary(t)
+			if len([]rune(cand)) >= 8 {
+				return cand
+			}
+		}
+	}
+	// Fallback to cleaned user intent.
+	u := codeFenceStripRe.ReplaceAllString(userText, " ")
+	u = strings.ReplaceAll(u, "\r\n", "\n")
+	for _, line := range strings.Split(u, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		for i := 0; i < 3; i++ {
+			next := strings.TrimSpace(leadingFluffRe.ReplaceAllString(t, ""))
+			if next == t || next == "" {
+				break
+			}
+			t = next
+		}
+		cand := sanitizeConversationSummary(t)
+		if cand != "" {
+			return cand
+		}
+	}
+	return ""
+}
+
+// extractToolDigest returns a compact comma-separated list of notable tools/MCPs invoked in a saved message.
+func extractToolDigest(toolEventsJSON string) string {
+	if strings.TrimSpace(toolEventsJSON) == "" {
+		return ""
+	}
+	var parsed struct {
+		ToolSteps []struct {
+			Kind   string `json:"kind"`
+			Server string `json:"server"`
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		} `json:"toolSteps"`
+	}
+	if err := json.Unmarshal([]byte(toolEventsJSON), &parsed); err != nil || len(parsed.ToolSteps) == 0 {
+		return ""
+	}
+	seen := map[string]bool{}
+	names := make([]string, 0, len(parsed.ToolSteps))
+	for _, st := range parsed.ToolSteps {
+		label := strings.TrimSpace(st.Name)
+		if st.Server != "" && label != "" {
+			label = st.Server + ":" + label
+		}
+		if label == "" || seen[label] {
+			continue
+		}
+		seen[label] = true
+		names = append(names, label)
+		if len(names) >= 6 {
+			break
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return strings.Join(names, ", ")
 }
 
 func sanitizeTopicTitle(raw string) string {
@@ -499,13 +794,17 @@ func (c *ChatService) executeAssistantTurn(
 	bot *domain.BotAgent,
 	content string,
 	attachments []executor.AttachmentRef,
+	permMode executor.PermissionMode,
 	dryRun bool,
 	rawEmit func(executor.StreamEvent),
 	uiEmit func(eventType string, payload any),
 ) (*domain.ChatMessage, error) {
-	// Build conversation history + project rules + skills + memories
+	permMode = executor.NormalizePermissionMode(string(permMode), false)
+	// Build conversation history (only user/assistant messages after ContextStartMsgID) + project rules + skills + memories
 	var history []domain.ChatMessage
-	_ = c.db.Where("session_uid = ?", sess.UID).Order("id ASC").Find(&history).Error
+	_ = c.db.Where("session_uid = ? AND role IN ? AND id > ?", sess.UID, []string{"user", "assistant"}, sess.ContextStartMsgID).
+		Order("id ASC").
+		Find(&history).Error
 
 	var workDir string
 	var projectRules string
@@ -519,6 +818,21 @@ func (c *ChatService) executeAssistantTurn(
 		}
 	}
 
+	// Detect whether we are handing off from a different Agent mid-conversation.
+	var prevBotName string
+	wasSwitched := false
+	if len(history) > 1 {
+		for i := len(history) - 2; i >= 0; i-- {
+			if history[i].Role == "assistant" {
+				if history[i].BotUID != "" && history[i].BotUID != bot.UID {
+					wasSwitched = true
+					prevBotName = fallback(history[i].BotName, "前序 Agent")
+				}
+				break
+			}
+		}
+	}
+
 	buildFullPrompt := func(includeHistory bool) string {
 		var promptBuf strings.Builder
 		if !includeHistory {
@@ -528,17 +842,36 @@ func (c *ChatService) executeAssistantTurn(
 			promptBuf.WriteString("## 项目规范 (" + projectName + ")\n" + projectRules + "\n\n")
 		}
 		if len(history) > 1 {
-			promptBuf.WriteString("## 近期对话上下文\n")
+			if wasSwitched {
+				promptBuf.WriteString(fmt.Sprintf("## 跨 Agent 会话交接上下文（前序由「%s」处理，现已切换为你「%s」）\n", prevBotName, bot.Name))
+				promptBuf.WriteString("用户在同一对话中将任务交接给了你。请直接继承以下历史对话中的结论、约定、上下文与前序工具操作，不要重复询问已确认的信息，并用你自身的能力（Skills / MCP / 模型）继续响应用户最新提问。\n\n")
+			} else {
+				promptBuf.WriteString("## 近期对话上下文\n")
+			}
 			startIdx := 0
-			if len(history) > 16 {
-				startIdx = len(history) - 16
+			if len(history) > 20 {
+				startIdx = len(history) - 20
 			}
 			for _, m := range history[startIdx : len(history)-1] {
 				body := m.Content
-				if len([]rune(body)) > 1200 {
-					body = string([]rune(body)[:1200]) + "…"
+				if len([]rune(body)) > 1400 {
+					body = string([]rune(body)[:1400]) + "…"
 				}
-				promptBuf.WriteString(fmt.Sprintf("[%s]: %s\n", m.Role, body))
+				speaker := "用户"
+				if m.Role == "assistant" {
+					if strings.TrimSpace(m.BotName) != "" {
+						speaker = "Agent: " + strings.TrimSpace(m.BotName)
+					} else {
+						speaker = "assistant"
+					}
+				}
+				if m.Role == "assistant" {
+					if tools := extractToolDigest(m.ToolEventsJSON); tools != "" {
+						promptBuf.WriteString(fmt.Sprintf("[%s] (已调用工具: %s): %s\n", speaker, tools, body))
+						continue
+					}
+				}
+				promptBuf.WriteString(fmt.Sprintf("[%s]: %s\n", speaker, body))
 			}
 			promptBuf.WriteString("\n")
 		}
@@ -552,6 +885,8 @@ func (c *ChatService) executeAssistantTurn(
 	}
 	canResume := bot.ExecutorKind == domain.ExecutorLocalCLI &&
 		!dryRun &&
+		!wasSwitched &&
+		permMode != executor.PermissionReview &&
 		strings.TrimSpace(sess.NativeSessionID) != "" &&
 		strings.EqualFold(sess.NativeSessionProvider, normProvider) &&
 		sess.NativeSessionWorkDir == workDir
@@ -559,7 +894,7 @@ func (c *ChatService) executeAssistantTurn(
 	isFirstTurn := sess.MessageCount == 0
 	sysPrompt := composeBotSystemPromptForProject(c.db, bot, sess.ProjectUID)
 	if isFirstTurn {
-		titleHint := "【首轮会话主题提炼要求】请在完成正常回答后，在回复的最末尾单独另起一行附加隐藏主题标签：`<!--TITLE:6到16字精炼中文主题-->`，用来高度概括本次对话的核心议题（例如「排查 Jenkins 构建失败」「设计订单缓存方案」），禁止照搬用户原话。"
+		titleHint := "【首轮会话主题提炼要求】请在完成正常回答后，在回复的最末尾单独另起一行附加隐藏标签：`<!--TITLE:6到16字精炼中文主题-->` 和 `<!--SUMMARY:15到45字一句话概括本次对话核心内容-->`（例如 `<!--TITLE:排查 Jenkins 构建失败-->`），禁止照搬用户原话。"
 		if sysPrompt != "" {
 			sysPrompt += "\n\n" + titleHint
 		} else {
@@ -579,32 +914,66 @@ func (c *ChatService) executeAssistantTurn(
 	var textBuf strings.Builder
 	var promptTokens, completionTokens int
 	var observedSessionID string
+	var observedModel string
+	var permissionDeniedSeen bool
 	trace := NewTraceCollector()
 	start := time.Now()
 
 	runExec := func(resumeID string, includeHistory bool) error {
 		return execImpl.Execute(ctx, executor.ExecutionRequest{
-			RunUID:          sess.UID,
-			NodeKey:         "chat",
-			NodeName:        bot.Name,
-			Prompt:          buildFullPrompt(includeHistory),
-			WorkDir:         workDir,
-			SystemPrompt:    sysPrompt,
-			Provider:        bot.Provider,
-			Model:           bot.Model,
-			BaseURL:         bot.BaseURL,
-			APIKeyEnv:       bot.APIKeyEnv,
-			MCPConfigPath:   mcpConfigPath,
-			ResumeSessionID: resumeID,
-			Attachments:     attachments,
-			DryRun:          dryRun,
-			Attempt:         1,
+			RunUID:              sess.UID,
+			NodeKey:             "chat",
+			NodeName:            bot.Name,
+			Prompt:              buildFullPrompt(includeHistory),
+			WorkDir:             workDir,
+			SystemPrompt:        sysPrompt,
+			Provider:            bot.Provider,
+			Model:               bot.Model,
+			BaseURL:             bot.BaseURL,
+			APIKeyEnv:           bot.APIKeyEnv,
+			MCPConfigPath:       mcpConfigPath,
+			ResumeSessionID:     resumeID,
+			Attachments:         attachments,
+			ReadOnly:            permMode == executor.PermissionReview,
+			PermissionMode:      permMode,
+			InteractiveApproval: true,
+			DryRun:              dryRun,
+			Attempt:             1,
 		}, func(ev executor.StreamEvent) {
 			trace.Observe(ev)
 			switch ev.Type {
 			case "session_id":
 				if sid := strings.TrimSpace(ev.Content); sid != "" {
 					observedSessionID = sid
+				}
+			case "model":
+				if m := strings.TrimSpace(ev.Content); m != "" {
+					observedModel = m
+				}
+			case "permission_request":
+				if uiEmit != nil {
+					uiEmit("permission_request", map[string]any{
+						"id":       ev.Meta["id"],
+						"toolName": ev.Meta["toolName"],
+						"toolKind": ev.Meta["toolKind"],
+						"title":    ev.Meta["title"],
+						"summary":  ev.Meta["summary"],
+					})
+				}
+			case "permission_resolved":
+				if uiEmit != nil {
+					uiEmit("permission_resolved", map[string]any{
+						"decision": ev.Meta["decision"],
+						"title":    ev.Meta["title"],
+					})
+				}
+			case "permission_denied":
+				permissionDeniedSeen = true
+				if uiEmit != nil {
+					uiEmit("permission_denied", map[string]any{
+						"toolName": ev.Meta["toolName"],
+						"reason":   ev.Content,
+					})
 				}
 			case "text":
 				textBuf.WriteString(ev.Content)
@@ -661,9 +1030,9 @@ func (c *ChatService) executeAssistantTurn(
 	var execErr error
 	if canResume {
 		execErr = runExec(sess.NativeSessionID, false)
-		// If native session resume failed cleanly before producing any reply (e.g. expired CLI session),
+		// If native session resume failed cleanly before producing any reply (and was NOT user-cancelled),
 		// transparently fall back to a fresh session with history replay.
-		if execErr != nil && textBuf.Len() == 0 {
+		if execErr != nil && textBuf.Len() == 0 && !errors.Is(ctx.Err(), context.Canceled) {
 			sess.NativeSessionID = ""
 			observedSessionID = ""
 			trace = NewTraceCollector()
@@ -674,16 +1043,21 @@ func (c *ChatService) executeAssistantTurn(
 	}
 
 	elapsed := time.Since(start).Milliseconds()
-	toolSteps, thinkingText := trace.Finalize(execErr != nil)
-	traceJSON, _ := json.Marshal(map[string]any{
-		"toolSteps": toolSteps,
-		"thinking":  thinkingText,
-	})
+	wasCancelled := errors.Is(ctx.Err(), context.Canceled)
+	toolSteps, thinkingText := trace.Finalize(execErr != nil && !wasCancelled)
 	status := "DONE"
 	errMsg := ""
 	replyText := strings.TrimSpace(textBuf.String())
-	replyText, aiExtractedTitle := extractAndStripTitleTag(replyText)
-	if execErr != nil {
+	replyText, aiExtractedTitle, aiExtractedSummary := extractAndStripMetaTags(replyText)
+	if wasCancelled {
+		status = "CANCELLED"
+		if replyText == "" {
+			replyText = "（已由你中断生成）"
+		} else {
+			replyText += "\n\n*（已由你中断生成）*"
+		}
+		execErr = nil
+	} else if execErr != nil {
 		status = "FAILED"
 		errMsg = execErr.Error()
 		if replyText == "" {
@@ -695,17 +1069,28 @@ func (c *ChatService) executeAssistantTurn(
 	if replyText == "" {
 		replyText = "已收到，已完成处理。"
 	}
+	permBlocked := !wasCancelled && (permissionDeniedSeen || detectPermissionRestrictionText(replyText))
+	traceJSON, _ := json.Marshal(map[string]any{
+		"toolSteps":         toolSteps,
+		"thinking":          thinkingText,
+		"permissionMode":    string(permMode),
+		"permissionBlocked": permBlocked,
+		"interrupted":       wasCancelled,
+	})
 
 	assistantMsg := domain.ChatMessage{
 		UID:              "msg_" + uuid.NewString()[:8],
 		SessionUID:       sess.UID,
 		Role:             "assistant",
+		BotUID:           bot.UID,
+		BotName:          bot.Name,
+		RoleKey:          bot.RoleKey,
 		Content:          replyText,
 		ToolEventsJSON:   string(traceJSON),
 		ElapsedMs:        elapsed,
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
-		ModelName:        fallback(bot.Model, bot.Provider),
+		ModelName:        fallback(observedModel, strings.TrimSpace(bot.Model)),
 		Status:           status,
 		ErrorMessage:     errMsg,
 	}
@@ -724,6 +1109,14 @@ func (c *ChatService) executeAssistantTurn(
 			sessUpdates["title"] = finalTitle
 			sess.Title = finalTitle
 		}
+	}
+	finalSummary := aiExtractedSummary
+	if finalSummary == "" {
+		finalSummary = deriveConversationSummary(content, replyText)
+	}
+	if finalSummary != "" {
+		sessUpdates["summary"] = finalSummary
+		sess.Summary = finalSummary
 	}
 	if observedSessionID != "" {
 		sessUpdates["native_session_id"] = observedSessionID
@@ -811,4 +1204,26 @@ func composeBotSystemPromptForProject(db *gorm.DB, bot *domain.BotAgent, project
 		b.WriteString(memBlock)
 	}
 	return b.String()
+}
+
+// detectPermissionRestrictionText checks whether an Agent's reply indicates it was blocked
+// by a read-only sandbox, plan mode, or missing write/shell approval so the UI can surface
+// a one-click "Authorize & Continue" escalation action bar.
+func detectPermissionRestrictionText(reply string) bool {
+	low := strings.ToLower(strings.TrimSpace(reply))
+	if low == "" {
+		return false
+	}
+	markers := []string{
+		"没有权限", "无权限", "权限不足", "权限受限", "需人工审批", "需要审批", "请授予", "无法写入", "写不进去",
+		"只读模式", "只读沙箱", "只读权限", "只读环境",
+		"requires approval", "permission denied", "read-only sandbox", "read-only mode",
+		"cannot write", "operation not permitted", "write access", "approval required",
+	}
+	for _, m := range markers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
 }

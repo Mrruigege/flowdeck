@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -36,6 +37,7 @@ type PostGroupMessageInput struct {
 	Content        string
 	MentionBotUID  string
 	Attachments    []executor.AttachmentRef
+	PermissionMode executor.PermissionMode
 	DryRun         bool
 }
 
@@ -69,6 +71,7 @@ type ActiveMentionStream struct {
 	RequirementUID string               `json:"requirementUid"`
 	TargetBot      MentionTargetBotInfo `json:"targetBot"`
 	StartedAt      time.Time            `json:"startedAt"`
+	cancel         context.CancelFunc   `json:"-"`
 }
 
 func (s *WorkflowService) GetActiveMention(reqUID string) *ActiveMentionStream {
@@ -97,6 +100,22 @@ func (s *WorkflowService) clearActiveMention(reqUID, streamID string) {
 	if cur, ok := s.activeMentions[strings.TrimSpace(reqUID)]; ok && cur.StreamID == streamID {
 		delete(s.activeMentions, strings.TrimSpace(reqUID))
 	}
+}
+
+// StopActiveMention cancels the currently streaming @Bot execution in a Requirement group room.
+func (s *WorkflowService) StopActiveMention(reqUID string) bool {
+	s.activeMentionsMu.RLock()
+	cur := s.activeMentions[strings.TrimSpace(reqUID)]
+	var cancelFn context.CancelFunc
+	if cur != nil {
+		cancelFn = cur.cancel
+	}
+	s.activeMentionsMu.RUnlock()
+	if cancelFn == nil {
+		return false
+	}
+	cancelFn()
+	return true
 }
 
 func (s *WorkflowService) AppendGroupMessage(in GroupMessageInput) (*domain.RequirementMessage, error) {
@@ -214,7 +233,7 @@ func (s *WorkflowService) PostGroupMessageStream(
 		return res, nil
 	}
 
-	agentMsg, err := s.executeGroupMention(ctx, &req, &latestRun, targetBot, in.SenderName, content, in.Attachments, in.DryRun, emit)
+	agentMsg, err := s.executeGroupMention(ctx, &req, &latestRun, targetBot, in.SenderName, content, in.Attachments, in.PermissionMode, in.DryRun, emit)
 	if err != nil {
 		return res, err
 	}
@@ -301,12 +320,15 @@ func (s *WorkflowService) StartGroupMessageAsync(in PostGroupMessageInput) (*Asy
 		"model":        targetBot.Model,
 	})
 
+	runCtx, cancel := context.WithCancel(context.Background())
+
 	// Register active mention stream BEFORE launching goroutine so switching tabs immediately sees it.
 	s.setActiveMention(req.UID, &ActiveMentionStream{
 		StreamID:       streamID,
 		RequirementUID: req.UID,
 		TargetBot:      *out.TargetBot,
 		StartedAt:      time.Now().UTC(),
+		cancel:         cancel,
 	})
 
 	reqCopy := req
@@ -314,14 +336,16 @@ func (s *WorkflowService) StartGroupMessageAsync(in PostGroupMessageInput) (*Asy
 	botCopy := *targetBot
 	userMsgCopy := *userMsg
 	senderName := in.SenderName
+	permMode := executor.NormalizePermissionMode(string(in.PermissionMode), false)
 	dryRun := in.DryRun
 	attCopy := append([]executor.AttachmentRef(nil), in.Attachments...)
 
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
+		defer cancel()
 		defer s.clearActiveMention(reqCopy.UID, streamID)
-		agentMsg, execErr := s.executeGroupMention(context.Background(), &reqCopy, &runCopy, &botCopy, senderName, content, attCopy, dryRun, func(eventType string, payload any) {
+		agentMsg, execErr := s.executeGroupMention(runCtx, &reqCopy, &runCopy, &botCopy, senderName, content, attCopy, permMode, dryRun, func(eventType string, payload any) {
 			if eventType == "agent_start" {
 				return // already emitted synchronously above
 			}
@@ -348,9 +372,11 @@ func (s *WorkflowService) executeGroupMention(
 	senderName string,
 	content string,
 	attachments []executor.AttachmentRef,
+	permMode executor.PermissionMode,
 	dryRun bool,
 	emit func(eventType string, payload any),
 ) (*domain.RequirementMessage, error) {
+	permMode = executor.NormalizePermissionMode(string(permMode), false)
 	emit("agent_start", map[string]any{
 		"botUid":       targetBot.UID,
 		"botName":      targetBot.Name,
@@ -394,30 +420,58 @@ func (s *WorkflowService) executeGroupMention(
 	}
 
 	execReq := executor.ExecutionRequest{
-		RunUID:        latestRun.UID,
-		NodeKey:       "group_mention",
-		NodeName:      "群聊 @对话 — " + targetBot.Name,
-		Prompt:        prompt,
-		SystemPrompt:  composeBotSystemPromptForProject(s.db, targetBot, req.ProjectUID),
-		WorkDir:       workDir,
-		Provider:      targetBot.Provider,
-		Model:         targetBot.Model,
-		BaseURL:       targetBot.BaseURL,
-		APIKeyEnv:     targetBot.APIKeyEnv,
-		MCPConfigPath: mcpConfigPath,
-		Attachments:   attachments,
-		DryRun:        useDryRun,
-		Attempt:       1,
-		Env:           env,
+		RunUID:              latestRun.UID,
+		NodeKey:             "group_mention",
+		NodeName:            "群聊 @对话 — " + targetBot.Name,
+		Prompt:              prompt,
+		SystemPrompt:        composeBotSystemPromptForProject(s.db, targetBot, req.ProjectUID),
+		WorkDir:             workDir,
+		Provider:            targetBot.Provider,
+		Model:               targetBot.Model,
+		BaseURL:             targetBot.BaseURL,
+		APIKeyEnv:           targetBot.APIKeyEnv,
+		MCPConfigPath:       mcpConfigPath,
+		Attachments:         attachments,
+		ReadOnly:            permMode == executor.PermissionReview,
+		PermissionMode:      permMode,
+		InteractiveApproval: true,
+		DryRun:              useDryRun,
+		Attempt:             1,
+		Env:                 env,
 	}
 
 	var textBuf strings.Builder
 	var promptTokens, completionTokens int
+	var observedModel string
+	var permissionDeniedSeen bool
 	trace := NewTraceCollector()
 	start := time.Now()
 	execErr := execImpl.Execute(ctx, execReq, func(ev executor.StreamEvent) {
 		trace.Observe(ev)
 		switch ev.Type {
+		case "model":
+			if m := strings.TrimSpace(ev.Content); m != "" {
+				observedModel = m
+			}
+		case "permission_request":
+			emit("permission_request", map[string]any{
+				"id":       ev.Meta["id"],
+				"toolName": ev.Meta["toolName"],
+				"toolKind": ev.Meta["toolKind"],
+				"title":    ev.Meta["title"],
+				"summary":  ev.Meta["summary"],
+			})
+		case "permission_resolved":
+			emit("permission_resolved", map[string]any{
+				"decision": ev.Meta["decision"],
+				"title":    ev.Meta["title"],
+			})
+		case "permission_denied":
+			permissionDeniedSeen = true
+			emit("permission_denied", map[string]any{
+				"toolName": ev.Meta["toolName"],
+				"reason":   ev.Content,
+			})
 		case "text":
 			textBuf.WriteString(ev.Content)
 			emit("text", map[string]any{"delta": ev.Content})
@@ -459,11 +513,19 @@ func (s *WorkflowService) executeGroupMention(
 		}
 	})
 	durMs := time.Since(start).Milliseconds()
-	toolSteps, thinkingText := trace.Finalize(execErr != nil)
+	wasCancelled := errors.Is(ctx.Err(), context.Canceled)
+	toolSteps, thinkingText := trace.Finalize(execErr != nil && !wasCancelled)
 
 	replyText := strings.TrimSpace(textBuf.String())
 	status := "DONE"
-	if execErr != nil {
+	if wasCancelled {
+		status = "CANCELLED"
+		if replyText == "" {
+			replyText = "（已由你中断生成）"
+		} else {
+			replyText += "\n\n*（已由你中断生成）*"
+		}
+	} else if execErr != nil {
 		status = "FAILED"
 		if replyText == "" {
 			replyText = fmt.Sprintf("执行失败：%v", execErr)
@@ -486,14 +548,17 @@ func (s *WorkflowService) executeGroupMention(
 		ExecutorKind:   string(targetBot.ExecutorKind),
 		Content:        replyText,
 		Meta: map[string]any{
-			"status":           status,
-			"durationMs":       durMs,
-			"promptTokens":     promptTokens,
-			"completionTokens": completionTokens,
-			"model":            targetBot.Model,
-			"provider":         targetBot.Provider,
-			"toolSteps":        toolSteps,
-			"thinking":         thinkingText,
+			"status":            status,
+			"durationMs":        durMs,
+			"promptTokens":      promptTokens,
+			"completionTokens":  completionTokens,
+			"model":             fallback(observedModel, strings.TrimSpace(targetBot.Model)),
+			"provider":          targetBot.Provider,
+			"toolSteps":         toolSteps,
+			"thinking":          thinkingText,
+			"permissionMode":    string(permMode),
+			"permissionBlocked": !wasCancelled && (permissionDeniedSeen || detectPermissionRestrictionText(replyText)),
+			"interrupted":       wasCancelled,
 		},
 	})
 	if err != nil {

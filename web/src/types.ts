@@ -57,6 +57,8 @@ export interface Project {
   baseBranch: string;
   branchPrefix: string;
   mergeStrategy: string;
+  ownerUid?: string;
+  ownerName?: string;
   projectRules?: string;
   repositories?: ProjectRepository[];
   createdAt: string;
@@ -75,7 +77,12 @@ export interface Requirement {
   sourceType: string;
   sourceRef?: string;
   repoPath?: string;
+  assigneeUid?: string;
   assignee?: string;
+  creatorUid?: string;
+  creatorName?: string;
+  reviewerUid?: string;
+  reviewerName?: string;
   executionMode: string;
   originUid?: string;
   promotedToUid?: string;
@@ -388,6 +395,8 @@ export interface ChatSession {
   botName: string;
   projectUid?: string;
   title: string;
+  summary?: string;
+  contextStartMsgId?: number;
   nativeSessionId?: string;
   nativeSessionProvider?: string;
   nativeSessionWorkDir?: string;
@@ -399,7 +408,10 @@ export interface ChatSession {
 export interface ChatMessage {
   uid: string;
   sessionUid: string;
-  role: 'user' | 'assistant' | string;
+  role: 'user' | 'assistant' | 'system' | string;
+  botUid?: string;
+  botName?: string;
+  roleKey?: string;
   content: string;
   toolEventsJson?: string;
   elapsedMs: number;
@@ -469,4 +481,186 @@ export interface GitCommitPushResult {
   committed: boolean;
   pushed: boolean;
   pushOutput?: string;
+}
+
+export interface BotUsageStat {
+  botUid?: string;
+  botName: string;
+  executorKind: string;
+  provider?: string;
+  model?: string;
+  calls: number;
+  failures: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  avgDurationMs: number;
+  estimatedCostUsd: number;
+}
+
+export interface ModelUsageStat {
+  model: string;
+  provider?: string;
+  modelResolved?: boolean;
+  calls: number;
+  failures: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  avgDurationMs: number;
+  estimatedCostUsd: number;
+}
+
+export interface PaginatedUsageCalls {
+  items: RecentUsageRecord[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface AuthUser {
+  uid: string;
+  username: string;
+  displayName: string;
+  email?: string;
+  role: 'ADMIN' | 'MAINTAINER' | 'MEMBER' | 'VIEWER' | string;
+  active: boolean;
+  createdAt?: string;
+}
+
+export interface RunnerNode {
+  uid: string;
+  name: string;
+  ownerUid?: string;
+  tagsCsv?: string;
+  osArch?: string;
+  status: 'ONLINE' | 'BUSY' | 'OFFLINE' | string;
+  lastHeartbeatAt?: string;
+  createdAt?: string;
+}
+
+export interface TeamConnectionState {
+  serverUrl: string;
+  token: string;
+  user: AuthUser;
+}
+
+export interface SourceUsageStat {
+  source: 'chat' | 'group_mention' | 'pipeline' | 'autopilot' | string;
+  label: string;
+  calls: number;
+  failures: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface ProjectUsageStat {
+  projectUid: string;
+  projectName: string;
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface DailyUsagePoint {
+  date: string;
+  label: string;
+  calls: number;
+  failures: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface MCPToolUsageStat {
+  toolName: string;
+  calls: number;
+  successCalls: number;
+  avgLatencyMs: number;
+}
+
+export interface RecentUsageRecord {
+  id: string;
+  source: string;
+  sourceLabel: string;
+  botName: string;
+  provider?: string;
+  model?: string;
+  projectName?: string;
+  contextTitle?: string;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  durationMs: number;
+  status: string;
+  estimatedCostUsd: number;
+  createdAt: string;
+}
+
+export interface StageBottleneckStat {
+  nodeKey: string;
+  nodeName: string;
+  executions: number;
+  retries: number;
+  failures: number;
+  avgDurationMs: number;
+}
+
+export interface MemberUsageStat {
+  userUid: string;
+  username: string;
+  displayName: string;
+  role: string;
+  assignedReqs: number;
+  doneReqs: number;
+  waitingReqs: number;
+  runningReqs: number;
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface AnalyticsOverview {
+  windowDays: number;
+  totalRequirements: number;
+  doneRequirements: number;
+  waitingReview: number;
+  runningCount: number;
+  completionRate: number;
+  totalRuns: number;
+  approvedRuns: number;
+  failedRuns: number;
+  totalCalls: number;
+  failedCalls: number;
+  successRate: number;
+  avgDurationMs: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalTokens: number;
+  todayTokens: number;
+  todayCalls: number;
+  estimatedCostUsd: number;
+  todayCostUsd: number;
+  unreadInbox: number;
+  onlineRunners: number;
+  mcpTotalCalls: number;
+  mcpSuccessCalls: number;
+  mcpAvgLatencyMs: number;
+  botStats: BotUsageStat[];
+  modelStats: ModelUsageStat[];
+  sourceBreakdown: SourceUsageStat[];
+  projectStats: ProjectUsageStat[];
+  memberStats?: MemberUsageStat[];
+  dailyUsage: DailyUsagePoint[];
+  mcpTopTools: MCPToolUsageStat[];
+  recentCalls: RecentUsageRecord[];
+  stageBottlenecks: StageBottleneckStat[];
 }

@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/google/uuid"
@@ -277,4 +279,176 @@ func (s *Server) handleImportTeamMCPToLocal(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeOK(w, map[string]any{"tool": tl, "updated": false})
+}
+
+// POST /api/v1/local/import-from-team/mcp-server
+// Downloads a Team Standard MCP Server OR binds a Team HTTP->MCP Gateway Group as a local remote HTTP MCP server
+// (Option A: authenticates to the Team Server's /api/v1/mcp/rpc?group=<slug> via user's Bearer token so company
+// downstream secrets never leave the Team Server).
+func (s *Server) handleImportTeamMCPServerToLocal(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Transport   string `json:"transport"` // http | sse | stdio
+		Command     string `json:"command"`
+		ArgsJSON    string `json:"argsJson"`
+		EnvJSON     string `json:"envJson"`
+		URL         string `json:"url"`
+		HeadersJSON string `json:"headersJson"`
+		BearerToken string `json:"bearerToken"`
+		AutoSync    *bool  `json:"autoSync"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	transport := strings.ToLower(strings.TrimSpace(in.Transport))
+	if transport == "" {
+		if strings.TrimSpace(in.URL) != "" {
+			transport = "http"
+		} else {
+			transport = "stdio"
+		}
+	}
+	if transport == "stdio" && strings.TrimSpace(in.Command) == "" {
+		writeErr(w, http.StatusBadRequest, "command is required for stdio MCP server")
+		return
+	}
+	if (transport == "http" || transport == "sse") && strings.TrimSpace(in.URL) == "" {
+		writeErr(w, http.StatusBadRequest, "url is required for remote MCP server")
+		return
+	}
+
+	headersJSON := strings.TrimSpace(in.HeadersJSON)
+	if tok := strings.TrimSpace(in.BearerToken); tok != "" {
+		hdrs := map[string]string{}
+		if headersJSON != "" {
+			_ = json.Unmarshal([]byte(headersJSON), &hdrs)
+		}
+		hdrs["Authorization"] = "Bearer " + tok
+		if b, err := json.Marshal(hdrs); err == nil {
+			headersJSON = string(b)
+		}
+	}
+
+	var srv domain.MCPServer
+	updated := false
+	if s.db.Where("name = ? AND scope = ?", name, domain.ScopePersonal).First(&srv).Error == nil {
+		updated = true
+		_ = s.db.Model(&srv).Updates(map[string]any{
+			"description":  strings.TrimSpace(in.Description),
+			"transport":    transport,
+			"command":      strings.TrimSpace(in.Command),
+			"args_json":    strings.TrimSpace(in.ArgsJSON),
+			"env_json":     strings.TrimSpace(in.EnvJSON),
+			"url":          strings.TrimSpace(in.URL),
+			"headers_json": headersJSON,
+			"enabled":      true,
+		}).Error
+		_ = s.db.Where("uid = ?", srv.UID).First(&srv).Error
+	} else {
+		srv = domain.MCPServer{
+			UID:         "mcps_loc_" + uuid.NewString()[:8],
+			SpaceUID:    s.personalSpaceUID(),
+			Scope:       domain.ScopePersonal,
+			Name:        name,
+			Description: fallback(strings.TrimSpace(in.Description), "从团队空间接入的 MCP 服务"),
+			Transport:   transport,
+			Command:     strings.TrimSpace(in.Command),
+			ArgsJSON:    strings.TrimSpace(in.ArgsJSON),
+			EnvJSON:     strings.TrimSpace(in.EnvJSON),
+			URL:         strings.TrimSpace(in.URL),
+			HeadersJSON: headersJSON,
+			Enabled:     true,
+			Status:      "idle",
+		}
+		if err := s.db.Create(&srv).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	doSync := in.AutoSync == nil || *in.AutoSync
+	if doSync && s.mcpClient != nil && (transport == "http" || transport == "sse") {
+		syncCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		if res, err := s.mcpClient.SyncServer(syncCtx, srv); err == nil {
+			now := time.Now().UTC()
+			toolsJSON, _ := json.Marshal(res.Tools)
+			infoJSON, _ := json.Marshal(res.ServerInfo)
+			_ = s.db.Model(&srv).Updates(map[string]any{
+				"status":                "connected",
+				"last_error":            "",
+				"server_info_json":      string(infoJSON),
+				"discovered_tools_json": string(toolsJSON),
+				"tool_count":            len(res.Tools),
+				"last_synced_at":        &now,
+			}).Error
+			_ = s.db.Where("uid = ?", srv.UID).First(&srv).Error
+		}
+	}
+
+	writeOK(w, map[string]any{"server": srv, "updated": updated})
+}
+
+// POST /api/v1/local/import-from-team/memory
+// Downloads a Team Memory item into the local PERSONAL space as an editable local rule.
+func (s *Server) handleImportTeamMemoryToLocal(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		OriginUID string `json:"originUid"`
+		Category  string `json:"category"`
+		Title     string `json:"title"`
+		Content   string `json:"content"`
+		Pinned    *bool  `json:"pinned"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if strings.TrimSpace(in.Title) == "" || strings.TrimSpace(in.Content) == "" {
+		writeErr(w, http.StatusBadRequest, "title and content are required")
+		return
+	}
+	pinned := true
+	if in.Pinned != nil {
+		pinned = *in.Pinned
+	}
+	originUID := strings.TrimSpace(in.OriginUID)
+	if originUID != "" {
+		var existing domain.MemoryItem
+		if s.db.Where("origin_uid = ? AND scope = ?", originUID, domain.ScopePersonal).First(&existing).Error == nil {
+			_ = s.db.Model(&existing).Updates(map[string]any{
+				"category":    fallback(strings.ToUpper(strings.TrimSpace(in.Category)), "GUIDELINE"),
+				"title":       strings.TrimSpace(in.Title),
+				"content":     strings.TrimSpace(in.Content),
+				"pinned":      pinned,
+				"team_synced": true,
+			}).Error
+			_ = s.db.Where("uid = ?", existing.UID).First(&existing).Error
+			writeOK(w, map[string]any{"memory": existing, "updated": true})
+			return
+		}
+	}
+	mem := domain.MemoryItem{
+		UID:        "mem_loc_" + uuid.NewString()[:8],
+		SpaceUID:   s.personalSpaceUID(),
+		Scope:      domain.ScopePersonal,
+		Layer:      "PERSONAL",
+		Category:   fallback(strings.ToUpper(strings.TrimSpace(in.Category)), "GUIDELINE"),
+		Title:      strings.TrimSpace(in.Title),
+		Content:    strings.TrimSpace(in.Content),
+		Pinned:     pinned,
+		OriginUID:  originUID,
+		TeamSynced: true,
+	}
+	if err := s.db.Create(&mem).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"memory": mem, "updated": false})
 }

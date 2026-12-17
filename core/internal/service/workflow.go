@@ -762,6 +762,7 @@ func (s *WorkflowService) executeSingleNode(
 
 	var textBuf, logBuf strings.Builder
 	var promptTokens, completionTokens int
+	var observedModel string
 	trace := NewTraceCollector()
 
 	s.broker.Publish(run.UID, RunEvent{
@@ -783,6 +784,10 @@ func (s *WorkflowService) executeSingleNode(
 	execErr := execImpl.Execute(ctx, execReq, func(ev executor.StreamEvent) {
 		trace.Observe(ev)
 		switch ev.Type {
+		case "model":
+			if m := strings.TrimSpace(ev.Content); m != "" {
+				observedModel = m
+			}
 		case "text":
 			textBuf.WriteString(ev.Content)
 			logBuf.WriteString(ev.Content)
@@ -809,7 +814,7 @@ func (s *WorkflowService) executeSingleNode(
 	toolSteps, thinkingText := trace.Finalize(execErr != nil)
 
 	if execErr != nil {
-		_ = s.db.Model(&stage).Updates(map[string]any{
+		upd := map[string]any{
 			"status":            "FAILED",
 			"logs_text":         logBuf.String(),
 			"error_msg":         execErr.Error(),
@@ -817,7 +822,11 @@ func (s *WorkflowService) executeSingleNode(
 			"completion_tokens": completionTokens,
 			"duration_ms":       durMs,
 			"finished_at":       &finished,
-		}).Error
+		}
+		if observedModel != "" {
+			upd["model"] = observedModel
+		}
+		_ = s.db.Model(&stage).Updates(upd).Error
 		return stageOutcome{err: fmt.Errorf("阶段「%s」执行失败: %v", nodeName, execErr)}
 	}
 
@@ -825,7 +834,7 @@ func (s *WorkflowService) executeSingleNode(
 	if outputText == "" {
 		outputText = strings.TrimSpace(logBuf.String())
 	}
-	_ = s.db.Model(&stage).Updates(map[string]any{
+	doneUpd := map[string]any{
 		"status":            "COMPLETED",
 		"output_summary":    outputText,
 		"logs_text":         logBuf.String(),
@@ -833,7 +842,11 @@ func (s *WorkflowService) executeSingleNode(
 		"completion_tokens": completionTokens,
 		"duration_ms":       durMs,
 		"finished_at":       &finished,
-	}).Error
+	}
+	if observedModel != "" {
+		doneUpd["model"] = observedModel
+	}
+	_ = s.db.Model(&stage).Updates(doneUpd).Error
 
 	artKind := fallback(node.ArtifactKind, stagePolicy.DefaultArtifactKind)
 	artTitle := fmt.Sprintf("%s（Attempt #%d）", nodeName, attempt)

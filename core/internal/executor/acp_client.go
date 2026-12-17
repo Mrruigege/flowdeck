@@ -42,14 +42,18 @@ type acpInitializeResult struct {
 }
 
 type acpSessionConfigOption struct {
-	ID       string `json:"id"`
-	Category string `json:"category"`
-	Type     string `json:"type"`
+	ID           string `json:"id"`
+	Category     string `json:"category"`
+	Type         string `json:"type"`
+	CurrentValue string `json:"currentValue"`
 }
 
 type acpNewSessionResult struct {
 	SessionID     string                   `json:"sessionId"`
 	ConfigOptions []acpSessionConfigOption `json:"configOptions"`
+	Models        *struct {
+		CurrentModelID string `json:"currentModelId"`
+	} `json:"models"`
 }
 
 type acpPromptResult struct {
@@ -256,6 +260,7 @@ func (e *LocalCLIExecutor) executeACP(ctx context.Context, spec AgentSpec, req E
 	})
 
 	cmd := exec.CommandContext(ctx, resolvedBin, args...)
+	configureCancelableProcess(cmd)
 	cmd.Dir = workDir
 	cmd.Env = cleanChildEnv(os.Environ())
 	for k, v := range spec.Env {
@@ -318,6 +323,9 @@ func (e *LocalCLIExecutor) executeACP(ctx context.Context, spec AgentSpec, req E
 	}
 
 	toolCache := newACPToolTracker()
+	permMode := NormalizePermissionMode(string(req.PermissionMode), req.ReadOnly)
+	var sessionAllowAlways atomic.Bool
+
 	stdoutDone := make(chan struct{})
 	go func() {
 		defer close(stdoutDone)
@@ -344,7 +352,7 @@ func (e *LocalCLIExecutor) executeACP(ctx context.Context, spec AgentSpec, req E
 			switch {
 			case env.Method != "" && hasID:
 				// Agent -> Client request (e.g. session/request_permission)
-				go handleACPAgentRequest(peer, env.ID, env.Method, env.Params, req.ReadOnly, safeEmit)
+				go handleACPAgentRequest(ctx, peer, env.ID, env.Method, env.Params, req, permMode, &sessionAllowAlways, safeEmit)
 			case env.Method != "" && !hasID:
 				// Agent -> Client notification (e.g. session/update)
 				if env.Method == "session/update" {
@@ -447,9 +455,25 @@ func (e *LocalCLIExecutor) executeACP(ctx context.Context, spec AgentSpec, req E
 		Meta:    map[string]any{"provider": spec.ID, "resumed": loadedExisting},
 	})
 
-	// 3. Optional model selection if requested (best-effort)
+	// 3. Optional model selection if requested (best-effort) + report effective model
 	if model := strings.TrimSpace(req.Model); model != "" {
 		applyACPModelPreference(ctx, peer, sessRes, model)
+		safeEmit(StreamEvent{Type: "model", Content: model, Meta: map[string]any{"provider": spec.ID}})
+	} else {
+		var observedModel string
+		if sessRes.Models != nil && strings.TrimSpace(sessRes.Models.CurrentModelID) != "" {
+			observedModel = strings.TrimSpace(sessRes.Models.CurrentModelID)
+		} else {
+			for _, opt := range sessRes.ConfigOptions {
+				if opt.Category == "model" && strings.TrimSpace(opt.CurrentValue) != "" {
+					observedModel = strings.TrimSpace(opt.CurrentValue)
+					break
+				}
+			}
+		}
+		if observedModel != "" {
+			safeEmit(StreamEvent{Type: "model", Content: observedModel, Meta: map[string]any{"provider": spec.ID}})
+		}
 	}
 
 	// 4. session/prompt (with native ACP image blocks when supported + path fallback)
@@ -709,7 +733,17 @@ func mapToACPKV(m map[string]string) []acpKV {
 
 // ==================== ACP Agent Request & Notification Handlers ====================
 
-func handleACPAgentRequest(peer *acpPeer, rawID json.RawMessage, method string, params json.RawMessage, readOnly bool, emit func(StreamEvent)) {
+func handleACPAgentRequest(
+	ctx context.Context,
+	peer *acpPeer,
+	rawID json.RawMessage,
+	method string,
+	params json.RawMessage,
+	execReq ExecutionRequest,
+	permMode PermissionMode,
+	sessionAllowAlways *atomic.Bool,
+	emit func(StreamEvent),
+) {
 	if method != "session/request_permission" {
 		_ = peer.replyError(rawID, -32601, "Method not supported by FlowDeck ACP client: "+method)
 		return
@@ -735,16 +769,70 @@ func handleACPAgentRequest(peer *acpPeer, rawID json.RawMessage, method string, 
 		return
 	}
 
-	allow := !readOnly || isReadOnlySafeACPTool(req.ToolCall.Kind, req.ToolCall.Name)
+	label := fallbackStr(req.ToolCall.Title, fallbackStr(req.ToolCall.Name, req.ToolCall.Kind))
+	isSafeRead := isReadOnlySafeACPTool(req.ToolCall.Kind, req.ToolCall.Name)
+
 	var chosenID string
-	if allow {
+	switch {
+	case permMode == PermissionTurbo || sessionAllowAlways.Load():
 		chosenID = pickPermissionOption(req.Options, []string{"allow_always", "allow_once"})
 		if chosenID == "" && len(req.Options) > 0 {
 			chosenID = req.Options[0].OptionID
 		}
-	} else {
+	case permMode == PermissionAuto || isSafeRead:
+		chosenID = pickPermissionOption(req.Options, []string{"allow_once", "allow_always"})
+		if chosenID == "" && len(req.Options) > 0 {
+			chosenID = req.Options[0].OptionID
+		}
+	case permMode == PermissionReview && execReq.InteractiveApproval:
+		// Pause and prompt the user in the live chat UI to click Approve / Turbo / Deny!
+		dec := GlobalPermissionBroker().Request(ctx, PendingPermission{
+			RunUID:   execReq.RunUID,
+			ToolName: fallbackStr(req.ToolCall.Name, req.ToolCall.Kind),
+			ToolKind: req.ToolCall.Kind,
+			Title:    label,
+			Summary:  fmt.Sprintf("Agent 请求执行「%s」，请确认是否放行", label),
+		}, func(p PendingPermission) {
+			emit(StreamEvent{
+				Type:    "permission_request",
+				Content: p.Title,
+				Meta: map[string]any{
+					"id":       p.ID,
+					"toolName": p.ToolName,
+					"toolKind": p.ToolKind,
+					"title":    p.Title,
+					"summary":  p.Summary,
+				},
+			})
+		})
+		emit(StreamEvent{
+			Type:    "permission_resolved",
+			Content: string(dec),
+			Meta:    map[string]any{"decision": string(dec), "title": label},
+		})
+		switch dec {
+		case DecisionAllowAlways:
+			sessionAllowAlways.Store(true)
+			chosenID = pickPermissionOption(req.Options, []string{"allow_always", "allow_once"})
+			if chosenID == "" && len(req.Options) > 0 {
+				chosenID = req.Options[0].OptionID
+			}
+		case DecisionAllowOnce:
+			chosenID = pickPermissionOption(req.Options, []string{"allow_once", "allow_always"})
+			if chosenID == "" && len(req.Options) > 0 {
+				chosenID = req.Options[0].OptionID
+			}
+		default:
+			chosenID = pickPermissionOption(req.Options, []string{"reject_once", "reject_always"})
+		}
+	default:
+		// Non-interactive read-only guard (e.g. read-only pipeline stage)
 		chosenID = pickPermissionOption(req.Options, []string{"reject_once", "reject_always"})
-		label := fallbackStr(req.ToolCall.Title, fallbackStr(req.ToolCall.Name, req.ToolCall.Kind))
+		emit(StreamEvent{
+			Type:    "permission_denied",
+			Content: fmt.Sprintf("只读保护已拦截写操作请求: %s", label),
+			Meta:    map[string]any{"toolName": req.ToolCall.Name, "title": label},
+		})
 		emit(StreamEvent{
 			Type:    "thinking",
 			Content: fmt.Sprintf("[只读保护] 已拦截写操作请求: %s", label),

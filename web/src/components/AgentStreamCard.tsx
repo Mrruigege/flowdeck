@@ -12,12 +12,25 @@ import {
   GitCompare,
   Loader2,
   Plug,
+  ShieldAlert,
+  Sparkles,
+  Square,
   Wrench,
+  Zap,
 } from 'lucide-react';
 import type { ToolStep } from '../types';
 import { BotAvatar } from './BotAvatar';
+import type { PermissionMode } from './PermissionModePicker';
 
-export type AgentCardStatus = 'thinking' | 'tool' | 'streaming' | 'done' | 'error';
+export type AgentCardStatus = 'thinking' | 'tool' | 'streaming' | 'done' | 'cancelled' | 'error';
+
+export interface LivePermissionPrompt {
+  id: string;
+  toolName: string;
+  toolKind?: string;
+  title: string;
+  summary?: string;
+}
 
 export interface AgentArtifactAttachment {
   uid?: string;
@@ -45,6 +58,12 @@ export interface AgentStreamCardProps {
   artifact?: AgentArtifactAttachment;
   onOpenArtifact?: () => void;
   onRevealArtifact?: () => void;
+  pendingPermission?: LivePermissionPrompt | null;
+  onDecidePermission?: (id: string, decision: 'allow_once' | 'allow_always' | 'deny') => void;
+  escalationHint?: 'review_plan' | 'blocked_need_turbo' | null;
+  onAuthorizeContinue?: (targetMode: PermissionMode, persistMode: boolean) => void;
+  onStop?: () => void;
+  stopping?: boolean;
   compact?: boolean;
 }
 
@@ -317,6 +336,12 @@ export function AgentStreamCard({
   artifact,
   onOpenArtifact,
   onRevealArtifact,
+  pendingPermission,
+  onDecidePermission,
+  escalationHint,
+  onAuthorizeContinue,
+  onStop,
+  stopping = false,
   compact = false,
 }: AgentStreamCardProps) {
   const isLive = status === 'thinking' || status === 'tool' || status === 'streaming';
@@ -368,6 +393,9 @@ export function AgentStreamCard({
     if (status === 'error') {
       return { label: '执行失败', cls: 'is-red', spin: false };
     }
+    if (status === 'cancelled') {
+      return { label: '已中断', cls: 'is-amber', spin: false };
+    }
     if (runningStep) {
       const target = runningStep.kind === 'mcp'
         ? `调用 MCP · ${runningStep.server ? `${runningStep.server}/` : ''}${runningStep.name}`
@@ -413,6 +441,18 @@ export function AgentStreamCard({
           </span>
         </div>
         <div className="cc-card-head-right">
+          {isLive && onStop && (
+            <button
+              type="button"
+              className="btn btn-xs btn-stop"
+              disabled={stopping}
+              onClick={onStop}
+              title="立即中断本次 AI 生成"
+            >
+              <Square size={10} fill="currentColor" />
+              <span>{stopping ? '中断中' : '停止'}</span>
+            </button>
+          )}
           {binary && <span className="pill mono" style={{ fontSize: 10.5 }}>{binary.split('/').pop()}</span>}
           {timeLabel && <span className="gmsg-time">{timeLabel}</span>}
         </div>
@@ -574,6 +614,109 @@ export function AgentStreamCard({
         >
           {bodyExpanded ? '收起内容 ▴' : '展开完整回复 ▾'}
         </button>
+      )}
+
+      {/* Live Mid-Stream Interactive Tool Permission Request (ACP Request Review Mode) */}
+      {isLive && pendingPermission && onDecidePermission && (
+        <div className="cc-perm-box is-live">
+          <div className="cc-perm-head">
+            <ShieldAlert size={14} color="var(--amber)" style={{ flexShrink: 0 }} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <strong style={{ fontSize: 12.5 }}>等待你点击授权后继续执行</strong>
+              <div className="muted mono" style={{ fontSize: 11.5, marginTop: 2, wordBreak: 'break-all' }}>
+                {pendingPermission.summary || `${pendingPermission.toolName}: ${pendingPermission.title}`}
+              </div>
+            </div>
+          </div>
+          <div className="cc-perm-actions">
+            <button
+              type="button"
+              className="btn btn-ink btn-xs"
+              onClick={() => onDecidePermission(pendingPermission.id, 'allow_once')}
+            >
+              <Check size={12} /> 允许本次
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs cc-perm-turbo-btn"
+              onClick={() => onDecidePermission(pendingPermission.id, 'allow_always')}
+            >
+              <Zap size={12} /> 全权放行 (Turbo)
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => onDecidePermission(pendingPermission.id, 'deny')}
+            >
+              拒绝
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* One-Click Authorization / Escalation Action Bar when Review mode or Sandbox blocked write */}
+      {!isLive && escalationHint && onAuthorizeContinue && (
+        <div className="cc-perm-box">
+          <div className="cc-perm-head">
+            <ShieldAlert size={14} color="var(--amber)" style={{ flexShrink: 0 }} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <strong style={{ fontSize: 12.5 }}>
+                {escalationHint === 'review_plan'
+                  ? '当前为「审阅模式」，Agent 尚未写入文件'
+                  : '检测到权限或沙箱拦截，Agent 未能直接执行该操作'}
+              </strong>
+              <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                {escalationHint === 'review_plan'
+                  ? '点击「仅允许本次写入」只放行这一次修改，完成后仍保持审阅模式。'
+                  : '点击「仅允许本次执行」仅对这一次操作临时放行，不会改变你当前的权限模式。'}
+              </div>
+            </div>
+          </div>
+          <div className="cc-perm-actions">
+            {escalationHint === 'review_plan' ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-ink btn-xs"
+                  onClick={() => onAuthorizeContinue('auto', false)}
+                >
+                  <Check size={12} /> 仅允许本次写入
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs cc-perm-turbo-btn"
+                  onClick={() => onAuthorizeContinue('turbo', false)}
+                >
+                  <Zap size={12} /> 本次全权执行
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => onAuthorizeContinue('auto', true)}
+                >
+                  <Sparkles size={12} /> 切至自动模式
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-ink btn-xs"
+                  onClick={() => onAuthorizeContinue('turbo', false)}
+                >
+                  <Check size={12} /> 仅允许本次执行
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs cc-perm-turbo-btn"
+                  onClick={() => onAuthorizeContinue('turbo', true)}
+                >
+                  <Zap size={12} /> 切至全权模式 (Turbo)
+                </button>
+              </>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Stage Artifact Markdown Attachment Strip */}
