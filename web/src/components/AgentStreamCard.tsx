@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   Brain,
@@ -149,14 +149,20 @@ export function applyToolResult(
   return list;
 }
 
-// ==================== Lightweight Markdown Renderer (Headings, Lists, Code Blocks, Inline) ====================
+// ==================== Rich GFM Markdown Renderer (Tables, Lists, Quotes, Code, Inline) ====================
+
+function isSafeHref(raw: string): boolean {
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('mailto:');
+}
 
 function renderInline(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  const regex = /(`[^`]+`|\[([^\]]+)\]\(([^)\s]+)\)|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*(?!\s)[^*\n]+?(?<!\s)\*)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
+
   while ((m = regex.exec(text)) !== null) {
     if (m.index > last) {
       nodes.push(text.slice(last, m.index));
@@ -168,15 +174,118 @@ function renderInline(text: string): React.ReactNode[] {
           {token.slice(1, -1)}
         </code>,
       );
-    } else if (token.startsWith('**') && token.endsWith('**')) {
-      nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
+    } else if (m[2] !== undefined && m[3] !== undefined) {
+      const label = m[2];
+      const href = m[3];
+      if (isSafeHref(href)) {
+        nodes.push(
+          <a key={key++} className="md-link" href={href} target="_blank" rel="noreferrer">
+            {label}
+          </a>,
+        );
+      } else {
+        nodes.push(label);
+      }
+    } else if (
+      (token.startsWith('**') && token.endsWith('**')) ||
+      (token.startsWith('__') && token.endsWith('__'))
+    ) {
+      nodes.push(<strong key={key++}>{renderInline(token.slice(2, -2))}</strong>);
+    } else if (token.startsWith('~~') && token.endsWith('~~')) {
+      nodes.push(<del key={key++} className="md-del">{renderInline(token.slice(2, -2))}</del>);
+    } else if (token.startsWith('*') && token.endsWith('*')) {
+      nodes.push(<em key={key++}>{renderInline(token.slice(1, -1))}</em>);
+    } else {
+      nodes.push(token);
     }
     last = m.index + token.length;
   }
+
   if (last < text.length) {
     nodes.push(text.slice(last));
   }
   return nodes;
+}
+
+/**
+ * Splits a Markdown table row into trimmed cells, ignoring pipes inside `inline code` or escaped as `\|`.
+ */
+function splitTableRow(rawLine: string): string[] {
+  let line = rawLine.trim();
+  if (line.startsWith('|')) line = line.slice(1);
+  if (line.endsWith('|') && !line.endsWith('\\|')) line = line.slice(0, -1);
+
+  const cells: string[] = [];
+  let cur = '';
+  let inCode = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '\\' && i + 1 < line.length && line[i + 1] === '|') {
+      cur += '|';
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+type TableAlign = 'left' | 'center' | 'right';
+
+function parseTableSeparator(line: string): TableAlign[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes('-') || !trimmed.includes('|')) return null;
+  const cells = splitTableRow(trimmed);
+  if (cells.length === 0) return null;
+  const aligns: TableAlign[] = [];
+  for (const c of cells) {
+    const s = c.trim();
+    if (!/^:?-{2,}:?$/.test(s)) return null;
+    if (s.startsWith(':') && s.endsWith(':')) aligns.push('center');
+    else if (s.endsWith(':')) aligns.push('right');
+    else aligns.push('left');
+  }
+  return aligns;
+}
+
+function isTableStart(lines: string[], idx: number): { headers: string[]; aligns: TableAlign[] } | null {
+  if (idx + 1 >= lines.length) return null;
+  const headerLine = lines[idx];
+  const sepLine = lines[idx + 1];
+  if (!headerLine.includes('|')) return null;
+  const aligns = parseTableSeparator(sepLine);
+  if (!aligns) return null;
+  const headers = splitTableRow(headerLine);
+  if (headers.length === 0) return null;
+  if (headers.length === 1 && !headerLine.trim().startsWith('|')) return null;
+  return { headers, aligns };
+}
+
+function isHorizontalRule(line: string): boolean {
+  const t = line.trim();
+  return /^([-*_])(?:\s*\1){2,}$/.test(t);
+}
+
+function isFenceOpen(line: string): { marker: string; lang: string } | null {
+  const m = line.match(/^\s{0,3}(`{3,}|~{3,})\s*(\S*)/);
+  if (!m) return null;
+  return { marker: m[1][0], lang: m[2] || '' };
+}
+
+function isFenceClose(line: string, marker: string): boolean {
+  const t = line.trim();
+  return t.length >= 3 && t.startsWith(marker.repeat(3)) && new RegExp(`^\\${marker}{3,}$`).test(t);
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
@@ -205,66 +314,137 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
+type MdBlock =
+  | { type: 'code'; lang: string; code: string }
+  | { type: 'heading'; level: number; text: string }
+  | { type: 'hr' }
+  | { type: 'quote'; lines: string[] }
+  | { type: 'table'; headers: string[]; aligns: TableAlign[]; rows: string[][] }
+  | { type: 'list'; ordered: boolean; start: number; items: Array<{ text: string; checked?: boolean }> }
+  | { type: 'para'; lines: string[] };
+
 export function MarkdownBody({ content, streaming = false }: { content: string; streaming?: boolean }) {
   const cleanContent = useMemo(
     () => content.replace(/\s*<!--\s*TITLE\s*:[\s\S]*?(?:-->|$)/gi, '').trimEnd(),
     [content],
   );
-  const blocks = useMemo(() => {
-    const out: Array<
-      | { type: 'code'; lang: string; code: string }
-      | { type: 'heading'; level: number; text: string }
-      | { type: 'list'; items: string[] }
-      | { type: 'para'; lines: string[] }
-    > = [];
 
+  const blocks = useMemo(() => {
+    const out: MdBlock[] = [];
     const lines = cleanContent.split(/\r?\n/);
     let i = 0;
+
     while (i < lines.length) {
       const line = lines[i];
-      const fence = line.match(/^```(\S*)/);
+
+      // 1. Fenced code block
+      const fence = isFenceOpen(line);
       if (fence) {
-        const lang = fence[1] || '';
         const codeLines: string[] = [];
         i++;
-        while (i < lines.length && !lines[i].startsWith('```')) {
+        while (i < lines.length && !isFenceClose(lines[i], fence.marker)) {
           codeLines.push(lines[i]);
           i++;
         }
-        if (i < lines.length && lines[i].startsWith('```')) i++;
-        out.push({ type: 'code', lang, code: codeLines.join('\n') });
+        if (i < lines.length && isFenceClose(lines[i], fence.marker)) i++;
+        out.push({ type: 'code', lang: fence.lang, code: codeLines.join('\n') });
         continue;
       }
 
-      const h = line.match(/^(#{1,4})\s+(.+)$/);
+      // 2. Empty line
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+
+      // 3. Heading (# .. ######)
+      const h = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*$/);
       if (h) {
         out.push({ type: 'heading', level: h[1].length, text: h[2] });
         i++;
         continue;
       }
 
-      if (/^\s*[-*•]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
-        const items: string[] = [];
-        while (i < lines.length && (/^\s*[-*•]\s+/.test(lines[i]) || /^\s*\d+\.\s+/.test(lines[i]))) {
-          items.push(lines[i].replace(/^\s*(?:[-*•]|\d+\.)\s+/, ''));
-          i++;
-        }
-        out.push({ type: 'list', items });
-        continue;
-      }
-
-      if (!line.trim()) {
+      // 4. Horizontal rule (---, ***, ___) — must check before table/list
+      if (isHorizontalRule(line)) {
+        out.push({ type: 'hr' });
         i++;
         continue;
       }
 
+      // 5. GFM Table
+      const tbl = isTableStart(lines, i);
+      if (tbl) {
+        const colCount = Math.max(tbl.headers.length, tbl.aligns.length);
+        const normHeaders = Array.from({ length: colCount }, (_, idx) => tbl.headers[idx] ?? '');
+        const normAligns: TableAlign[] = Array.from({ length: colCount }, (_, idx) => tbl.aligns[idx] ?? 'left');
+        const rows: string[][] = [];
+        i += 2;
+        while (i < lines.length) {
+          const rLine = lines[i];
+          if (!rLine.trim() || !rLine.includes('|') || isFenceOpen(rLine) || /^\s{0,3}#{1,6}\s+/.test(rLine)) {
+            break;
+          }
+          const parsedRow = splitTableRow(rLine);
+          rows.push(Array.from({ length: colCount }, (_, idx) => parsedRow[idx] ?? ''));
+          i++;
+        }
+        out.push({ type: 'table', headers: normHeaders, aligns: normAligns, rows });
+        continue;
+      }
+
+      // 6. Blockquote (> ...)
+      if (/^\s{0,3}>\s?/.test(line)) {
+        const qLines: string[] = [];
+        while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+          qLines.push(lines[i].replace(/^\s{0,3}>\s?/, ''));
+          i++;
+        }
+        out.push({ type: 'quote', lines: qLines });
+        continue;
+      }
+
+      // 7. Unordered list (- / * / + / •)
+      if (/^\s*[-*+•]\s+/.test(line)) {
+        const items: Array<{ text: string; checked?: boolean }> = [];
+        while (i < lines.length && /^\s*[-*+•]\s+/.test(lines[i])) {
+          const raw = lines[i].replace(/^\s*[-*+•]\s+/, '');
+          const task = raw.match(/^\[([ xX])\]\s+(.*)$/);
+          if (task) {
+            items.push({ text: task[2], checked: task[1].toLowerCase() === 'x' });
+          } else {
+            items.push({ text: raw });
+          }
+          i++;
+        }
+        out.push({ type: 'list', ordered: false, start: 1, items });
+        continue;
+      }
+
+      // 8. Ordered list (1. / 2. / ...)
+      const olMatch = line.match(/^\s*(\d+)\.\s+/);
+      if (olMatch) {
+        const start = parseInt(olMatch[1], 10) || 1;
+        const items: Array<{ text: string; checked?: boolean }> = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push({ text: lines[i].replace(/^\s*\d+\.\s+/, '') });
+          i++;
+        }
+        out.push({ type: 'list', ordered: true, start, items });
+        continue;
+      }
+
+      // 9. Paragraph
       const para: string[] = [];
       while (
         i < lines.length &&
         lines[i].trim() !== '' &&
-        !lines[i].startsWith('```') &&
-        !/^#{1,4}\s+/.test(lines[i]) &&
-        !/^\s*[-*•]\s+/.test(lines[i]) &&
+        !isFenceOpen(lines[i]) &&
+        !/^\s{0,3}#{1,6}\s+/.test(lines[i]) &&
+        !isHorizontalRule(lines[i]) &&
+        !isTableStart(lines, i) &&
+        !/^\s{0,3}>\s?/.test(lines[i]) &&
+        !/^\s*[-*+•]\s+/.test(lines[i]) &&
         !/^\s*\d+\.\s+/.test(lines[i])
       ) {
         para.push(lines[i]);
@@ -284,17 +464,77 @@ export function MarkdownBody({ content, streaming = false }: { content: string; 
           return <CodeBlock key={idx} lang={b.lang} code={b.code} />;
         }
         if (b.type === 'heading') {
+          const level = Math.min(b.level, 4);
           return (
-            <div key={idx} className={`md-heading is-h${b.level}`}>
+            <div key={idx} className={`md-heading is-h${level}`}>
               {renderInline(b.text)}
             </div>
           );
         }
+        if (b.type === 'hr') {
+          return <hr key={idx} className="md-hr" />;
+        }
+        if (b.type === 'quote') {
+          return (
+            <blockquote key={idx} className="md-quote">
+              {b.lines.map((ql, j) => (
+                <React.Fragment key={j}>
+                  {j > 0 && <br />}
+                  {renderInline(ql)}
+                </React.Fragment>
+              ))}
+            </blockquote>
+          );
+        }
+        if (b.type === 'table') {
+          return (
+            <div key={idx} className="md-table-wrap">
+              <table className="md-table">
+                <thead>
+                  <tr>
+                    {b.headers.map((hCell, cIdx) => (
+                      <th key={cIdx} style={{ textAlign: b.aligns[cIdx] || 'left' }}>
+                        {renderInline(hCell)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {b.rows.map((row, rIdx) => (
+                    <tr key={rIdx}>
+                      {row.map((cell, cIdx) => (
+                        <td key={cIdx} style={{ textAlign: b.aligns[cIdx] || 'left' }}>
+                          {renderInline(cell)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
         if (b.type === 'list') {
+          if (b.ordered) {
+            return (
+              <ol key={idx} start={b.start} className="md-list is-ordered">
+                {b.items.map((item, j) => (
+                  <li key={j}>{renderInline(item.text)}</li>
+                ))}
+              </ol>
+            );
+          }
           return (
             <ul key={idx} className="md-list">
               {b.items.map((item, j) => (
-                <li key={j}>{renderInline(item)}</li>
+                <li key={j} className={item.checked !== undefined ? 'md-task-item' : undefined}>
+                  {item.checked !== undefined && (
+                    <span className={`md-task-box ${item.checked ? 'is-checked' : ''}`} aria-hidden="true">
+                      {item.checked ? <Check size={10} /> : null}
+                    </span>
+                  )}
+                  <span>{renderInline(item.text)}</span>
+                </li>
               ))}
             </ul>
           );
@@ -315,7 +555,7 @@ export function MarkdownBody({ content, streaming = false }: { content: string; 
   );
 }
 
-// ==================== Main cc-connect / Feishu-style Card ====================
+// ==================== Refined Clean Bot Reply Card ====================
 
 export function AgentStreamCard({
   botName,
@@ -345,33 +585,20 @@ export function AgentStreamCard({
   compact = false,
 }: AgentStreamCardProps) {
   const isLive = status === 'thinking' || status === 'tool' || status === 'streaming';
-  const hasTrace = toolSteps.length > 0 || thinking.trim().length > 0;
+  const hasThinking = thinking.trim().length > 0;
+  const hasTrace = toolSteps.length > 0 || hasThinking;
 
-  // Auto-expand execution trace while running; auto-collapse cleanly once completed!
-  const [traceOpen, setTraceOpen] = useState<boolean>(isLive);
+  // Tool calls & thinking stay strictly hidden unless the user explicitly clicks to inspect them.
+  const [traceOpen, setTraceOpen] = useState<boolean>(false);
   const [showAllSteps, setShowAllSteps] = useState<boolean>(false);
   const [expandedStepKey, setExpandedStepKey] = useState<string | null>(null);
   const [thinkingOpen, setThinkingOpen] = useState<boolean>(false);
   const [copiedReply, setCopiedReply] = useState(false);
 
-  // Auto-collapse very long completed replies so one card never hijacks the chat viewport
-  const isLongReply = !isLive && (content.length > 900 || content.split('\n').length > 18);
+  // Only fold extraordinarily long outputs so normal technical answers & tables display cleanly in full.
+  const isLongReply = !isLive && (content.length > 3500 || content.split('\n').length > 80);
   const [bodyExpanded, setBodyExpanded] = useState(false);
 
-  useEffect(() => {
-    if (isLive) {
-      setTraceOpen(true);
-    } else if (hasTrace) {
-      setTraceOpen(false);
-      setShowAllSteps(false);
-    }
-  }, [isLive]);
-
-  const mcpSteps = useMemo(() => toolSteps.filter((s) => s.kind === 'mcp'), [toolSteps]);
-  const localToolSteps = useMemo(() => toolSteps.filter((s) => s.kind !== 'mcp'), [toolSteps]);
-  const runningStep = useMemo(() => [...toolSteps].reverse().find((s) => s.status === 'running'), [toolSteps]);
-
-  // Group repeated tool/MCP calls into compact chips (e.g. "Read ×8", "MCP dbx ×3")
   const groupedCounts = useMemo(() => {
     const map = new Map<string, { label: string; kind: 'mcp' | 'tool'; count: number }>();
     for (const s of toolSteps) {
@@ -385,61 +612,67 @@ export function AgentStreamCard({
     return Array.from(map.values());
   }, [toolSteps]);
 
-  const VISIBLE_RECENT = 3;
+  const VISIBLE_RECENT = 6;
   const hiddenCount = !showAllSteps && toolSteps.length > VISIBLE_RECENT ? toolSteps.length - VISIBLE_RECENT : 0;
   const visibleSteps = hiddenCount > 0 ? toolSteps.slice(-VISIBLE_RECENT) : toolSteps;
 
-  const statusBadge = useMemo(() => {
+  const liveStatusMeta = useMemo(() => {
     if (status === 'error') {
       return { label: '执行失败', cls: 'is-red', spin: false };
     }
     if (status === 'cancelled') {
       return { label: '已中断', cls: 'is-amber', spin: false };
     }
-    if (runningStep) {
-      const target = runningStep.kind === 'mcp'
-        ? `调用 MCP · ${runningStep.server ? `${runningStep.server}/` : ''}${runningStep.name}`
-        : `调用工具 · ${runningStep.name}`;
-      return { label: target, cls: runningStep.kind === 'mcp' ? 'is-violet' : 'is-cyan', spin: true };
-    }
     if (status === 'thinking') {
-      return { label: '思考中...', cls: 'is-amber', spin: true };
+      return { label: '思考中', cls: 'is-amber', spin: true };
     }
     if (status === 'tool') {
-      return { label: '调用工具中...', cls: 'is-cyan', spin: true };
+      return { label: '处理中', cls: 'is-cyan', spin: true };
     }
     if (status === 'streaming') {
-      return { label: '正在输出...', cls: 'is-green', spin: true };
+      return { label: '回复中', cls: 'is-green', spin: true };
     }
-    return { label: '已完成', cls: 'is-green', spin: false };
-  }, [status, runningStep]);
+    return null;
+  }, [status]);
 
-  const traceSummaryParts: string[] = [];
-  if (mcpSteps.length > 0) traceSummaryParts.push(`${mcpSteps.length} 次 MCP 调用`);
-  if (localToolSteps.length > 0) traceSummaryParts.push(`${localToolSteps.length} 次本地工具`);
-  if (thinking.trim()) traceSummaryParts.push('思考过程');
+  const traceToggleLabel = useMemo(() => {
+    if (toolSteps.length > 0 && hasThinking) {
+      return `执行过程 · ${toolSteps.length} 步`;
+    }
+    if (toolSteps.length > 0) {
+      return `执行过程 · ${toolSteps.length} 步`;
+    }
+    return '思考过程';
+  }, [toolSteps.length, hasThinking]);
+
+  const hasMetrics =
+    (durationMs !== undefined && durationMs > 0) || (promptTokens || 0) + (completionTokens || 0) > 0;
+  const showFooter = hasTrace || hasMetrics || Boolean(diffTitle && onOpenDiff) || Boolean(content.trim() && !isLive);
 
   return (
-    <div className={`cc-card ${isLive ? 'is-live' : ''} ${status === 'error' ? 'is-error' : ''} ${compact ? 'is-compact' : ''}`}>
-      {/* Card Header: Identity + Live Status Pill */}
+    <div
+      className={`cc-card ${isLive ? 'is-live' : ''} ${status === 'error' ? 'is-error' : ''} ${compact ? 'is-compact' : ''}`}
+    >
+      {/* Clean Minimal Header: Identity + Live/Error Status + Timestamp */}
       <div className="cc-card-head">
         <div className="cc-card-head-left">
           {!compact && (
-            <BotAvatar name={botName} roleKey={roleKey} avatar={botAvatar} size={26} radius={7} />
+            <BotAvatar name={botName} roleKey={roleKey} avatar={botAvatar} size={24} radius={7} />
           )}
           <strong className="cc-card-name">{botName}</strong>
-          {stageName && <span className="pill">{stageName}</span>}
-          <span className={`cc-status-pill ${statusBadge.cls}`}>
-            {statusBadge.spin ? (
-              <Loader2 size={11} className="spin" />
-            ) : status === 'error' ? (
-              <AlertCircle size={11} />
-            ) : (
-              <CheckCircle2 size={11} />
-            )}
-            <span>{statusBadge.label}</span>
-          </span>
+          {stageName && <span className="cc-stage-tag">{stageName}</span>}
+          {liveStatusMeta && (
+            <span className={`cc-status-pill ${liveStatusMeta.cls}`}>
+              {liveStatusMeta.spin ? (
+                <Loader2 size={11} className="spin" />
+              ) : (
+                <AlertCircle size={11} />
+              )}
+              <span>{liveStatusMeta.label}</span>
+            </span>
+          )}
         </div>
+
         <div className="cc-card-head-right">
           {isLive && onStop && (
             <button
@@ -453,155 +686,26 @@ export function AgentStreamCard({
               <span>{stopping ? '中断中' : '停止'}</span>
             </button>
           )}
-          {binary && <span className="pill mono" style={{ fontSize: 10.5 }}>{binary.split('/').pop()}</span>}
+          {binary && (
+            <span className="pill mono" style={{ fontSize: 10.5 }}>
+              {binary.split('/').pop()}
+            </span>
+          )}
           {timeLabel && <span className="gmsg-time">{timeLabel}</span>}
         </div>
       </div>
 
-      {/* Collapsible Execution Trace Panel (MCP + Local Tools + Thinking — strictly separated from AI reply!) */}
-      {hasTrace && (
-        <div className="cc-trace-box">
-          <button
-            type="button"
-            className="cc-trace-toggle"
-            onClick={() => setTraceOpen((v) => !v)}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-              {traceOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              <span className="cc-trace-label">
-                {isLive ? '实时执行进度' : '执行过程'}
-              </span>
-              <span className="muted" style={{ fontSize: 11.5 }}>
-                {traceSummaryParts.join(' · ')}
-              </span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-              {mcpSteps.length > 0 && (
-                <span className="cc-mini-tag is-mcp">
-                  <Plug size={10} /> MCP {mcpSteps.length}
-                </span>
-              )}
-              {localToolSteps.length > 0 && (
-                <span className="cc-mini-tag is-tool">
-                  <Wrench size={10} /> 工具 {localToolSteps.length}
-                </span>
-              )}
-            </div>
-          </button>
-
-          {traceOpen && (
-            <div className="cc-trace-body">
-              {/* Thinking block */}
-              {thinking.trim() && (
-                <div className="cc-trace-thinking">
-                  <button
-                    type="button"
-                    className="cc-trace-thinking-head"
-                    onClick={() => setThinkingOpen((v) => !v)}
-                  >
-                    <Brain size={11} color="var(--violet)" />
-                    <span>思考过程（{thinking.trim().length} 字）</span>
-                    {thinkingOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                  </button>
-                  {(thinkingOpen || (isLive && !content)) && (
-                    <div className="cc-trace-thinking-text">{thinking.trim()}</div>
-                  )}
-                </div>
-              )}
-
-              {/* Grouped Tool & MCP Summary Chips (compact bird's-eye overview when many tools fire) */}
-              {groupedCounts.length > 0 && toolSteps.length > VISIBLE_RECENT && (
-                <div className="cc-group-chips">
-                  {groupedCounts.map((g) => (
-                    <span key={g.label} className={`cc-group-chip ${g.kind === 'mcp' ? 'is-mcp' : 'is-tool'}`}>
-                      {g.kind === 'mcp' ? <Plug size={9} /> : <Wrench size={9} />}
-                      <span className="mono">{g.label}</span>
-                      {g.count > 1 && <span className="cc-group-cnt">×{g.count}</span>}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {/* Tool & MCP step timeline — bounded height so 20+ calls never blow up the card */}
-              {toolSteps.length > 0 && (
-                <>
-                  {hiddenCount > 0 && (
-                    <button
-                      type="button"
-                      className="cc-more-steps-btn"
-                      onClick={() => setShowAllSteps(true)}
-                    >
-                      已折叠前 {hiddenCount} 步（仅展示最近 {VISIBLE_RECENT} 步）· 查看全部 {toolSteps.length} 步 ▾
-                    </button>
-                  )}
-                  {showAllSteps && toolSteps.length > VISIBLE_RECENT && (
-                    <button
-                      type="button"
-                      className="cc-more-steps-btn"
-                      onClick={() => setShowAllSteps(false)}
-                    >
-                      收起至最近 {VISIBLE_RECENT} 步 ▴
-                    </button>
-                  )}
-                  <div className={`cc-step-list ${showAllSteps ? 'is-scrollable' : ''}`}>
-                    {visibleSteps.map((step, idx) => {
-                      const isMcp = step.kind === 'mcp';
-                      const stepKey = step.id || `${hiddenCount + idx}_${step.name}`;
-                      const isExpanded = expandedStepKey === stepKey;
-                      return (
-                        <div key={stepKey} className={`cc-step-item ${isMcp ? 'is-mcp' : 'is-tool'}`}>
-                          <div
-                            className="cc-step-row"
-                            onClick={() => step.output && setExpandedStepKey(isExpanded ? null : stepKey)}
-                            style={{ cursor: step.output ? 'pointer' : 'default' }}
-                          >
-                            <span className={`cc-step-badge ${isMcp ? 'is-mcp' : 'is-tool'}`}>
-                              {isMcp ? <Plug size={10} /> : <Wrench size={10} />}
-                              {isMcp ? 'MCP' : '工具'}
-                            </span>
-                            <span className="cc-step-name mono">
-                              {isMcp && step.server ? `${step.server} / ${step.name}` : step.name}
-                            </span>
-                            {step.summary && (
-                              <span className="cc-step-summary mono" title={step.summary}>
-                                {step.summary}
-                              </span>
-                            )}
-                            <span className="cc-step-state">
-                              {step.status === 'running' ? (
-                                <Loader2 size={11} className="spin" color="var(--cyan)" />
-                              ) : step.status === 'error' ? (
-                                <AlertCircle size={11} color="var(--red)" />
-                              ) : (
-                                <CheckCircle2 size={11} color="var(--green)" />
-                              )}
-                            </span>
-                          </div>
-                          {isExpanded && step.output && (
-                            <pre className="cc-step-output">{step.output}</pre>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* AI Actual Spoken Reply Body */}
+      {/* Primary AI Reply Body (Markdown with full GFM table & rich formatting support) */}
       <div className={`cc-card-body ${isLongReply && !bodyExpanded ? 'is-clamped' : ''}`}>
         {content.trim() ? (
           <MarkdownBody content={content} streaming={isLive} />
         ) : isLive ? (
           <div className="cc-card-placeholder">
             <Loader2 size={13} className="spin" />
-            <span>{statusBadge.label}</span>
+            <span>{status === 'thinking' ? '正在思考中...' : '正在处理并组织回复...'}</span>
           </div>
         ) : (
-          <div className="muted" style={{ fontSize: 12 }}>（无文本输出）</div>
+          <div className="muted" style={{ fontSize: 12.5 }}>（无文本输出）</div>
         )}
         {isLongReply && !bodyExpanded && <div className="cc-body-fade" />}
       </div>
@@ -612,11 +716,11 @@ export function AgentStreamCard({
           className="cc-expand-btn"
           onClick={() => setBodyExpanded((v) => !v)}
         >
-          {bodyExpanded ? '收起内容 ▴' : '展开完整回复 ▾'}
+          {bodyExpanded ? '收起长回复 ▴' : '展开完整回复 ▾'}
         </button>
       )}
 
-      {/* Live Mid-Stream Interactive Tool Permission Request (ACP Request Review Mode) */}
+      {/* Live Mid-Stream Interactive Tool Permission Request */}
       {isLive && pendingPermission && onDecidePermission && (
         <div className="cc-perm-box is-live">
           <div className="cc-perm-head">
@@ -654,7 +758,7 @@ export function AgentStreamCard({
         </div>
       )}
 
-      {/* One-Click Authorization / Escalation Action Bar when Review mode or Sandbox blocked write */}
+      {/* One-Click Authorization / Escalation Action Bar */}
       {!isLive && escalationHint && onAuthorizeContinue && (
         <div className="cc-perm-box">
           <div className="cc-perm-head">
@@ -755,27 +859,140 @@ export function AgentStreamCard({
         </div>
       )}
 
-      {/* Card Footer: Metrics & Quick Actions */}
-      {(!isLive || diffTitle) && (
+      {/* On-Demand Execution Trace Drawer (completely unmounted unless user explicitly clicks to view) */}
+      {hasTrace && traceOpen && (
+        <div className="cc-trace-drawer">
+          {hasThinking && (
+            <div className="cc-trace-thinking">
+              <button
+                type="button"
+                className="cc-trace-thinking-head"
+                onClick={() => setThinkingOpen((v) => !v)}
+              >
+                <Brain size={11} color="var(--violet)" />
+                <span>思考过程（{thinking.trim().length} 字）</span>
+                {thinkingOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+              </button>
+              {thinkingOpen && <div className="cc-trace-thinking-text">{thinking.trim()}</div>}
+            </div>
+          )}
+
+          {groupedCounts.length > 0 && toolSteps.length > VISIBLE_RECENT && (
+            <div className="cc-group-chips">
+              {groupedCounts.map((g) => (
+                <span key={g.label} className={`cc-group-chip ${g.kind === 'mcp' ? 'is-mcp' : 'is-tool'}`}>
+                  {g.kind === 'mcp' ? <Plug size={9} /> : <Wrench size={9} />}
+                  <span className="mono">{g.label}</span>
+                  {g.count > 1 && <span className="cc-group-cnt">×{g.count}</span>}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {toolSteps.length > 0 && (
+            <>
+              {hiddenCount > 0 && (
+                <button
+                  type="button"
+                  className="cc-more-steps-btn"
+                  onClick={() => setShowAllSteps(true)}
+                >
+                  已折叠前 {hiddenCount} 步 · 查看全部 {toolSteps.length} 步 ▾
+                </button>
+              )}
+              {showAllSteps && toolSteps.length > VISIBLE_RECENT && (
+                <button
+                  type="button"
+                  className="cc-more-steps-btn"
+                  onClick={() => setShowAllSteps(false)}
+                >
+                  收起至最近 {VISIBLE_RECENT} 步 ▴
+                </button>
+              )}
+              <div className={`cc-step-list ${showAllSteps ? 'is-scrollable' : ''}`}>
+                {visibleSteps.map((step, idx) => {
+                  const isMcp = step.kind === 'mcp';
+                  const stepKey = step.id || `${hiddenCount + idx}_${step.name}`;
+                  const isExpanded = expandedStepKey === stepKey;
+                  return (
+                    <div key={stepKey} className={`cc-step-item ${isMcp ? 'is-mcp' : 'is-tool'}`}>
+                      <div
+                        className="cc-step-row"
+                        onClick={() => step.output && setExpandedStepKey(isExpanded ? null : stepKey)}
+                        style={{ cursor: step.output ? 'pointer' : 'default' }}
+                      >
+                        <span className={`cc-step-badge ${isMcp ? 'is-mcp' : 'is-tool'}`}>
+                          {isMcp ? <Plug size={10} /> : <Wrench size={10} />}
+                          {isMcp ? 'MCP' : '工具'}
+                        </span>
+                        <span className="cc-step-name mono">
+                          {isMcp && step.server ? `${step.server} / ${step.name}` : step.name}
+                        </span>
+                        {step.summary && (
+                          <span className="cc-step-summary mono" title={step.summary}>
+                            {step.summary}
+                          </span>
+                        )}
+                        <span className="cc-step-state">
+                          {step.status === 'running' ? (
+                            <Loader2 size={11} className="spin" color="var(--cyan)" />
+                          ) : step.status === 'error' ? (
+                            <AlertCircle size={11} color="var(--red)" />
+                          ) : (
+                            <CheckCircle2 size={11} color="var(--green)" />
+                          )}
+                        </span>
+                      </div>
+                      {isExpanded && step.output && <pre className="cc-step-output">{step.output}</pre>}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Quiet Card Footer: On-Demand Process Toggle, Subtle Metrics & Quick Actions */}
+      {showFooter && (
         <div className="cc-card-foot">
-          <div className="cc-card-metrics mono">
-            {durationMs !== undefined && durationMs > 0 && (
-              <span>{(durationMs / 1000).toFixed(1)}s</span>
+          <div className="cc-card-foot-left">
+            {hasTrace && (
+              <button
+                type="button"
+                className={`cc-trace-chip ${traceOpen ? 'is-open' : ''}`}
+                onClick={() => setTraceOpen((v) => !v)}
+                title="点击展开或收起工具调用与思考明细"
+              >
+                {traceOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                <span>{traceToggleLabel}</span>
+              </button>
             )}
-            {(promptTokens || 0) + (completionTokens || 0) > 0 && (
-              <span>{promptTokens}→{completionTokens} tok</span>
+            {hasMetrics && (
+              <div className="cc-card-metrics mono">
+                {durationMs !== undefined && durationMs > 0 && (
+                  <span>{(durationMs / 1000).toFixed(1)}s</span>
+                )}
+                {(promptTokens || 0) + (completionTokens || 0) > 0 && (
+                  <span>
+                    {promptTokens}→{completionTokens} tok
+                  </span>
+                )}
+              </div>
             )}
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+
+          <div className="cc-card-foot-right">
             {diffTitle && onOpenDiff && (
-              <button type="button" className="btn btn-xs" onClick={onOpenDiff}>
-                <GitCompare size={11} /> 查看 Diff
+              <button type="button" className="cc-foot-btn" onClick={onOpenDiff}>
+                <GitCompare size={11} />
+                <span>查看 Diff</span>
               </button>
             )}
             {content.trim() && !isLive && (
               <button
                 type="button"
-                className="btn btn-xs"
+                className="cc-foot-btn"
                 onClick={() => {
                   navigator.clipboard?.writeText(content).catch(() => {});
                   setCopiedReply(true);
@@ -783,7 +1000,7 @@ export function AgentStreamCard({
                 }}
               >
                 {copiedReply ? <Check size={11} /> : <Copy size={11} />}
-                {copiedReply ? '已复制' : '复制'}
+                <span>{copiedReply ? '已复制' : '复制'}</span>
               </button>
             )}
           </div>

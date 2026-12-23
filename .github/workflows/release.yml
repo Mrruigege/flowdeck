@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.2.0)'
+        description: 'Release tag name (e.g. v0.2.1)'
         required: true
-        default: 'v0.2.0'
+        default: 'v0.2.1'
 
 permissions:
   contents: write
@@ -27,7 +27,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create Release
@@ -104,29 +104,10 @@ jobs:
           tag_name: ${{ needs.create-release.outputs.tag }}
           files: release-out/*
 
-  build-desktop:
-    name: Build Desktop (${{ matrix.label }})
+  build-desktop-macos:
+    name: Build Desktop (macOS Apple Silicon & Intel)
     needs: create-release
-    runs-on: ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macOS Apple Silicon
-            platform: macos-latest
-            goos: darwin
-            goarch: arm64
-            target: aarch64-apple-darwin
-          - label: macOS Intel
-            platform: macos-latest
-            goos: darwin
-            goarch: amd64
-            target: x86_64-apple-darwin
-          - label: Windows x64
-            platform: windows-latest
-            goos: windows
-            goarch: amd64
-            target: x86_64-pc-windows-msvc
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -138,28 +119,24 @@ jobs:
           node-version: 20
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Install frontend & desktop dependencies
-        shell: bash
         run: |
           npm --prefix web ci
           npm --prefix desktop ci
 
-      - name: Build Go Sidecar
-        shell: bash
+      - name: Build Go Sidecars (arm64 & amd64)
         working-directory: core
         env:
           CGO_ENABLED: '0'
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
+          GOOS: darwin
         run: |
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
           mkdir -p ../desktop/src-tauri/binaries
-          go build -trimpath -ldflags="-s -w" -o "../desktop/src-tauri/binaries/flowdeck-core-${{ matrix.target }}${EXT}" ./cmd/flowdeck-core
+          GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "../desktop/src-tauri/binaries/flowdeck-core-aarch64-apple-darwin" ./cmd/flowdeck-core
+          GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "../desktop/src-tauri/binaries/flowdeck-core-x86_64-apple-darwin" ./cmd/flowdeck-core
 
-      - name: Build & Upload Tauri Desktop Bundle
+      - name: Build & Upload Tauri Desktop Bundle (Apple Silicon)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -169,4 +146,62 @@ jobs:
           releaseName: FlowDeck ${{ needs.create-release.outputs.tag }}
           releaseDraft: false
           prerelease: false
-          args: --target ${{ matrix.target }}
+          args: --target aarch64-apple-darwin
+
+      - name: Build & Upload Tauri Desktop Bundle (Intel x64)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ needs.create-release.outputs.tag }}
+          releaseName: FlowDeck ${{ needs.create-release.outputs.tag }}
+          releaseDraft: false
+          prerelease: false
+          args: --target x86_64-apple-darwin
+
+  build-desktop-windows:
+    name: Build Desktop (Windows x64)
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install frontend & desktop dependencies
+        shell: bash
+        run: |
+          npm --prefix web ci
+          npm --prefix desktop ci
+
+      - name: Build Go Sidecar (windows-amd64)
+        shell: bash
+        working-directory: core
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          mkdir -p ../desktop/src-tauri/binaries
+          go build -trimpath -ldflags="-s -w" -o "../desktop/src-tauri/binaries/flowdeck-core-x86_64-pc-windows-msvc.exe" ./cmd/flowdeck-core
+
+      - name: Build & Upload Tauri Desktop Bundle (Windows x64)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ needs.create-release.outputs.tag }}
+          releaseName: FlowDeck ${{ needs.create-release.outputs.tag }}
+          releaseDraft: false
+          prerelease: false
+          args: --target x86_64-pc-windows-msvc

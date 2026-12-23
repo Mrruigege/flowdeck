@@ -1,6 +1,6 @@
 .PHONY: dev-core dev-web test-core build-core build-cli build-sidecar dev-desktop build-desktop package-release
 
-VERSION ?= v0.2.0
+VERSION ?= v0.2.1
 TARGET_TRIPLE := $(shell rustc -vV 2>/dev/null | sed -n 's/host: //p')
 
 dev-core:
