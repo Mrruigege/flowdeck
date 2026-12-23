@@ -27,8 +27,8 @@ func TestPluggableChannelDispatchAllProviders(t *testing.T) {
 	for _, p := range providers {
 		if err := db.Create(&domain.NotificationChannel{
 			UID:        "chn_" + p,
-			SpaceUID:   "spc_team_default",
-			Scope:      domain.ScopeTeam,
+			SpaceUID:   "spc_personal_default",
+			Scope:      domain.ScopePersonal,
 			Name:       "Channel " + p,
 			Provider:   p,
 			WebhookURL: "http://mock.notify/" + p,

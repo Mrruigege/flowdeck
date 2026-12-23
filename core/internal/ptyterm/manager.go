@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Mrruigege/flowdeck/core/internal/netguard"
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
 )
@@ -91,6 +92,7 @@ type Manager struct {
 	upgrader websocket.Upgrader
 	mu       sync.Mutex
 	sessions map[string]*termSession
+	starting map[string]chan struct{}
 }
 
 func NewManager() *Manager {
@@ -98,9 +100,10 @@ func NewManager() *Manager {
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  8192,
 			WriteBufferSize: 8192,
-			CheckOrigin:     func(r *http.Request) bool { return true },
+			CheckOrigin:     netguard.CheckWSOrigin,
 		},
 		sessions: make(map[string]*termSession),
+		starting: make(map[string]chan struct{}),
 	}
 }
 
@@ -129,18 +132,35 @@ func (m *Manager) Kill(sessionUID string) {
 }
 
 func (m *Manager) getOrStart(sessionUID, workDir, initialCmd string, extraEnv map[string]string) (*termSession, error) {
-	m.mu.Lock()
-	if cur, ok := m.sessions[sessionUID]; ok {
-		cur.mu.Lock()
-		alive := !cur.closed
-		cur.mu.Unlock()
-		if alive {
-			m.mu.Unlock()
-			return cur, nil
+	// Serialize per-session startup (B17) so concurrent WebSocket connections never spawn duplicate shells.
+	for {
+		m.mu.Lock()
+		if cur, ok := m.sessions[sessionUID]; ok {
+			cur.mu.Lock()
+			alive := !cur.closed
+			cur.mu.Unlock()
+			if alive {
+				m.mu.Unlock()
+				return cur, nil
+			}
+			delete(m.sessions, sessionUID)
 		}
-		delete(m.sessions, sessionUID)
+		if waitCh, busy := m.starting[sessionUID]; busy {
+			m.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		readyCh := make(chan struct{})
+		m.starting[sessionUID] = readyCh
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			delete(m.starting, sessionUID)
+			close(readyCh)
+			m.mu.Unlock()
+		}()
+		break
 	}
-	m.mu.Unlock()
 
 	shell := strings.TrimSpace(os.Getenv("SHELL"))
 	if shell == "" {
@@ -236,7 +256,11 @@ func (m *Manager) HandleWebSocket(w http.ResponseWriter, r *http.Request, sessio
 	}
 
 	hist, ch, unsub := ts.subscribe()
-	defer unsub()
+	stopWriter := make(chan struct{})
+	defer func() {
+		close(stopWriter)
+		unsub()
+	}()
 
 	var writeMu sync.Mutex
 	sendOut := func(data []byte) error {
@@ -255,9 +279,17 @@ func (m *Manager) HandleWebSocket(w http.ResponseWriter, r *http.Request, sessio
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for chunk := range ch {
-			if err := sendOut(chunk); err != nil {
+		for {
+			select {
+			case <-stopWriter:
 				return
+			case chunk, ok := <-ch:
+				if !ok {
+					return
+				}
+				if err := sendOut(chunk); err != nil {
+					return
+				}
 			}
 		}
 	}()

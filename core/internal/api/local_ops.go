@@ -1,10 +1,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -21,6 +25,7 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "bot not found")
 		return
 	}
+	s.syncLocalCodexSkills()
 	writeOK(w, map[string]any{"deleted": uid})
 }
 
@@ -132,7 +137,7 @@ func (s *Server) handleTestBot(w http.ResponseWriter, r *http.Request) {
 	execErr := execImpl.Execute(r.Context(), executor.ExecutionRequest{
 		NodeKey:       "bot_test",
 		NodeName:      "Bot 试聊验证 — " + bot.Name,
-		Prompt:        fullPrompt,
+		Prompt:        service.PrependMemoryRulesToPrompt(s.db, "", fullPrompt),
 		SystemPrompt:  sysBuilder.String(),
 		Provider:      bot.Provider,
 		Model:         bot.Model,
@@ -320,7 +325,7 @@ func (s *Server) handleTestBotStream(w http.ResponseWriter, r *http.Request) {
 	execErr := execImpl.Execute(r.Context(), executor.ExecutionRequest{
 		NodeKey:       "bot_test",
 		NodeName:      "Bot 试聊验证 — " + bot.Name,
-		Prompt:        fullPrompt,
+		Prompt:        service.PrependMemoryRulesToPrompt(s.db, "", fullPrompt),
 		SystemPrompt:  sysBuilder.String(),
 		Provider:      bot.Provider,
 		Model:         bot.Model,
@@ -470,4 +475,121 @@ func (s *Server) handleApplyRunToRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, res)
+}
+
+// POST /api/v1/system/pick-directory — opens the native OS folder/file chooser (macOS / Windows / Linux)
+// and auto-detects project name & Git branch so users can add a project with 1 click and zero typing.
+func (s *Server) handlePickLocalDirectory(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Prompt string `json:"prompt"`
+		Mode   string `json:"mode"` // "directory" (default) | "file"
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+
+	prompt := strings.TrimSpace(in.Prompt)
+	if prompt == "" {
+		if strings.EqualFold(in.Mode, "file") {
+			prompt = "选择文件"
+		} else {
+			prompt = "选择本地项目目录"
+		}
+	}
+	isFile := strings.EqualFold(strings.TrimSpace(in.Mode), "file")
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+
+	chosen, cancelled, err := openNativePathPicker(ctx, prompt, isFile)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cancelled || strings.TrimSpace(chosen) == "" {
+		writeOK(w, map[string]any{
+			"cancelled": true,
+			"path":      "",
+		})
+		return
+	}
+
+	cleanPath := filepath.Clean(strings.TrimSpace(chosen))
+	suggestedName := filepath.Base(cleanPath)
+	isGitRepo := false
+	baseBranch := "main"
+	if !isFile {
+		if _, statErr := os.Stat(filepath.Join(cleanPath, ".git")); statErr == nil {
+			isGitRepo = true
+		}
+		if isGitRepo {
+			if out, gitErr := exec.CommandContext(ctx, "git", "-C", cleanPath, "symbolic-ref", "--short", "HEAD").Output(); gitErr == nil {
+				if br := strings.TrimSpace(string(out)); br != "" {
+					baseBranch = br
+				}
+			} else if out2, gitErr2 := exec.CommandContext(ctx, "git", "-C", cleanPath, "rev-parse", "--abbrev-ref", "HEAD").Output(); gitErr2 == nil {
+				if br := strings.TrimSpace(string(out2)); br != "" && br != "HEAD" {
+					baseBranch = br
+				}
+			}
+		}
+	}
+
+	writeOK(w, map[string]any{
+		"cancelled":     false,
+		"path":          cleanPath,
+		"suggestedName": suggestedName,
+		"isGitRepo":     isGitRepo,
+		"baseBranch":    baseBranch,
+	})
+}
+
+func openNativePathPicker(ctx context.Context, prompt string, isFile bool) (string, bool, error) {
+	safePrompt := strings.ReplaceAll(strings.ReplaceAll(prompt, `"`, `'`), "\n", " ")
+	switch runtime.GOOS {
+	case "darwin":
+		script := fmt.Sprintf(`POSIX path of (choose folder with prompt "%s")`, safePrompt)
+		if isFile {
+			script = fmt.Sprintf(`POSIX path of (choose file with prompt "%s")`, safePrompt)
+		}
+		out, err := exec.CommandContext(ctx, "osascript", "-e", script).CombinedOutput()
+		if err != nil {
+			msg := strings.ToLower(string(out))
+			if strings.Contains(msg, "user canceled") || strings.Contains(msg, "-128") {
+				return "", true, nil
+			}
+			return "", false, fmt.Errorf("打开系统目录选择器失败: %s", strings.TrimSpace(string(out)))
+		}
+		return strings.TrimRight(strings.TrimSpace(string(out)), "/"), false, nil
+	case "windows":
+		var ps string
+		if isFile {
+			ps = fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '%s'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }`, safePrompt)
+		} else {
+			ps = fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '%s'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }`, safePrompt)
+		}
+		out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-STA", "-Command", ps).CombinedOutput()
+		if err != nil {
+			return "", false, fmt.Errorf("打开系统目录选择器失败: %s", strings.TrimSpace(string(out)))
+		}
+		picked := strings.TrimSpace(string(out))
+		if picked == "" {
+			return "", true, nil
+		}
+		return picked, false, nil
+	default:
+		if _, err := exec.LookPath("zenity"); err == nil {
+			args := []string{"--file-selection", "--title=" + safePrompt}
+			if !isFile {
+				args = append(args, "--directory")
+			}
+			out, err := exec.CommandContext(ctx, "zenity", args...).CombinedOutput()
+			if err != nil {
+				if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+					return "", true, nil
+				}
+				return "", false, fmt.Errorf("打开目录选择器失败: %s", strings.TrimSpace(string(out)))
+			}
+			return strings.TrimSpace(string(out)), false, nil
+		}
+		return "", false, fmt.Errorf("当前系统未检测到可用的图形目录选择器，请手动输入路径")
+	}
 }

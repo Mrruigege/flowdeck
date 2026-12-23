@@ -3,10 +3,13 @@ import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
+  ClipboardPaste,
   Download,
   Eye,
   FileUp,
   FolderInput,
+  FolderOpen,
+  Loader2,
   Pencil,
   Plus,
   Search,
@@ -16,17 +19,88 @@ import {
 import { fetchAPI } from '../api';
 import type { BotAgent, Scope, SkillDefinition } from '../types';
 
+function slugifySkillCode(raw: string): string {
+  const ascii = (raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return ascii.slice(0, 48);
+}
+
+function unquoteYaml(val: string): string {
+  const s = val.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function parseSkillMarkdown(raw: string): { code: string; name: string; description: string } {
+  const text = (raw || '').replace(/\r\n/g, '\n').trim();
+  if (!text) return { code: '', name: '', description: '' };
+
+  let fmName = '';
+  let fmDesc = '';
+  let body = text;
+
+  if (text.startsWith('---\n')) {
+    const endIdx = text.indexOf('\n---', 3);
+    if (endIdx > 0) {
+      const fmBlock = text.slice(4, endIdx);
+      body = text.slice(endIdx + 4).trim();
+      const lines = fmBlock.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const m = line.match(/^(name|title|description)\s*:\s*(.*)$/i);
+        if (!m) continue;
+        const key = m[1].toLowerCase();
+        let val = m[2].trim();
+        if (val === '|' || val === '>' || val === '|-' || val === '>-' || val === '') {
+          const buf: string[] = [];
+          while (i + 1 < lines.length && (/^\s+/.test(lines[i + 1]) || lines[i + 1].trim() === '')) {
+            i++;
+            const nextTrim = lines[i].trim();
+            if (nextTrim) buf.push(nextTrim);
+          }
+          val = buf.join(' ');
+        } else {
+          val = unquoteYaml(val);
+        }
+        if ((key === 'name' || key === 'title') && !fmName) fmName = val;
+        if (key === 'description' && !fmDesc) fmDesc = val;
+      }
+    }
+  }
+
+  const h1Match = body.match(/^#\s+(.+)$/m);
+  const h1 = h1Match ? h1Match[1].trim() : '';
+
+  let firstPara = '';
+  for (const line of body.split('\n')) {
+    const t = line.trim();
+    if (!t || t.startsWith('#') || t.startsWith('```') || t.startsWith('---')) continue;
+    firstPara = t.replace(/^[-*>\d.]+\s*/, '').trim();
+    if (firstPara) break;
+  }
+
+  const name = h1 || fmName || firstPara.slice(0, 32) || '未命名 Skill';
+  const code = slugifySkillCode(fmName || h1) || `skill-${Math.random().toString(36).slice(2, 8)}`;
+  const description = (fmDesc || firstPara).slice(0, 160);
+  return { code, name, description };
+}
+
 interface SkillsCenterViewProps {
   bots: BotAgent[];
-  canWrite: boolean;
+  canWrite?: boolean;
   onDataChanged: () => void;
 }
 
 const SKILL_TEMPLATES: Array<{ label: string; code: string; name: string; desc: string; md: string }> = [
   {
     label: '空白规范模板',
-    code: 'team-engineering-rule',
-    name: '团队工程研发规范',
+    code: 'engineering-rule',
+    name: '工程研发规范',
     desc: '定义适用场景、执行检查清单与产物标准',
     md: `---\nname: team-engineering-rule\ndescription: Standard engineering workflow skill\n---\n\n# 规范目标\n\n简述本 Skill 在何种场景下生效。\n\n## 执行步骤\n1. 阅读项目架构规范与上下文。\n2. 编写变更代码并补充单元测试。\n3. 执行完整构建与静态检查。\n`,
   },
@@ -139,7 +213,7 @@ function SimpleMarkdownView({ content }: { content: string }) {
   );
 }
 
-export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenterViewProps) {
+export function SkillsCenterView({ bots, canWrite = true, onDataChanged }: SkillsCenterViewProps) {
   const [skills, setSkills] = useState<SkillDefinition[]>([]);
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [detailMode, setDetailMode] = useState<'rendered' | 'raw'>('rendered');
@@ -148,21 +222,28 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  // Create/Edit modal (DevFlow-style Edit / Live Preview toggle + .md upload)
+  // Create/Edit modal (Edit / Live Preview toggle + .md upload)
   const formRef = useRef<HTMLDialogElement | null>(null);
   const [editing, setEditing] = useState<SkillDefinition | null>(null);
   const [fName, setFName] = useState('');
   const [fCode, setFCode] = useState('');
   const [fDesc, setFDesc] = useState('');
-  const [fScope, setFScope] = useState<Scope>('TEAM');
+  const [fScope, setFScope] = useState<Scope>('PERSONAL');
   const [fContent, setFContent] = useState('');
   const [previewMd, setPreviewMd] = useState(false);
 
-  // Local import modal
+  // Unified Import modal (Paste Markdown Direct Import | Local Directory/File Import)
   const importRef = useRef<HTMLDialogElement | null>(null);
+  const [importTab, setImportTab] = useState<'paste' | 'local'>('paste');
+  const [pasteMd, setPasteMd] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [pickingPath, setPickingPath] = useState(false);
+  const [mountingBotUid, setMountingBotUid] = useState<string | null>(null);
   const [impPath, setImpPath] = useState('');
   const [impCode, setImpCode] = useState('');
   const [impName, setImpName] = useState('');
+
+  const parsedPaste = useMemo(() => parseSkillMarkdown(pasteMd), [pasteMd]);
 
   const load = async () => {
     try {
@@ -212,10 +293,17 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
     setFCode('');
     setFName('');
     setFDesc('');
-    setFScope('TEAM');
-    setFContent(SKILL_TEMPLATES[0].md);
+    setFScope('PERSONAL');
+    setFContent('');
     setPreviewMd(false);
     formRef.current?.showModal();
+  };
+
+  const openImport = (tab: 'paste' | 'local') => {
+    setImportTab(tab);
+    setErr(null);
+    if (tab === 'paste') setPasteMd('');
+    importRef.current?.showModal();
   };
 
   const openEdit = (sk: SkillDefinition) => {
@@ -236,17 +324,82 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
     reader.onload = () => {
       if (typeof reader.result === 'string') {
         const text = reader.result;
+        const parsed = parseSkillMarkdown(text);
         setFContent(text);
         if (!fCode.trim()) {
-          setFCode(file.name.replace(/\.md$/i, '').toLowerCase().replace(/[^a-z0-9-]+/g, '-'));
+          setFCode(parsed.code || slugifySkillCode(file.name.replace(/\.md$/i, '')));
         }
         if (!fName.trim()) {
-          const h1 = text.match(/^#\s+(.+)$/m);
-          setFName(h1 ? h1[1].trim() : file.name.replace(/\.md$/i, ''));
+          setFName(parsed.name || file.name.replace(/\.md$/i, ''));
+        }
+        if (!fDesc.trim() && parsed.description) {
+          setFDesc(parsed.description);
         }
       }
     };
     reader.readAsText(file);
+  };
+
+  const handlePasteContentChange = (text: string) => {
+    setFContent(text);
+    if (!editing && text.trim().length > 10) {
+      const parsed = parseSkillMarkdown(text);
+      if (!fName.trim() && parsed.name) setFName(parsed.name);
+      if (!fCode.trim() && parsed.code) setFCode(parsed.code);
+      if (!fDesc.trim() && parsed.description) setFDesc(parsed.description);
+    }
+  };
+
+  const handleDirectPasteImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pasteMd.trim() || importing) return;
+    setImporting(true);
+    setErr(null);
+    try {
+      const parsed = parseSkillMarkdown(pasteMd);
+      const saved = await fetchAPI<SkillDefinition>('/api/v1/skills', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: parsed.name,
+          code: parsed.code,
+          description: parsed.description,
+          scope: 'PERSONAL',
+          contentMd: pasteMd.trim(),
+        }),
+      });
+      setPasteMd('');
+      importRef.current?.close();
+      await load();
+      setSelectedUid(saved.uid);
+      flash(`已自动解析并导入 Skill：${saved.name}`);
+      onDataChanged();
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '导入 Skill Markdown 失败');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handlePickLocalSkillPath = async (mode: 'directory' | 'file') => {
+    if (pickingPath) return;
+    setPickingPath(true);
+    setErr(null);
+    try {
+      const res = await fetchAPI<{ cancelled?: boolean; path?: string }>('/api/v1/system/pick-directory', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode,
+          prompt: mode === 'file' ? '选择 SKILL.md 文件' : '选择包含 SKILL.md 的目录',
+        }),
+      });
+      if (!res.cancelled && res.path) {
+        setImpPath(res.path);
+      }
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '打开系统选择器失败');
+    } finally {
+      setPickingPath(false);
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -283,11 +436,13 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
 
   const handleImportLocal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!impPath.trim()) return;
+    if (!impPath.trim() || importing) return;
+    setImporting(true);
+    setErr(null);
     try {
       const saved = await fetchAPI<SkillDefinition>('/api/v1/skills/import-local', {
         method: 'POST',
-        body: JSON.stringify({ localPath: impPath.trim(), code: impCode.trim(), name: impName.trim(), scope: 'TEAM' }),
+        body: JSON.stringify({ localPath: impPath.trim(), code: impCode.trim(), name: impName.trim(), scope: 'PERSONAL' }),
       });
       setImpPath('');
       setImpCode('');
@@ -299,21 +454,36 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
       onDataChanged();
     } catch (e) {
       setErr(e instanceof Error ? e.message : '导入本地 SKILL.md 失败');
+    } finally {
+      setImporting(false);
     }
   };
 
   const handleToggleBotMount = async (bot: BotAgent, skillUid: string) => {
-    const cur = (bot.skillUidsCsv || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const next = cur.includes(skillUid) ? cur.filter((x) => x !== skillUid) : [...cur, skillUid];
-    await fetchAPI(`/api/v1/bots/${bot.uid}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ skillUidsCsv: next.join(',') }),
-    });
-    flash(`已${cur.includes(skillUid) ? '取消挂载' : '挂载'}到「${bot.name}」`);
-    onDataChanged();
+    if (mountingBotUid) return;
+    setMountingBotUid(bot.uid);
+    setErr(null);
+    try {
+      const cur = (bot.skillUidsCsv || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const isRemoving = cur.includes(skillUid);
+      const next = isRemoving ? cur.filter((x) => x !== skillUid) : [...cur, skillUid];
+      await fetchAPI(`/api/v1/bots/${bot.uid}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ skillUidsCsv: next.join(',') }),
+      });
+      const isCodex = (bot.provider || '').toLowerCase() === 'codex';
+      flash(
+        `已${isRemoving ? '取消挂载' : '挂载'}到「${bot.name}」${isCodex ? '（已同步至 ~/.codex/skills）' : ''}`,
+      );
+      onDataChanged();
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : `更新「${bot.name}」Skill 挂载失败`);
+    } finally {
+      setMountingBotUid(null);
+    }
   };
 
   const handleDownload = (sk: SkillDefinition) => {
@@ -345,9 +515,7 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
               </button>
               <h2 className="ws-title">{active.name}</h2>
               <span className="pill mono">{active.code}</span>
-              <span className={`pill ${active.builtin ? 'is-cyan' : 'is-blue'}`}>
-                {active.builtin ? '系统内置' : active.sourceType === 'LOCAL_IMPORT' ? '本地导入' : '团队沉淀'}
-              </span>
+              {active.builtin && <span className="pill is-cyan">系统内置</span>}
             </div>
             <div className="ws-topbar-right">
               <button type="button" className="btn btn-xs" onClick={() => handleDownload(active)}>
@@ -373,7 +541,7 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
 
           <div className="page-scroll">
             <div className="panel-box">
-              <strong>一键挂载到角色机器人（生效后自动注入该机器人的 System Prompt 与本地 Worktree）</strong>
+              <strong>一键挂载到角色机器人（生效后自动注入 System Prompt，Codex 会同步写入 ~/.codex/skills）</strong>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 {bots.map((b) => {
                   const isMounted = (b.skillUidsCsv || '')
@@ -384,11 +552,11 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
                     <button
                       key={b.uid}
                       type="button"
-                      disabled={!canWrite}
+                      disabled={!canWrite || mountingBotUid === b.uid}
                       className={`btn btn-xs ${isMounted ? 'btn-ink' : ''}`}
                       onClick={() => handleToggleBotMount(b, active.uid)}
                     >
-                      {isMounted ? '✓ ' : '+ '}
+                      {mountingBotUid === b.uid ? <Loader2 size={11} className="spin" /> : isMounted ? '✓ ' : '+ '}
                       {b.name}
                     </button>
                   );
@@ -425,15 +593,18 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
             <div className="ws-topbar-left">
               <Sparkles size={15} />
               <h2 className="ws-title">Skills 技能集市（{skills.length}）</h2>
-              <span className="muted">沉淀团队 SKILL.md 工程规范，支持实时预览、本地目录/文件导入与一键挂载机器人</span>
+              <span className="muted">管理 SKILL.md 技能规范，支持粘贴 Markdown 一键导入、本地读取与挂载机器人</span>
             </div>
             {canWrite && (
               <div className="ws-topbar-right">
-                <button type="button" className="btn" onClick={() => importRef.current?.showModal()}>
-                  <FolderInput size={13} /> 本地目录导入
+                <button type="button" className="btn btn-xs" onClick={() => openImport('local')}>
+                  <FolderInput size={12} /> 本地导入
                 </button>
-                <button type="button" className="btn btn-ink" onClick={openCreate}>
-                  <Plus size={13} /> 新建 Skill
+                <button type="button" className="btn btn-xs" onClick={() => openImport('paste')}>
+                  <ClipboardPaste size={12} /> 粘贴 MD 导入
+                </button>
+                <button type="button" className="btn btn-ink btn-xs" onClick={openCreate}>
+                  <Plus size={12} /> 新建 Skill
                 </button>
               </div>
             )}
@@ -453,7 +624,7 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
                   {([
                     ['ALL', `全部 (${skills.length})`],
                     ['BUILTIN', `内置规范 (${skills.filter((s) => s.builtin).length})`],
-                    ['CUSTOM', `团队沉淀 (${skills.filter((s) => !s.builtin).length})`],
+                    ['CUSTOM', `自定义 (${skills.filter((s) => !s.builtin).length})`],
                   ] as const).map(([k, lbl]) => (
                     <button key={k} type="button" className={`ws-tab ${filter === k ? 'active' : ''}`} onClick={() => setFilter(k)}>
                       {lbl}
@@ -484,9 +655,7 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
                           </div>
                           <div className="mono muted" style={{ fontSize: 11 }}>{sk.code}</div>
                         </div>
-                        <span className={`pill ${sk.builtin ? 'is-cyan' : 'is-blue'}`}>
-                          {sk.builtin ? '内置' : '团队'}
-                        </span>
+                        {sk.builtin && <span className="pill is-cyan">内置</span>}
                       </div>
                       <p className="catalog-desc">{sk.description || '点击查看详细 Markdown 规范内容'}</p>
                       <div className="catalog-foot">
@@ -586,7 +755,14 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
                 <SimpleMarkdownView content={fContent} />
               </div>
             ) : (
-              <textarea className="textarea" rows={12} value={fContent} onChange={(e) => setFContent(e.target.value)} required />
+              <textarea
+                className="textarea"
+                rows={12}
+                placeholder="直接粘贴 SKILL.md 源码，将自动提取名称、编码与说明..."
+                value={fContent}
+                onChange={(e) => handlePasteContentChange(e.target.value)}
+                required
+              />
             )}
           </div>
           <div className="dialog-foot">
@@ -596,32 +772,106 @@ export function SkillsCenterView({ bots, canWrite, onDataChanged }: SkillsCenter
         </form>
       </dialog>
 
-      {/* Local Import SKILL.md Dialog */}
-      <dialog ref={importRef} className="ide-dialog" onClick={(e) => e.target === importRef.current && importRef.current?.close()}>
-        <form className="dialog-body" onSubmit={handleImportLocal}>
-          <h3>从本地目录导入 SKILL.md</h3>
-          <p className="muted" style={{ margin: 0 }}>
-            支持填写本机或服务器上的 Skill 目录（自动读取其中的 <code>SKILL.md</code>）或 <code>.md</code> 文件绝对路径。
-          </p>
-          <label className="field">
-            <span>本地目录或 SKILL.md 绝对路径</span>
-            <input className="input mono" value={impPath} onChange={(e) => setImpPath(e.target.value)} placeholder="/Users/yourname/.claude/skills/my-skill" required />
-          </label>
-          <div className="field-row">
-            <label className="field">
-              <span>自定义编码（留空自动取目录名）</span>
-              <input className="input mono" value={impCode} onChange={(e) => setImpCode(e.target.value)} placeholder="可选" />
-            </label>
-            <label className="field">
-              <span>显示名称（选填）</span>
-              <input className="input" value={impName} onChange={(e) => setImpName(e.target.value)} placeholder="可选" />
-            </label>
+      {/* Unified Import SKILL.md Dialog (Paste MD Direct Import | Local Directory/File Picker) */}
+      <dialog ref={importRef} className="ide-dialog" style={{ width: 'min(680px, calc(100vw - 24px))' }} onClick={(e) => e.target === importRef.current && importRef.current?.close()}>
+        <div className="dialog-body">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <h3 style={{ margin: 0 }}>导入 SKILL.md</h3>
+            <div className="ws-pane-tabs">
+              <button
+                type="button"
+                className={`ws-tab ${importTab === 'paste' ? 'active' : ''}`}
+                onClick={() => setImportTab('paste')}
+              >
+                <ClipboardPaste size={12} /> 粘贴 MD 直导
+              </button>
+              <button
+                type="button"
+                className={`ws-tab ${importTab === 'local' ? 'active' : ''}`}
+                onClick={() => setImportTab('local')}
+              >
+                <FolderInput size={12} /> 本地目录 / 文件
+              </button>
+            </div>
           </div>
-          <div className="dialog-foot">
-            <button type="button" className="btn" onClick={() => importRef.current?.close()}>取消</button>
-            <button type="submit" className="btn btn-ink">开始导入</button>
-          </div>
-        </form>
+
+          {importTab === 'paste' ? (
+            <form style={{ display: 'flex', flexDirection: 'column', gap: 12 }} onSubmit={handleDirectPasteImport}>
+              <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                直接把 <code>SKILL.md</code> 完整源码粘贴到下方，系统会自动从 YAML Frontmatter（<code>name</code> / <code>description</code>）或标题中提取元信息并一键导入，无需手动填表。
+              </p>
+              <textarea
+                className="textarea mono"
+                rows={12}
+                placeholder={`---\nname: my-awesome-skill\ndescription: 一句话描述本 Skill 的用途与触发时机\n---\n\n# 技能标题\n\n在这里粘贴 SKILL.md 源码...`}
+                value={pasteMd}
+                onChange={(e) => setPasteMd(e.target.value)}
+                required
+                autoFocus
+              />
+              {pasteMd.trim() && (
+                <div className="skill-parse-preview">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span className="pill is-green">自动识别</span>
+                    <strong>{parsedPaste.name}</strong>
+                    <span className="pill mono">{parsedPaste.code}</span>
+                  </div>
+                  {parsedPaste.description && (
+                    <div className="muted" style={{ fontSize: 11.5 }}>{parsedPaste.description}</div>
+                  )}
+                </div>
+              )}
+              <div className="dialog-foot">
+                <button type="button" className="btn" onClick={() => importRef.current?.close()}>取消</button>
+                <button type="submit" className="btn btn-ink" disabled={importing || !pasteMd.trim()}>
+                  {importing ? <Loader2 size={12} className="spin" /> : <ClipboardPaste size={12} />}
+                  {importing ? '导入中...' : '直接导入 Skill'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form style={{ display: 'flex', flexDirection: 'column', gap: 12 }} onSubmit={handleImportLocal}>
+              <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                选择本机包含 <code>SKILL.md</code> 的技能目录，或直接选择 <code>.md</code> 文件一键导入。
+              </p>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={pickingPath}
+                  onClick={() => handlePickLocalSkillPath('directory')}
+                >
+                  {pickingPath ? <Loader2 size={12} className="spin" /> : <FolderOpen size={12} />}
+                  选择技能目录
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={pickingPath}
+                  onClick={() => handlePickLocalSkillPath('file')}
+                >
+                  <FileUp size={12} /> 选择 .md 文件
+                </button>
+              </div>
+              <label className="field">
+                <span>已选路径（也支持手动粘贴）</span>
+                <input
+                  className="input mono"
+                  value={impPath}
+                  onChange={(e) => setImpPath(e.target.value)}
+                  placeholder="点击上方按钮选择目录或 SKILL.md 文件"
+                  required
+                />
+              </label>
+              <div className="dialog-foot">
+                <button type="button" className="btn" onClick={() => importRef.current?.close()}>取消</button>
+                <button type="submit" className="btn btn-ink" disabled={importing || !impPath.trim()}>
+                  {importing ? '导入中...' : '开始导入'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
       </dialog>
     </div>
   );

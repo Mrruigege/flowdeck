@@ -1,6 +1,31 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="28" fill="#2563eb"/>
-  <path d="M64 26L26 46l38 20 38-20L64 26z" fill="#ffffff"/>
-  <path d="M26 64l38 20 38-20" fill="none" stroke="#bfdbfe" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M26 84l38 20 38-20" fill="none" stroke="#93c5fd" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <defs>
+    <radialGradient id="fd-bg" cx="50%" cy="44%" r="65%">
+      <stop offset="0%" stop-color="#19274c"/>
+      <stop offset="65%" stop-color="#0d1428"/>
+      <stop offset="100%" stop-color="#070b16"/>
+    </radialGradient>
+    <linearGradient id="fd-bot" x1="15%" y1="20%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#64748b" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#334155" stop-opacity="0.45"/>
+    </linearGradient>
+    <linearGradient id="fd-mid" x1="10%" y1="15%" x2="90%" y2="85%">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="fd-top" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="72%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#7dd3fc"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#fd-bg)" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1.5"/>
+  <!-- Bottom smoked glass deck -->
+  <path d="M55 69 L88 83 C91 84.5 91 88.5 88 90 L61 102 C58 103.5 54 103.5 51 102 L24 88 C21 86.5 21 82.5 24 81 L45 70 C48 68.5 52 68 55 69 Z" fill="url(#fd-bot)" stroke="#94a3b8" stroke-opacity="0.45" stroke-width="1.2"/>
+  <!-- Middle indigo-violet deck -->
+  <path d="M64 47 L97 62 C100 63.5 100 67.5 97 69 L68 83 C65 84.5 61 84.5 58 83 L31 69 C28 67.5 28 63.5 31 62 L54 48 C57 46.5 61 46 64 47 Z" fill="url(#fd-mid)" stroke="#c4b5fd" stroke-opacity="0.55" stroke-width="1.2"/>
+  <!-- Top frosted cyan-white deck -->
+  <path d="M73 25 L105 40 C108 41.5 108 45.5 105 47 L76 62 C73 63.5 69 63.5 66 62 L40 48 C37 46.5 37 42.5 40 41 L63 26 C66 24.5 70 24 73 25 Z" fill="url(#fd-top)" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1.3"/>
+  <!-- Active AI flow node dot -->
+  <ellipse cx="73" cy="54" rx="3.4" ry="2.2" fill="#0ea5e9"/>
 </svg>

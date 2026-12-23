@@ -26,8 +26,8 @@ func TestHTTPToMCPGatewayJSONRPC(t *testing.T) {
 
 	if err := db.Create(&domain.MCPTool{
 		UID:             "mcp_order_lookup",
-		SpaceUID:        "spc_team_default",
-		Scope:           domain.ScopeTeam,
+		SpaceUID:        "spc_personal_default",
+		Scope:           domain.ScopePersonal,
 		Name:            "lookup_order",
 		Description:     "Fetch order details from internal HTTP API",
 		Method:          "GET",
@@ -97,8 +97,8 @@ func TestHTTPGroupAuthAndVariableInjection(t *testing.T) {
 
 	jenkinsTool := domain.MCPTool{
 		UID:             "mcp_jenkins_list",
-		SpaceUID:        "spc_team_default",
-		Scope:           domain.ScopeTeam,
+		SpaceUID:        "spc_personal_default",
+		Scope:           domain.ScopePersonal,
 		GroupName:       "jenkins",
 		Name:            "jenkins_list_jobs",
 		Description:     "List Jenkins jobs",
@@ -168,8 +168,8 @@ func TestHTTPGroupAuthAndVariableInjection(t *testing.T) {
 	}
 	crmTool := domain.MCPTool{
 		UID:             "mcp_crm_ping",
-		SpaceUID:        "spc_team_default",
-		Scope:           domain.ScopeTeam,
+		SpaceUID:        "spc_personal_default",
+		Scope:           domain.ScopePersonal,
 		GroupName:       "crm",
 		Name:            "crm_ping",
 		Description:     "Ping CRM",

@@ -1,15 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Bot, FolderGit2, GitBranch, Play, ShieldCheck, Sparkles, UserCheck, Users, Workflow, X } from 'lucide-react';
+import { ArrowRight, Bot, Check, FolderGit2, GitBranch, Play, Scale, ShieldCheck, Sparkles, Workflow, X } from 'lucide-react';
 import { fetchAPI } from '../api';
-import type { AuthUser, BotAgent, Project, Requirement, WorkflowRun, WorkflowTemplate } from '../types';
+import type { BotAgent, Project, Requirement, WorkflowRun, WorkflowTemplate } from '../types';
 import { parseTemplateGraph, resolveBotForNode } from '../utils/workflow';
 
 interface LaunchGroupModalProps {
   open: boolean;
-  activeScope?: 'PERSONAL' | 'TEAM';
   defaultProjectUid?: string;
-  teamUsers?: AuthUser[];
-  currentUser?: AuthUser | null;
   projects: Project[];
   templates: WorkflowTemplate[];
   bots: BotAgent[];
@@ -19,10 +16,7 @@ interface LaunchGroupModalProps {
 
 export function LaunchGroupModal({
   open,
-  activeScope = 'PERSONAL',
   defaultProjectUid,
-  teamUsers = [],
-  currentUser = null,
   projects,
   templates,
   bots,
@@ -30,34 +24,35 @@ export function LaunchGroupModal({
   onLaunched,
 }: LaunchGroupModalProps) {
   const [projectUid, setProjectUid] = useState(defaultProjectUid || projects[0]?.uid || '');
+  const [runMode, setRunMode] = useState<'PIPELINE' | 'AUTONOMOUS'>('PIPELINE');
   const [templateUid, setTemplateUid] = useState(templates[0]?.uid || '');
+  const [refereeBotUid, setRefereeBotUid] = useState('');
+  const [memberBotUids, setMemberBotUids] = useState<string[]>([]);
+  const [maxTurns, setMaxTurns] = useState<number>(8);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState<'HIGH' | 'MEDIUM' | 'LOW'>('MEDIUM');
-  const [assigneeUid, setAssigneeUid] = useState(currentUser?.uid || '');
-  const [reviewerUid, setReviewerUid] = useState('');
   const [submitting, setSubmitting] = useState<'run' | 'draft' | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  const activeTeamUsers = useMemo(
-    () => teamUsers.filter((u) => u.active !== false),
-    [teamUsers],
-  );
-  const isTeam = activeScope === 'TEAM';
+  const enabledBots = useMemo(() => bots.filter((b) => b.enabled !== false), [bots]);
 
   useEffect(() => {
     if (!open) return;
     setErr(null);
     setProjectUid(defaultProjectUid || projects[0]?.uid || '');
     setTemplateUid((prev) => (prev && templates.some((t) => t.uid === prev) ? prev : templates[0]?.uid || ''));
-    if (isTeam) {
-      setAssigneeUid((prev) => {
-        if (prev && activeTeamUsers.some((u) => u.uid === prev)) return prev;
-        return currentUser?.uid || activeTeamUsers[0]?.uid || '';
+    if (enabledBots.length > 0) {
+      setRefereeBotUid((prev) => (prev && enabledBots.some((b) => b.uid === prev) ? prev : enabledBots[0].uid));
+      setMemberBotUids((prev) => {
+        const valid = prev.filter((id) => enabledBots.some((b) => b.uid === id));
+        if (valid.length > 0) return valid;
+        const localCli = enabledBots.filter((b) => b.executorKind === 'local_cli');
+        if (localCli.length >= 2) return localCli.slice(0, 3).map((b) => b.uid);
+        return enabledBots.slice(0, Math.min(3, enabledBots.length)).map((b) => b.uid);
       });
-      setReviewerUid('');
     }
-  }, [open, defaultProjectUid, projects, templates, isTeam, currentUser, activeTeamUsers]);
+  }, [open, defaultProjectUid, projects, templates, enabledBots]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.uid === projectUid) || null,
@@ -90,9 +85,15 @@ export function LaunchGroupModal({
       setErr('请填写需求标题或需求描述');
       return;
     }
-    if (isTeam && activeTeamUsers.length > 0 && !assigneeUid) {
-      setErr('团队空间需求必须指定一位负责人');
-      return;
+    if (autoStart && runMode === 'AUTONOMOUS') {
+      if (!refereeBotUid) {
+        setErr('请选择 1 位裁判 Bot 负责调度与裁决');
+        return;
+      }
+      if (memberBotUids.length === 0) {
+        setErr('请至少选择 1 位参与干活的群成员 Bot');
+        return;
+      }
     }
     if (submitting) return;
     setSubmitting(autoStart ? 'run' : 'draft');
@@ -103,15 +104,17 @@ export function LaunchGroupModal({
         {
           method: 'POST',
           body: JSON.stringify({
-            scope: activeScope,
+            scope: 'PERSONAL',
             projectUid,
             title: title.trim(),
             description: description.trim(),
             priority,
-            assigneeUid: isTeam ? assigneeUid : undefined,
-            reviewerUid: isTeam && reviewerUid ? reviewerUid : undefined,
             repoPath: primaryRepoPath,
-            templateUid: selectedTemplate?.uid || '',
+            runMode,
+            templateUid: runMode === 'PIPELINE' ? selectedTemplate?.uid || '' : '',
+            refereeBotUid: runMode === 'AUTONOMOUS' ? refereeBotUid : undefined,
+            memberBotUids: runMode === 'AUTONOMOUS' ? memberBotUids : undefined,
+            maxTurns: runMode === 'AUTONOMOUS' ? maxTurns : undefined,
             autoStart,
             dryRun: false,
           }),
@@ -175,53 +178,6 @@ export function LaunchGroupModal({
             </label>
           </div>
 
-          {isTeam && (
-            <div className="field-row">
-              <label className="field">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <UserCheck size={12} /> 需求负责人 <em style={{ color: 'var(--red)', fontStyle: 'normal' }}>*</em>
-                </span>
-                <select
-                  className="select"
-                  value={assigneeUid}
-                  onChange={(e) => setAssigneeUid(e.target.value)}
-                  required={activeTeamUsers.length > 0}
-                >
-                  {activeTeamUsers.length === 0 ? (
-                    <option value={currentUser?.uid || ''}>
-                      {currentUser ? `${currentUser.displayName || currentUser.username} (我)` : '当前用户'}
-                    </option>
-                  ) : (
-                    activeTeamUsers.map((u) => (
-                      <option key={u.uid} value={u.uid}>
-                        {u.displayName || u.username} (@{u.username})
-                        {currentUser?.uid === u.uid ? ' · 我' : ''}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </label>
-
-              <label className="field">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Users size={12} /> 卡点审批人（可选）
-                </span>
-                <select
-                  className="select"
-                  value={reviewerUid}
-                  onChange={(e) => setReviewerUid(e.target.value)}
-                >
-                  <option value="">不单独指定（负责人/维护者可审）</option>
-                  {activeTeamUsers.map((u) => (
-                    <option key={u.uid} value={u.uid}>
-                      {u.displayName || u.username} (@{u.username})
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          )}
-
           {primaryRepoPath && (
             <div className="launch-repo-badge">
               <FolderGit2 size={12} />
@@ -259,56 +215,141 @@ export function LaunchGroupModal({
             />
           </label>
 
-          {/* Clean Template Picker + Read-only Flow Preview (no redundant bot dropdowns!) */}
+          {/* Dual Mode Switcher: Fixed Pipeline Template vs Referee-Driven Autonomous Group */}
           <div className="launch-template-card">
-            <label className="field">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <Workflow size={12} /> 流程模版（按模版内置的节点与 Bot 依次执行）
-              </span>
-              <select
-                className="select"
-                value={templateUid}
-                onChange={(e) => setTemplateUid(e.target.value)}
-              >
-                {templates.map((t) => (
-                  <option key={t.uid} value={t.uid}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>协作方式</span>
+              <div className="usage-window-tabs">
+                <button
+                  type="button"
+                  className={`usage-window-tab ${runMode === 'PIPELINE' ? 'active' : ''}`}
+                  onClick={() => setRunMode('PIPELINE')}
+                >
+                  <Workflow size={11} /> 流程模版
+                </button>
+                <button
+                  type="button"
+                  className={`usage-window-tab ${runMode === 'AUTONOMOUS' ? 'active' : ''}`}
+                  onClick={() => setRunMode('AUTONOMOUS')}
+                >
+                  <Scale size={11} /> 裁判自治群
+                </button>
+              </div>
+            </div>
 
-            {templateNodes.length > 0 && (
-              <div className="launch-flow-preview">
-                {templateNodes.map((node, idx) => {
-                  const boundBot = node.type === 'ai' ? resolveBotForNode(node, bots) : null;
-                  return (
-                    <React.Fragment key={node.key}>
-                      <div className={`launch-flow-step is-${node.type}`}>
-                        <span className="launch-step-num">{idx + 1}</span>
-                        <div style={{ minWidth: 0 }}>
-                          <div className="launch-step-name">{node.name}</div>
-                          <div className="launch-step-sub">
-                            {node.type === 'ai' ? (
-                              <>
-                                <Bot size={10} /> {boundBot?.name || node.role || 'AI'}
-                              </>
-                            ) : node.type === 'human_gate' ? (
-                              <>
-                                <ShieldCheck size={10} /> 人工确认
-                              </>
-                            ) : node.type === 'parallel' ? (
-                              <span>并行 {node.branches?.length || 0} 分支</span>
-                            ) : (
-                              <span>自动门禁</span>
-                            )}
+            {runMode === 'PIPELINE' ? (
+              <>
+                <label className="field">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <Workflow size={12} /> 流程模版（按模版内置节点与 Bot 依次执行）
+                  </span>
+                  <select
+                    className="select"
+                    value={templateUid}
+                    onChange={(e) => setTemplateUid(e.target.value)}
+                  >
+                    {templates.map((t) => (
+                      <option key={t.uid} value={t.uid}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {templateNodes.length > 0 && (
+                  <div className="launch-flow-preview">
+                    {templateNodes.map((node, idx) => {
+                      const boundBot = node.type === 'ai' ? resolveBotForNode(node, bots) : null;
+                      return (
+                        <React.Fragment key={node.key}>
+                          <div className={`launch-flow-step is-${node.type}`}>
+                            <span className="launch-step-num">{idx + 1}</span>
+                            <div style={{ minWidth: 0 }}>
+                              <div className="launch-step-name">{node.name}</div>
+                              <div className="launch-step-sub">
+                                {node.type === 'ai' ? (
+                                  <>
+                                    <Bot size={10} /> {boundBot?.name || node.role || 'AI'}
+                                  </>
+                                ) : node.type === 'human_gate' ? (
+                                  <>
+                                    <ShieldCheck size={10} /> 人工确认
+                                  </>
+                                ) : node.type === 'parallel' ? (
+                                  <span>并行 {node.branches?.length || 0} 分支</span>
+                                ) : (
+                                  <span>自动门禁</span>
+                                )}
+                              </div>
+                            </div>
                           </div>
-                        </div>
-                      </div>
-                      {idx < templateNodes.length - 1 && <ArrowRight size={12} className="muted" style={{ flexShrink: 0 }} />}
-                    </React.Fragment>
-                  );
-                })}
+                          {idx < templateNodes.length - 1 && <ArrowRight size={12} className="muted" style={{ flexShrink: 0 }} />}
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                  无需预设步骤：由<strong>裁判 Bot</strong> 根据代码改动与审查结果动态派单、打回返工，完成后进入人工确认卡点。
+                </div>
+                <div className="field-row">
+                  <label className="field" style={{ flex: 1.4 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <Scale size={11} /> 裁判 Bot（只裁决派单，不直接改代码）
+                    </span>
+                    <select
+                      className="select"
+                      value={refereeBotUid}
+                      onChange={(e) => setRefereeBotUid(e.target.value)}
+                    >
+                      {enabledBots.map((b) => (
+                        <option key={b.uid} value={b.uid}>
+                          {b.name} ({b.provider || b.executorKind})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field" style={{ flex: 0.65 }}>
+                    <span>最大轮次</span>
+                    <select
+                      className="select mono"
+                      value={maxTurns}
+                      onChange={(e) => setMaxTurns(Number(e.target.value))}
+                    >
+                      {[4, 6, 8, 12, 16, 20].map((n) => (
+                        <option key={n} value={n}>{n} 轮</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="field">
+                  <span>群成员 Bot（已选 {memberBotUids.length} 位，裁判将按特长自动分派）</span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {enabledBots.map((b) => {
+                      const on = memberBotUids.includes(b.uid);
+                      return (
+                        <button
+                          key={b.uid}
+                          type="button"
+                          className={`equip-chip ${on ? 'active' : ''}`}
+                          onClick={() =>
+                            setMemberBotUids((prev) =>
+                              prev.includes(b.uid) ? prev.filter((x) => x !== b.uid) : [...prev, b.uid],
+                            )
+                          }
+                        >
+                          {on ? <Check size={11} /> : <Bot size={11} />}
+                          <span>{b.name}</span>
+                          <span className="muted mono" style={{ fontSize: 10 }}>{b.provider}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -326,8 +367,12 @@ export function LaunchGroupModal({
               {submitting === 'draft' ? '创建中...' : '仅建群暂不运行'}
             </button>
             <button type="submit" className="btn btn-ink" disabled={submitting !== null}>
-              <Play size={12} />
-              {submitting === 'run' ? '正在启动...' : '创建并启动流程'}
+              {runMode === 'AUTONOMOUS' ? <Scale size={12} /> : <Play size={12} />}
+              {submitting === 'run'
+                ? '正在启动...'
+                : runMode === 'AUTONOMOUS'
+                  ? '创建并开启裁判自治'
+                  : '创建并启动流程'}
             </button>
           </div>
         </form>

@@ -24,7 +24,8 @@ func (s *Server) handleWebhookIntake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if secret := strings.TrimSpace(s.cfg.WebhookSecret); secret != "" {
+	secret := strings.TrimSpace(s.cfg.WebhookSecret)
+	if secret != "" {
 		if !verifyWebhookSignature(provider, r, rawBody, secret) {
 			writeErr(w, http.StatusUnauthorized, "invalid webhook signature")
 			return
@@ -195,8 +196,7 @@ func (s *Server) handleWebhookIntake(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		// Webhooks default to the shared Team Workspace!
-		if err := s.db.Where("scope = ?", domain.ScopeTeam).First(&space).Error; err != nil {
+		if err := s.db.Where("scope = ?", domain.ScopePersonal).First(&space).Error; err != nil {
 			_ = s.db.Order("id ASC").First(&space).Error
 		}
 	}
@@ -207,7 +207,7 @@ func (s *Server) handleWebhookIntake(w http.ResponseWriter, r *http.Request) {
 		UID:           "req_" + uuid.NewString()[:8],
 		Code:          fmt.Sprintf("FD-%d", 101+total),
 		SpaceUID:      space.UID,
-		Scope:         space.Scope,
+		Scope:         domain.ScopePersonal,
 		Title:         title,
 		Description:   desc,
 		Status:        "BACKLOG",
@@ -216,7 +216,7 @@ func (s *Server) handleWebhookIntake(w http.ResponseWriter, r *http.Request) {
 		SourceRef:     sourceRef,
 		Assignee:      assignee,
 		RepoPath:      repoPath,
-		ExecutionMode: "HYBRID",
+		ExecutionMode: "LOCAL",
 	}
 	if err := s.db.Create(&req).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

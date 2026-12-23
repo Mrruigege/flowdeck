@@ -6,16 +6,14 @@ type Scope string
 
 const (
 	ScopePersonal Scope = "PERSONAL"
-	ScopeTeam     Scope = "TEAM"
 )
 
 type ExecutorKind string
 
 const (
-	ExecutorBuiltinAPI   ExecutorKind = "builtin_api"
-	ExecutorLocalCLI     ExecutorKind = "local_cli"
-	ExecutorLocalOllama  ExecutorKind = "local_ollama"
-	ExecutorRemoteRunner ExecutorKind = "remote_runner"
+	ExecutorBuiltinAPI  ExecutorKind = "builtin_api"
+	ExecutorLocalCLI    ExecutorKind = "local_cli"
+	ExecutorLocalOllama ExecutorKind = "local_ollama"
 )
 
 // WorkspaceSession is the first-class local Orca-style Worktree coding session.
@@ -33,11 +31,10 @@ type WorkspaceSession struct {
 	Mode               string     `gorm:"size:24;default:FREE;not null" json:"mode"` // FREE | TEAM_TASK | PIPELINE
 	Status             string     `gorm:"size:24;default:ACTIVE;not null" json:"status"` // ACTIVE | RUNNING | WAITING_REVIEW | PUBLISHED | ARCHIVED
 	AgentCommand       string     `gorm:"size:64;default:shell;not null" json:"agentCommand"` // shell | claude | codex | gemini
-	ProjectUID         string     `gorm:"size:64;index" json:"projectUid,omitempty"`
-	RequirementUID     string     `gorm:"size:64;index" json:"requirementUid,omitempty"`
-	RequirementCode    string     `gorm:"size:32" json:"requirementCode,omitempty"`
-	TeamRequirementUID string     `gorm:"size:64;index" json:"teamRequirementUid,omitempty"`
-	WorkflowRunUID     string     `gorm:"size:64;index" json:"workflowRunUid,omitempty"`
+	ProjectUID      string     `gorm:"size:64;index" json:"projectUid,omitempty"`
+	RequirementUID  string     `gorm:"size:64;index" json:"requirementUid,omitempty"`
+	RequirementCode string     `gorm:"size:32" json:"requirementCode,omitempty"`
+	WorkflowRunUID  string     `gorm:"size:64;index" json:"workflowRunUid,omitempty"`
 	LastActiveAt       *time.Time `json:"lastActiveAt,omitempty"`
 	CreatedAt          time.Time  `json:"createdAt"`
 	UpdatedAt          time.Time  `json:"updatedAt"`
@@ -80,18 +77,11 @@ type Requirement struct {
 	Description   string    `gorm:"type:text" json:"description"`
 	Status        string    `gorm:"size:32;default:BACKLOG;not null" json:"status"` // BACKLOG | RUNNING | WAITING_REVIEW | DONE | FAILED
 	Priority      string    `gorm:"size:16;default:MEDIUM;not null" json:"priority"`
-	SourceType    string    `gorm:"size:32;default:MANUAL;not null" json:"sourceType"` // MANUAL | CLI | GITHUB_ISSUE | JIRA | WEBHOOK | PROMOTED
+	SourceType    string    `gorm:"size:32;default:MANUAL;not null" json:"sourceType"` // MANUAL | CLI | GITHUB_ISSUE | JIRA | WEBHOOK
 	SourceRef     string    `gorm:"size:255" json:"sourceRef,omitempty"`
-	AssigneeUID   string    `gorm:"size:64;index" json:"assigneeUid,omitempty"`
 	Assignee      string    `gorm:"size:128" json:"assignee,omitempty"`
-	CreatorUID    string    `gorm:"size:64;index" json:"creatorUid,omitempty"`
-	CreatorName   string    `gorm:"size:128" json:"creatorName,omitempty"`
-	ReviewerUID   string    `gorm:"size:64;index" json:"reviewerUid,omitempty"`
-	ReviewerName  string    `gorm:"size:128" json:"reviewerName,omitempty"`
 	RepoPath      string    `gorm:"size:512" json:"repoPath,omitempty"`
-	ExecutionMode string    `gorm:"size:32;default:HYBRID;not null" json:"executionMode"` // LOCAL | REMOTE | HYBRID
-	OriginUID     string    `gorm:"size:64;index" json:"originUid,omitempty"`            // Set when promoted from Personal -> Team
-	PromotedToUID string    `gorm:"size:64" json:"promotedToUid,omitempty"`              // Set on Personal item after promotion
+	ExecutionMode string    `gorm:"size:32;default:LOCAL;not null" json:"executionMode"`
 	CreatedAt     time.Time `json:"createdAt"`
 	UpdatedAt     time.Time `json:"updatedAt"`
 }
@@ -112,7 +102,6 @@ type BotAgent struct {
 	BaseURL      string       `gorm:"size:255" json:"baseUrl,omitempty"`
 	APIKeyEnv    string       `gorm:"size:64" json:"apiKeyEnv,omitempty"`
 	SystemPrompt     string       `gorm:"type:text" json:"systemPrompt"`
-	RunnerTag        string       `gorm:"size:64" json:"runnerTag,omitempty"`
 	SkillUIDsCSV     string       `gorm:"size:512" json:"skillUidsCsv,omitempty"`
 	MCPServerUIDsCSV string       `gorm:"size:512" json:"mcpServerUidsCsv,omitempty"`
 	MCPToolUIDsCSV   string       `gorm:"size:512" json:"mcpToolUidsCsv,omitempty"`
@@ -151,6 +140,12 @@ type WorkflowRun struct {
 	BaseCommit           string     `gorm:"size:64" json:"baseCommit,omitempty"`
 	MergedCommit         string     `gorm:"size:64" json:"mergedCommit,omitempty"`
 	NodeBotOverridesJSON string     `gorm:"type:text" json:"nodeBotOverridesJson,omitempty"`
+	RunMode              string     `gorm:"size:24;default:PIPELINE;not null" json:"runMode"` // PIPELINE | AUTONOMOUS
+	RefereeBotUID        string     `gorm:"size:64" json:"refereeBotUid,omitempty"`
+	MemberBotUIDsJSON    string     `gorm:"type:text" json:"memberBotUidsJson,omitempty"`
+	MaxTurns             int        `gorm:"default:0;not null" json:"maxTurns"`
+	CurrentTurn          int        `gorm:"default:0;not null" json:"currentTurn"`
+	AutonomousGoal       string     `gorm:"type:text" json:"autonomousGoal,omitempty"`
 	DryRun               bool       `gorm:"default:false;not null" json:"dryRun"`
 	ErrorMsg       string     `gorm:"type:text" json:"errorMsg,omitempty"`
 	StartedAt      time.Time  `json:"startedAt"`
@@ -250,15 +245,12 @@ type MemoryItem struct {
 	SpaceUID      string    `gorm:"size:64;not null;index" json:"spaceUid"`
 	ProjectUID    string    `gorm:"size:64;index" json:"projectUid,omitempty"`
 	Scope         Scope     `gorm:"size:16;not null;index" json:"scope"`
-	Layer         string    `gorm:"size:24;default:PERSONAL;not null;index" json:"layer"` // TEAM_GLOBAL | TEAM_PROJECT | PERSONAL
-	Category      string    `gorm:"size:32;default:GUIDELINE;not null" json:"category"`
-	Title         string    `gorm:"size:160;not null" json:"title"`
-	Content       string    `gorm:"type:text;not null" json:"content"`
-	Pinned        bool      `gorm:"default:true;not null" json:"pinned"`
-	OriginUID     string    `gorm:"size:64;index" json:"originUid,omitempty"`
-	PromotedToUID string    `gorm:"size:64" json:"promotedToUid,omitempty"`
-	TeamSynced    bool      `gorm:"default:false;not null" json:"teamSynced"`
-	CreatedAt     time.Time `json:"createdAt"`
+	Layer     string    `gorm:"size:24;default:PERSONAL;not null;index" json:"layer"`
+	Category  string    `gorm:"size:32;default:GUIDELINE;not null" json:"category"`
+	Title     string    `gorm:"size:160;not null" json:"title"`
+	Content   string    `gorm:"type:text;not null" json:"content"`
+	Pinned    bool      `gorm:"default:true;not null" json:"pinned"`
+	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
@@ -313,7 +305,7 @@ type MCPTool struct {
 	ID              uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
 	UID             string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
 	SpaceUID        string    `gorm:"size:64;not null;index" json:"spaceUid"`
-	Scope           Scope     `gorm:"size:16;default:TEAM;not null;index" json:"scope"`
+	Scope           Scope     `gorm:"size:16;default:PERSONAL;not null;index" json:"scope"`
 	GroupName       string    `gorm:"size:64;index" json:"groupName,omitempty"`
 	Name            string    `gorm:"size:96;uniqueIndex;not null" json:"name"`
 	Description     string    `gorm:"size:512;not null" json:"description"`
@@ -322,7 +314,6 @@ type MCPTool struct {
 	HeadersJSON     string    `gorm:"type:text" json:"headersJson,omitempty"`
 	InputSchemaJSON string    `gorm:"type:text;not null" json:"inputSchemaJson"`
 	BodyTemplate    string    `gorm:"type:text" json:"bodyTemplate,omitempty"`
-	TeamSynced      bool      `gorm:"default:false;not null" json:"teamSynced"`
 	Enabled         bool      `gorm:"default:true;not null" json:"enabled"`
 	CreatedAt       time.Time `json:"createdAt"`
 	UpdatedAt       time.Time `json:"updatedAt"`
@@ -350,7 +341,7 @@ type Project struct {
 	UID           string              `gorm:"size:64;uniqueIndex;not null" json:"uid"`
 	Code          string              `gorm:"size:64;uniqueIndex;not null" json:"code"`
 	SpaceUID      string              `gorm:"size:64;not null;index" json:"spaceUid"`
-	Scope         Scope               `gorm:"size:16;default:TEAM;not null;index" json:"scope"`
+	Scope         Scope               `gorm:"size:16;default:PERSONAL;not null;index" json:"scope"`
 	Name          string              `gorm:"size:128;not null" json:"name"`
 	Description   string              `gorm:"size:512" json:"description"`
 	RepoPath      string              `gorm:"size:512" json:"repoPath"`
@@ -358,8 +349,6 @@ type Project struct {
 	BaseBranch    string              `gorm:"size:128;default:main;not null" json:"baseBranch"`
 	BranchPrefix  string              `gorm:"size:64;default:flowdeck/;not null" json:"branchPrefix"`
 	MergeStrategy string              `gorm:"size:32;default:CREATE_MR;not null" json:"mergeStrategy"`
-	OwnerUID      string              `gorm:"size:64;index" json:"ownerUid,omitempty"`
-	OwnerName     string              `gorm:"size:128" json:"ownerName,omitempty"`
 	ProjectRules  string              `gorm:"type:text" json:"projectRules,omitempty"`
 	Repositories  []ProjectRepository `gorm:"-" json:"repositories,omitempty"`
 	CreatedAt     time.Time           `json:"createdAt"`
@@ -387,14 +376,13 @@ type SkillDefinition struct {
 	UID         string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
 	Code        string    `gorm:"size:64;uniqueIndex;not null" json:"code"`
 	SpaceUID    string    `gorm:"size:64;not null;index" json:"spaceUid"`
-	Scope       Scope     `gorm:"size:16;default:TEAM;not null;index" json:"scope"`
+	Scope       Scope     `gorm:"size:16;default:PERSONAL;not null;index" json:"scope"`
 	Name        string    `gorm:"size:128;not null" json:"name"`
 	Description string    `gorm:"size:512" json:"description"`
 	ContentMd   string    `gorm:"type:longtext;not null" json:"contentMd"`
 	SourceType  string    `gorm:"size:32;default:INLINE;not null" json:"sourceType"`
 	SourcePath  string    `gorm:"size:512" json:"sourcePath,omitempty"`
 	Builtin     bool      `gorm:"default:false;not null" json:"builtin"`
-	TeamSynced  bool      `gorm:"default:false;not null" json:"teamSynced"`
 	Enabled     bool      `gorm:"default:true;not null" json:"enabled"`
 	CreatedAt   time.Time `json:"createdAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
@@ -424,7 +412,6 @@ type ChatSession struct {
 	UID           string     `gorm:"size:64;uniqueIndex;not null" json:"uid"`
 	SpaceUID      string     `gorm:"size:64;not null;index" json:"spaceUid"`
 	Scope         Scope      `gorm:"size:16;default:PERSONAL;not null;index" json:"scope"`
-	UserUID       string     `gorm:"size:64;index" json:"userUid,omitempty"`
 	BotUID        string     `gorm:"size:64;not null;index" json:"botUid"`
 	BotName       string     `gorm:"size:128" json:"botName"`
 	ProjectUID            string     `gorm:"size:64;index" json:"projectUid,omitempty"`
@@ -518,54 +505,4 @@ type InboxItem struct {
 	Status    string    `gorm:"size:16;default:UNREAD;not null;index" json:"status"` // UNREAD | READ | ARCHIVED
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
-}
-
-type Role string
-
-const (
-	RoleAdmin      Role = "ADMIN"
-	RoleMaintainer Role = "MAINTAINER"
-	RoleMember     Role = "MEMBER"
-	RoleViewer     Role = "VIEWER"
-)
-
-// User represents a team member or local owner for RBAC in --mode=server.
-type User struct {
-	ID           uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
-	UID          string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
-	Username     string    `gorm:"size:64;uniqueIndex;not null" json:"username"`
-	DisplayName  string    `gorm:"size:128;not null" json:"displayName"`
-	Email        string    `gorm:"size:160" json:"email,omitempty"`
-	PasswordHash string    `gorm:"size:256;not null" json:"-"`
-	Role         Role      `gorm:"size:24;default:MEMBER;not null" json:"role"`
-	Active       bool      `gorm:"default:true;not null" json:"active"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
-}
-
-// AuthToken stores hashed bearer tokens for Web login, CLI, and Runner registration.
-type AuthToken struct {
-	ID        uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
-	UID       string     `gorm:"size:64;uniqueIndex;not null" json:"uid"`
-	UserUID   string     `gorm:"size:64;not null;index" json:"userUid"`
-	TokenHash string     `gorm:"size:128;uniqueIndex;not null" json:"-"`
-	Label     string     `gorm:"size:128" json:"label"`
-	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
-	CreatedAt time.Time  `json:"createdAt"`
-}
-
-// RunnerNode represents an online/offline execution node (personal Local Runner or shared Linux Runner).
-type RunnerNode struct {
-	ID               uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
-	UID              string    `gorm:"size:64;uniqueIndex;not null" json:"uid"`
-	Name             string    `gorm:"size:128;not null" json:"name"`
-	OwnerUserUID     string    `gorm:"size:64;index" json:"ownerUserUid,omitempty"`
-	OwnerUsername    string    `gorm:"size:64;index" json:"ownerUsername,omitempty"`
-	Scope            Scope     `gorm:"size:16;default:PERSONAL;not null;index" json:"scope"`
-	TagsCSV          string    `gorm:"size:256" json:"tagsCsv"`
-	CapabilitiesJSON string    `gorm:"type:text" json:"capabilitiesJson,omitempty"`
-	Status           string    `gorm:"size:24;default:OFFLINE;not null;index" json:"status"` // ONLINE | BUSY | OFFLINE
-	LastHeartbeatAt  time.Time `json:"lastHeartbeatAt"`
-	CreatedAt        time.Time `json:"createdAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
 }

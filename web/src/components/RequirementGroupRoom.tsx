@@ -15,21 +15,21 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  Scale,
   ShieldAlert,
   ShieldCheck,
   Terminal,
-  UserCheck,
   Workflow,
   X,
 } from 'lucide-react';
-import { fetchAPI, fetchLocalAPI, mentionStreamURL, runStreamURL } from '../api';
+import { fetchAPI, mentionStreamURL, runStreamURL } from '../api';
 import type {
   Artifact,
   AttachmentRef,
-  AuthUser,
   BotAgent,
   GitCommitDraft,
   GitCommitPushResult,
@@ -86,9 +86,6 @@ interface LiveCardState {
 
 interface RequirementGroupRoomProps {
   theme: 'dark' | 'light';
-  coreMode: string;
-  teamUsers?: AuthUser[];
-  currentUser?: AuthUser | null;
   requirement: Requirement;
   project: Project | null;
   runs: WorkflowRun[];
@@ -129,6 +126,8 @@ function statusMeta(status?: string): { label: string; cls: string } {
     case 'WAITING_APPROVAL':
     case 'WAITING_REVIEW':
       return { label: '待确认', cls: 'is-amber' };
+    case 'PAUSED':
+      return { label: '已暂停', cls: 'is-amber' };
     case 'FAILED':
       return { label: '执行失败', cls: 'is-red' };
     case 'REJECTED':
@@ -140,9 +139,6 @@ function statusMeta(status?: string): { label: string; cls: string } {
 
 export function RequirementGroupRoom({
   theme,
-  coreMode,
-  teamUsers = [],
-  currentUser = null,
   requirement,
   project,
   runs,
@@ -150,12 +146,6 @@ export function RequirementGroupRoom({
   bots,
   onRefreshGlobal,
 }: RequirementGroupRoomProps) {
-  const isTeam = coreMode === 'server';
-  const [updatingOwner, setUpdatingOwner] = useState(false);
-  const activeTeamUsers = useMemo(
-    () => teamUsers.filter((u) => u.active !== false),
-    [teamUsers],
-  );
   const [messages, setMessages] = useState<RequirementMessage[]>([]);
   const [runDetail, setRunDetail] = useState<RunDetail | null>(null);
   // Default CLOSED so the chat room is spacious and clean on open!
@@ -179,6 +169,17 @@ export function RequirementGroupRoom({
   const [showRunBar, setShowRunBar] = useState(false);
   const [startTemplateUid, setStartTemplateUid] = useState(templates[0]?.uid || '');
   const [startingRun, setStartingRun] = useState(false);
+
+  // Autonomous Referee Swarm panel (supports mid-chat upgrade + pause/resume)
+  const [showAutoPanel, setShowAutoPanel] = useState(false);
+  const [autoRefereeUid, setAutoRefereeUid] = useState('');
+  const [autoMemberUids, setAutoMemberUids] = useState<string[]>([]);
+  const [autoMaxTurns, setAutoMaxTurns] = useState<number>(8);
+  const [autoGoal, setAutoGoal] = useState('');
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [resumeNote, setResumeNote] = useState('');
+
+  const enabledBots = useMemo(() => bots.filter((b) => b.enabled !== false), [bots]);
 
   // Local worktree terminal session & Git Commit/PR Draft
   const [localSession, setLocalSession] = useState<WorkspaceSession | null>(null);
@@ -273,24 +274,19 @@ export function RequirementGroupRoom({
   loadRoomDataRef.current = loadRoomData;
 
   const loadLocalSession = useCallback(async () => {
-    if (coreMode === 'server') {
-      setLocalSession(null);
-      return;
-    }
     try {
-      const sessions = await fetchLocalAPI<WorkspaceSession[]>('/api/v1/sessions');
+      const sessions = await fetchAPI<WorkspaceSession[]>('/api/v1/sessions');
       const matched =
         sessions.find(
           (s) =>
             s.requirementUid === requirement.uid ||
-            s.teamRequirementUid === requirement.uid ||
             (activeRun?.uid && s.workflowRunUid === activeRun.uid),
         ) || null;
       setLocalSession(matched);
     } catch {
       setLocalSession(null);
     }
-  }, [coreMode, requirement.uid, activeRun?.uid]);
+  }, [requirement.uid, activeRun?.uid]);
 
   // Attach to a background @Bot EventSource stream (used both immediately on send AND when returning from another tab!)
   const attachMentionStream = useCallback(
@@ -811,7 +807,7 @@ export function RequirementGroupRoom({
       }
     }
     for (const b of bots) {
-      if (b.executorKind !== 'remote_runner' && !seen.has(b.uid)) {
+      if (!seen.has(b.uid)) {
         seen.add(b.uid);
         ordered.push(b);
       }
@@ -1193,17 +1189,130 @@ export function RequirementGroupRoom({
     }
   };
 
+  const openAutoPanel = () => {
+    setShowRunBar(false);
+    if (enabledBots.length > 0) {
+      setAutoRefereeUid((prev) =>
+        prev && enabledBots.some((b) => b.uid === prev)
+          ? prev
+          : liveRun?.refereeBotUid && enabledBots.some((b) => b.uid === liveRun.refereeBotUid)
+            ? liveRun.refereeBotUid
+            : enabledBots[0].uid,
+      );
+      setAutoMemberUids((prev) => {
+        const valid = prev.filter((id) => enabledBots.some((b) => b.uid === id));
+        if (valid.length > 0) return valid;
+        if (liveRun?.memberBotUidsJson) {
+          try {
+            const parsed = JSON.parse(liveRun.memberBotUidsJson) as string[];
+            const saved = parsed.filter((id) => enabledBots.some((b) => b.uid === id));
+            if (saved.length > 0) return saved;
+          } catch {
+            // ignore
+          }
+        }
+        const localCli = enabledBots.filter((b) => b.executorKind === 'local_cli');
+        if (localCli.length >= 2) return localCli.slice(0, 3).map((b) => b.uid);
+        return enabledBots.slice(0, Math.min(3, enabledBots.length)).map((b) => b.uid);
+      });
+    }
+    setShowAutoPanel((v) => !v);
+  };
+
+  const handleStartAutonomous = async () => {
+    if (autoBusy) return;
+    if (!autoRefereeUid) {
+      setErr('请选择 1 位裁判 Bot');
+      return;
+    }
+    if (autoMemberUids.length === 0) {
+      setErr('请至少选择 1 位群成员 Bot');
+      return;
+    }
+    setAutoBusy(true);
+    setErr(null);
+    try {
+      await fetchAPI(`/api/v1/requirements/${requirement.uid}/autonomous/start`, {
+        method: 'POST',
+        body: JSON.stringify({
+          refereeBotUid: autoRefereeUid,
+          memberBotUids: autoMemberUids,
+          maxTurns: autoMaxTurns,
+          goal: autoGoal.trim(),
+          repoPath: requirement.repoPath || project?.repoPath || '',
+          dryRun: false,
+        }),
+      });
+      setShowAutoPanel(false);
+      setAutoGoal('');
+      flash('已开启裁判自治模式，裁判正在评估并分派首轮任务');
+      onRefreshGlobal();
+      window.setTimeout(() => loadRoomData(), 400);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '开启裁判自治失败');
+    } finally {
+      setAutoBusy(false);
+    }
+  };
+
+  const handlePauseAutonomous = async () => {
+    if (!liveRun || autoBusy) return;
+    setAutoBusy(true);
+    setErr(null);
+    try {
+      await fetchAPI(`/api/v1/runs/${liveRun.uid}/autonomous/pause`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: '⏸ 你已手动暂停裁判自治，可在群里补充指示后随时继续。' }),
+      });
+      setLiveStageCards({});
+      flash('已暂停裁判自治');
+      await loadRoomData();
+      onRefreshGlobal();
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '暂停自治失败');
+    } finally {
+      setAutoBusy(false);
+    }
+  };
+
+  const handleResumeAutonomous = async (extraTurns = 5, note?: string) => {
+    if (!liveRun || autoBusy) return;
+    setAutoBusy(true);
+    setErr(null);
+    try {
+      await fetchAPI(`/api/v1/runs/${liveRun.uid}/autonomous/resume`, {
+        method: 'POST',
+        body: JSON.stringify({
+          extraTurns,
+          humanNote: (note ?? resumeNote).trim(),
+        }),
+      });
+      setResumeNote('');
+      flash('已恢复裁判自治');
+      onRefreshGlobal();
+      window.setTimeout(() => loadRoomData(), 400);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '继续自治失败');
+    } finally {
+      setAutoBusy(false);
+    }
+  };
+
   const handleCheckoutLocal = async () => {
-    if (checkingOut || coreMode === 'server') return;
+    if (checkingOut) return;
     setCheckingOut(true);
     setErr(null);
     try {
-      const sess = await fetchLocalAPI<WorkspaceSession>('/api/v1/team/checkout', {
+      const sess = await fetchAPI<WorkspaceSession>('/api/v1/sessions', {
         method: 'POST',
         body: JSON.stringify({
-          requirementUid: requirement.uid,
+          title: `[${requirement.code}] ${requirement.title}`,
           repoPath: requirement.repoPath || project?.repoPath || '',
+          projectUid: requirement.projectUid || project?.uid || '',
+          requirementUid: requirement.uid,
+          requirementCode: requirement.code,
           agentCommand: 'shell',
+          mode: 'FREE',
         }),
       });
       setLocalSession(sess);
@@ -1221,7 +1330,7 @@ export function RequirementGroupRoom({
     if (!localSession || !commitDraft.trim() || committing) return;
     setCommitting(true);
     try {
-      const res = await fetchLocalAPI<{ commitSha: string }>(`/api/v1/sessions/${localSession.uid}/commit`, {
+      const res = await fetchAPI<{ commitSha: string }>(`/api/v1/sessions/${localSession.uid}/commit`, {
         method: 'POST',
         body: JSON.stringify({ message: commitDraft.trim() }),
       });
@@ -1231,25 +1340,6 @@ export function RequirementGroupRoom({
       setErr(e2 instanceof Error ? e2.message : '本地 Commit 失败');
     } finally {
       setCommitting(false);
-    }
-  };
-
-  const handleUpdateOwnership = async (patch: { assigneeUid?: string; reviewerUid?: string }) => {
-    if (updatingOwner) return;
-    setUpdatingOwner(true);
-    setErr(null);
-    try {
-      await fetchAPI(`/api/v1/requirements/${requirement.uid}`, {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      });
-      flash(patch.assigneeUid !== undefined ? '已更新需求负责人' : '已更新卡点审批人');
-      await loadRoomData();
-      onRefreshGlobal();
-    } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : '更新成员归属失败');
-    } finally {
-      setUpdatingOwner(false);
     }
   };
 
@@ -1264,45 +1354,12 @@ export function RequirementGroupRoom({
           <div className="group-room-head-left">
             <h2 className="group-room-title" title={requirement.title}>{requirement.title}</h2>
             <span className={`pill ${stMeta.cls}`}>{stMeta.label}</span>
-            {isTeam && (
-              <div className="room-owner-group">
-                <label className={`room-owner-select ${!requirement.assigneeUid && !requirement.assignee ? 'is-missing' : ''}`} title="需求负责人（点击可转派）">
-                  <UserCheck size={11} />
-                  <select
-                    value={requirement.assigneeUid || ''}
-                    disabled={updatingOwner || activeTeamUsers.length === 0}
-                    onChange={(e) => handleUpdateOwnership({ assigneeUid: e.target.value })}
-                  >
-                    {!requirement.assigneeUid && (
-                      <option value="">{requirement.assignee || '未指派负责人'}</option>
-                    )}
-                    {activeTeamUsers.map((u) => (
-                      <option key={u.uid} value={u.uid}>
-                        {u.displayName || u.username}{currentUser?.uid === u.uid ? ' (我)' : ''}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {activeTeamUsers.length > 0 && (
-                  <label className="room-owner-select is-reviewer" title="卡点审批人（可选）">
-                    <ShieldCheck size={11} />
-                    <select
-                      value={requirement.reviewerUid || ''}
-                      disabled={updatingOwner}
-                      onChange={(e) => handleUpdateOwnership({ reviewerUid: e.target.value })}
-                    >
-                      <option value="">审批：默认</option>
-                      {activeTeamUsers.map((u) => (
-                        <option key={u.uid} value={u.uid}>
-                          审批：{u.displayName || u.username}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-              </div>
+            {liveRun?.runMode === 'AUTONOMOUS' && (
+              <span className="pill is-violet mono" title="裁判驱动自治群">
+                <Scale size={11} /> 自治 {liveRun.currentTurn || 0}/{liveRun.maxTurns || 8} 轮
+              </span>
             )}
-            {progressBadge && (
+            {progressBadge && liveRun?.runMode !== 'AUTONOMOUS' && (
               <button
                 type="button"
                 className="progress-summary-chip"
@@ -1337,15 +1394,46 @@ export function RequirementGroupRoom({
                 </button>
               )
             )}
+            {liveRun?.runMode === 'AUTONOMOUS' && liveRun.status === 'RUNNING' ? (
+              <button
+                type="button"
+                className="btn btn-danger btn-xs"
+                disabled={autoBusy}
+                onClick={handlePauseAutonomous}
+                title="立即暂停当前裁判自治循环"
+              >
+                {autoBusy ? <Loader2 size={11} className="spin" /> : <Pause size={11} />}
+                暂停自治
+              </button>
+            ) : liveRun?.runMode === 'AUTONOMOUS' && liveRun.status === 'PAUSED' ? (
+              <button
+                type="button"
+                className="btn btn-ink btn-xs"
+                disabled={autoBusy}
+                onClick={() => handleResumeAutonomous(5)}
+              >
+                {autoBusy ? <Loader2 size={11} className="spin" /> : <Play size={11} />}
+                继续自治
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={`btn btn-xs ${showAutoPanel ? 'btn-ink' : ''}`}
+              onClick={openAutoPanel}
+              title="选择裁判 Bot 与群成员，让机器人在群内自主完成需求并接受人工确认"
+            >
+              <Scale size={11} /> {liveRun?.runMode === 'AUTONOMOUS' ? '自治配置' : '裁判自治'}
+            </button>
             <button
               type="button"
               className="btn btn-xs"
               onClick={() => {
+                setShowAutoPanel(false);
                 setStartTemplateUid(activeRun?.templateUid || templates[0]?.uid || '');
                 setShowRunBar((v) => !v);
               }}
             >
-              <Play size={11} /> {activeRun ? '重跑' : '启动流程'}
+              <Play size={11} /> {activeRun && activeRun.runMode !== 'AUTONOMOUS' ? '重跑' : '启动流程'}
             </button>
 
             <div className="drawer-toggle-group">
@@ -1381,6 +1469,93 @@ export function RequirementGroupRoom({
             </div>
           </div>
         </header>
+
+        {/* Mid-Chat Upgrade / Configure Autonomous Referee Swarm Panel */}
+        {showAutoPanel && (
+          <div className="group-rerun-panel auto-config-panel">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <strong style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Scale size={13} color="var(--violet)" />
+                开启 / 升级为裁判自治群
+              </strong>
+              <button type="button" className="icon-btn" onClick={() => setShowAutoPanel(false)}>
+                <X size={13} />
+              </button>
+            </div>
+            <div className="field-row">
+              <label className="field" style={{ flex: 1.3 }}>
+                <span>裁判 Bot（负责派单、审查把关与裁决）</span>
+                <select
+                  className="select"
+                  style={{ height: 30 }}
+                  value={autoRefereeUid}
+                  onChange={(e) => setAutoRefereeUid(e.target.value)}
+                >
+                  {enabledBots.map((b) => (
+                    <option key={b.uid} value={b.uid}>
+                      {b.name} ({b.provider || b.executorKind})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field" style={{ flex: 0.6 }}>
+                <span>最大自治轮次</span>
+                <select
+                  className="select mono"
+                  style={{ height: 30 }}
+                  value={autoMaxTurns}
+                  onChange={(e) => setAutoMaxTurns(Number(e.target.value))}
+                >
+                  {[4, 6, 8, 12, 16, 20].map((n) => (
+                    <option key={n} value={n}>{n} 轮</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="field">
+              <span>参与干活的群成员 Bot（已选 {autoMemberUids.length} 位）</span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {enabledBots.map((b) => {
+                  const on = autoMemberUids.includes(b.uid);
+                  return (
+                    <button
+                      key={b.uid}
+                      type="button"
+                      className={`equip-chip ${on ? 'active' : ''}`}
+                      onClick={() =>
+                        setAutoMemberUids((prev) =>
+                          prev.includes(b.uid) ? prev.filter((x) => x !== b.uid) : [...prev, b.uid],
+                        )
+                      }
+                    >
+                      {on ? <Check size={11} /> : <Bot size={11} />}
+                      <span>{b.name}</span>
+                      <span className="muted mono" style={{ fontSize: 10 }}>{b.provider}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                className="input"
+                style={{ flex: 1, height: 30 }}
+                placeholder="可选：补充自治目标或验收标准（例如：实现接口后必须让 Codex 审查并跑通单测）"
+                value={autoGoal}
+                onChange={(e) => setAutoGoal(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-ink btn-xs"
+                disabled={autoBusy || !autoRefereeUid || autoMemberUids.length === 0}
+                onClick={handleStartAutonomous}
+              >
+                {autoBusy ? <Loader2 size={12} className="spin" /> : <Scale size={12} />}
+                {autoBusy ? '启动中...' : '启动裁判自治'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Compact Re-run Bar (Template picker only, no bot overrides, no DryRun) */}
         {showRunBar && (
@@ -1480,9 +1655,14 @@ export function RequirementGroupRoom({
               <p className="muted" style={{ maxWidth: 440, margin: 0, textAlign: 'center' }}>
                 {requirement.description || '点击「启动流程」按模版自动执行，或在下方 @ 指定 Bot 直接开始对话。'}
               </p>
-              <button type="button" className="btn btn-ink" onClick={() => setShowRunBar(true)}>
-                <Play size={13} /> 启动流程
-              </button>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                <button type="button" className="btn btn-ink" onClick={openAutoPanel}>
+                  <Scale size={13} /> 开启裁判自治
+                </button>
+                <button type="button" className="btn" onClick={() => setShowRunBar(true)}>
+                  <Play size={13} /> 按流程模版启动
+                </button>
+              </div>
             </div>
           ) : (
             messages.map((m) => {
@@ -1500,19 +1680,105 @@ export function RequirementGroupRoom({
                 );
               }
 
-              // 2. Human-Gate Approval Card (supports both intermediate gates like Design -> Dev and final sign-off!)
+              // 1.5. Referee Autonomous Dispatch Card
+              if (m.msgKind === 'referee_decision') {
+                const allowWrite = meta.allowWrite !== false;
+                return (
+                  <div key={m.uid} className="gmsg-referee-card">
+                    <div className="gmsg-referee-head">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <Scale size={13} color="var(--violet)" />
+                        <strong style={{ fontSize: 12.5 }}>裁判调度 · {m.senderName}</strong>
+                        {meta.turn && (
+                          <span className="pill is-violet mono" style={{ fontSize: 10 }}>
+                            第 {meta.turn}/{meta.maxTurns || '?'} 轮
+                          </span>
+                        )}
+                        {meta.targetBotName && (
+                          <span className="pill is-cyan" style={{ fontSize: 10.5 }}>
+                            指派 @{meta.targetBotName}
+                          </span>
+                        )}
+                        <span className={`pill ${allowWrite ? 'is-green' : ''}`} style={{ fontSize: 10 }}>
+                          {allowWrite ? '可写开发' : '只读审查'}
+                        </span>
+                      </div>
+                      <span className="gmsg-time">{formatTime(m.createdAt)}</span>
+                    </div>
+                    <div className="gmsg-referee-reason">{meta.reason || m.content}</div>
+                    {meta.instruction && (
+                      <div className="gmsg-referee-instr">
+                        <span className="muted" style={{ fontWeight: 600 }}>派单指令：</span>
+                        {meta.instruction}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              // 2. Human-Gate Approval Card & Autonomous Pause/Question Card
               if (m.msgKind === 'gate_card') {
+                const gateType = typeof meta.gateType === 'string' ? meta.gateType : '';
+                if (gateType === 'autonomous_pause' || gateType === 'autonomous_question') {
+                  const isPausedNow = liveRun?.runMode === 'AUTONOMOUS' && liveRun.status === 'PAUSED';
+                  return (
+                    <div key={m.uid} className={`gmsg-gate-card ${isPausedNow ? 'is-active' : 'is-resolved'}`}>
+                      <div className="gmsg-gate-head">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <Scale size={14} color={isPausedNow ? 'var(--amber)' : 'var(--green)'} />
+                          <strong>{gateType === 'autonomous_question' ? '裁判请求人工决策' : '自治轮次上限暂停'}</strong>
+                          <span className={`pill ${isPausedNow ? 'is-amber' : 'is-green'}`}>
+                            {isPausedNow ? '等待你指示' : '已继续'}
+                          </span>
+                        </div>
+                        <span className="gmsg-time">{formatTime(m.createdAt)}</span>
+                      </div>
+                      <div className="gmsg-gate-body">
+                        <div style={{ fontWeight: 500 }}>{meta.headline || m.content}</div>
+                        {meta.detail && <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{meta.detail}</div>}
+                      </div>
+                      {isPausedNow && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
+                          <input
+                            className="input"
+                            placeholder="可选：输入你的指导意见或决策，裁判下一轮会最高优先级执行..."
+                            value={resumeNote}
+                            onChange={(e) => setResumeNote(e.target.value)}
+                          />
+                          <div className="gmsg-gate-actions">
+                            <button
+                              type="button"
+                              className="btn btn-ink btn-xs"
+                              disabled={autoBusy}
+                              onClick={() => handleResumeAutonomous(5)}
+                            >
+                              {autoBusy ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
+                              {resumeNote.trim() ? '发送指导并继续自治 (+5 轮)' : '继续自治 (+5 轮)'}
+                            </button>
+                            <button type="button" className="btn btn-xs" onClick={() => setDrawerTab('diff')}>
+                              <GitCompare size={12} /> 查看 Diff
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
                 const isWaiting = liveRun?.status === 'WAITING_APPROVAL' && m.uid === latestWaitingGateMsgUid;
+                const isAutoFinish = gateType === 'autonomous_finish';
                 const isFinal =
-                  typeof meta.isFinalGate === 'boolean'
+                  isAutoFinish ||
+                  (typeof meta.isFinalGate === 'boolean'
                     ? meta.isFinalGate
-                    : Boolean(currentWaitingGateNode?.isFinal);
+                    : Boolean(currentWaitingGateNode?.isFinal));
                 const nextStageName =
                   typeof meta.nextStageName === 'string' && meta.nextStageName
                     ? meta.nextStageName
                     : currentWaitingGateNode?.nextStageName || '';
-                const rejectTargetName =
-                  typeof meta.rejectTargetName === 'string' && meta.rejectTargetName
+                const rejectTargetName = isAutoFinish
+                  ? '裁判自治群'
+                  : typeof meta.rejectTargetName === 'string' && meta.rejectTargetName
                     ? meta.rejectTargetName
                     : currentWaitingGateNode?.rejectTargetName || meta.rejectTarget || '上一阶段';
                 const showDiffBtn = meta.diffReview !== false || Boolean(meta.diffTitle) || Boolean(latestDiffArtifact);
@@ -1528,7 +1794,7 @@ export function RequirementGroupRoom({
                     <div className="gmsg-gate-head">
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         {isWaiting ? <ShieldAlert size={15} color="var(--amber)" /> : <ShieldCheck size={15} color="var(--green)" />}
-                        <strong>{meta.stageName || '人工确认卡点'}</strong>
+                        <strong>{meta.stageName || meta.nodeName || '人工确认卡点'}</strong>
                         <span className={`pill ${isWaiting ? 'is-amber' : 'is-green'}`}>
                           {isWaiting ? '等待你确认' : '已处理'}
                         </span>
@@ -1602,15 +1868,13 @@ export function RequirementGroupRoom({
                           <GitCompare size={12} /> 查看 Diff
                         </button>
                       )}
-                      {coreMode !== 'server' && (
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          onClick={() => (localSession ? setDrawerTab('terminal') : handleCheckoutLocal())}
-                        >
-                          <Terminal size={12} /> 终端
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => (localSession ? setDrawerTab('terminal') : handleCheckoutLocal())}
+                      >
+                        <Terminal size={12} /> 终端
+                      </button>
                     </div>
 
                     {isWaiting && rejectOpen && (
@@ -1728,7 +1992,7 @@ export function RequirementGroupRoom({
                         : undefined
                     }
                     onRevealArtifact={
-                      coreMode !== 'server' && artifactAttachment?.uid
+                      artifactAttachment?.uid
                         ? () => handleRevealArtifact(artifactAttachment.uid!)
                         : undefined
                     }
@@ -2019,16 +2283,14 @@ export function RequirementGroupRoom({
                               {copiedArtKey === 'path' ? '已复制路径' : '复制路径'}
                             </button>
                           )}
-                          {coreMode !== 'server' && (
-                            <button
-                              type="button"
-                              className="btn btn-xs"
-                              onClick={() => handleRevealArtifact(activeDocArtifact.uid)}
-                              title="在访达中定位该 Markdown 产物文件"
-                            >
-                              <FolderOpen size={11} /> 访达打开
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => handleRevealArtifact(activeDocArtifact.uid)}
+                            title="在访达中定位该 Markdown 产物文件"
+                          >
+                            <FolderOpen size={11} /> 访达打开
+                          </button>
                           <button
                             type="button"
                             className="btn btn-xs"
@@ -2241,15 +2503,7 @@ export function RequirementGroupRoom({
 
           {drawerTab === 'terminal' && (
             <div className="group-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {coreMode === 'server' ? (
-                <div className="group-empty-state">
-                  <AlertTriangle size={22} className="muted" />
-                  <strong>浏览器直连模式</strong>
-                  <p className="muted" style={{ textAlign: 'center', margin: 0 }}>
-                    本地终端与 Worktree 需在桌面端使用。
-                  </p>
-                </div>
-              ) : !localSession ? (
+              {!localSession ? (
                 <div className="group-empty-state">
                   <Terminal size={22} className="muted" />
                   <strong>本地 Worktree 终端</strong>

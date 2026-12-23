@@ -66,8 +66,6 @@ export function executorMeta(kind?: string): { label: string; short: string; cls
   switch (kind) {
     case 'local_cli':
       return { label: '本机 CLI', short: '本地', cls: 'is-cyan', isLocal: true };
-    case 'remote_runner':
-      return { label: '本地 Runner', short: 'Runner', cls: 'is-cyan', isLocal: true };
     case 'local_ollama':
       return { label: '本机 Ollama', short: 'Ollama', cls: 'is-green', isLocal: true };
     case 'builtin_api':

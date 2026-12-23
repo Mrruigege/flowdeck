@@ -192,6 +192,7 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 		}
 		return bin, args
 	case "codex":
+		codexMCPArgs := extractCodexMCPConfigArgs(req.MCPConfigPath)
 		if resumeID := strings.TrimSpace(req.ResumeSessionID); resumeID != "" && permMode != PermissionReview {
 			args := []string{"exec", "resume", "--json"}
 			if permMode == PermissionTurbo {
@@ -202,6 +203,7 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 			if !isGitDir(req.WorkDir) {
 				args = append(args, "--skip-git-repo-check")
 			}
+			args = append(args, codexMCPArgs...)
 			args = append(args, resumeID, promptWithAtt)
 			return bin, args
 		}
@@ -221,6 +223,7 @@ func (e *LocalCLIExecutor) buildCommand(provider string, req ExecutionRequest) (
 		if strings.TrimSpace(req.Model) != "" {
 			args = append(args, "-m", req.Model)
 		}
+		args = append(args, codexMCPArgs...)
 		args = append(args, fullPrompt)
 		return bin, args
 	case "gemini":
@@ -308,6 +311,127 @@ func extractMCPAllowedTools(mcpConfigPath string) []string {
 		patterns = append(patterns, fmt.Sprintf("mcp__%s__*", name))
 	}
 	return patterns
+}
+
+func formatTOMLString(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return `""`
+	}
+	return string(b)
+}
+
+func formatTOMLKey(k string) string {
+	k = strings.TrimSpace(k)
+	if k == "" {
+		return `""`
+	}
+	bare := true
+	for _, r := range k {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			bare = false
+			break
+		}
+	}
+	if bare {
+		return k
+	}
+	return formatTOMLString(k)
+}
+
+func formatTOMLInlineTable(m map[string]string) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if strings.TrimSpace(k) != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%s", formatTOMLKey(k), formatTOMLString(m[k])))
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+func sanitizeCodexMCPKey(name string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-':
+			b.WriteRune(r)
+		case r == ' ' || r == '.' || r == '/' || r == ':':
+			b.WriteRune('_')
+		}
+	}
+	key := strings.Trim(b.String(), "_-")
+	if key == "" {
+		return "flowdeck_mcp"
+	}
+	return key
+}
+
+// extractCodexMCPConfigArgs converts FlowDeck's temporary mcpServers JSON file into
+// Codex CLI `-c mcp_servers.<key>.*=...` TOML config overrides so both stdio and
+// Streamable HTTP / SSE MCP servers mounted on a Codex Bot work seamlessly.
+func extractCodexMCPConfigArgs(mcpConfigPath string) []string {
+	raw, err := os.ReadFile(strings.TrimSpace(mcpConfigPath))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var cfg struct {
+		MCPServers map[string]struct {
+			Type    string            `json:"type"`
+			Command string            `json:"command"`
+			Args    []string          `json:"args"`
+			Env     map[string]string `json:"env"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil || len(cfg.MCPServers) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.MCPServers))
+	for name := range cfg.MCPServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]string, 0, len(names)*4)
+	for _, name := range names {
+		srv := cfg.MCPServers[name]
+		key := sanitizeCodexMCPKey(name)
+		prefix := "mcp_servers." + key
+		if u := strings.TrimSpace(srv.URL); u != "" {
+			out = append(out, "-c", prefix+".url="+formatTOMLString(u))
+			if len(srv.Headers) > 0 {
+				out = append(out, "-c", prefix+".http_headers="+formatTOMLInlineTable(srv.Headers))
+			}
+			out = append(out, "-c", prefix+".enabled=true")
+			continue
+		}
+		if cmd := strings.TrimSpace(srv.Command); cmd != "" {
+			out = append(out, "-c", prefix+".command="+formatTOMLString(cmd))
+			if len(srv.Args) > 0 {
+				argParts := make([]string, 0, len(srv.Args))
+				for _, a := range srv.Args {
+					argParts = append(argParts, formatTOMLString(a))
+				}
+				out = append(out, "-c", prefix+".args=["+strings.Join(argParts, ",")+"]")
+			} else {
+				out = append(out, "-c", prefix+".args=[]")
+			}
+			if len(srv.Env) > 0 {
+				out = append(out, "-c", prefix+".env="+formatTOMLInlineTable(srv.Env))
+			}
+			out = append(out, "-c", prefix+".enabled=true")
+		}
+	}
+	return out
 }
 
 // ==================== Claude Code stream-json + partial-messages Parser ====================

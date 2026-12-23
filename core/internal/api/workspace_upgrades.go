@@ -118,6 +118,17 @@ func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	ext := strings.ToLower(filepath.Ext(matches[0]))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico":
+		// Safe raster images can preview inline with nosniff + sandbox CSP.
+	default:
+		// Force download for HTML/SVG/scripts/documents to prevent stored XSS.
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(matches[0])))
+	}
 	http.ServeFile(w, r, matches[0])
 }
 

@@ -34,7 +34,7 @@ import { McpHttpGroupConfigModal } from './McpHttpGroupConfigModal';
 import { McpServersPanel, type McpServersPanelHandle } from './McpServersPanel';
 
 interface McpCenterViewProps {
-  canWrite: boolean;
+  canWrite?: boolean;
   onDataChanged: () => void;
 }
 
@@ -226,7 +226,7 @@ function authTypeLabel(authType?: string): string {
   }
 }
 
-export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
+export function McpCenterView({ canWrite = true, onDataChanged }: McpCenterViewProps) {
   const [section, setSection] = useState<'servers' | 'http'>('servers');
   const [serverCount, setServerCount] = useState<number>(0);
   const [serverDetailOpen, setServerDetailOpen] = useState<boolean>(false);
@@ -257,7 +257,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
   const [fGroupName, setFGroupName] = useState('');
   const [fName, setFName] = useState('');
   const [fDesc, setFDesc] = useState('');
-  const [fScope, setFScope] = useState<Scope>('TEAM');
+  const [fScope, setFScope] = useState<Scope>('PERSONAL');
   const [paramMode, setParamMode] = useState<'visual' | 'json'>('visual');
   const [fParams, setFParams] = useState<ParamRow[]>([]);
   const [fRawSchema, setFRawSchema] = useState('{\n  "type": "object",\n  "properties": {}\n}');
@@ -422,7 +422,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
     setFGroupName(presetGroupSlug || selectedGroupSlug || '');
     setFName('');
     setFDesc('');
-    setFScope('TEAM');
+    setFScope('PERSONAL');
     const starter: ParamRow[] = [{ name: 'id', type: 'string', required: true, description: '业务主键或资源标识' }];
     setParamMode('visual');
     setFParams(starter);
@@ -1844,7 +1844,7 @@ export function McpCenterView({ canWrite, onDataChanged }: McpCenterViewProps) {
         <div className="dialog-body">
           <h3>一键接入到 Cursor / Claude Code / 外部 Agent</h3>
           <p className="muted" style={{ margin: 0 }}>
-            团队成员登录 FlowDeck Desktop 后会自动生成 <code>.flowdeck/mcp.json</code>；也可以复制下方配置手动接入任意支持 Streamable HTTP MCP 的客户端。
+            本地启动 FlowDeck 后会自动生成 <code>.flowdeck/mcp.json</code>；也可以复制下方配置手动接入任意支持 Streamable HTTP MCP 的客户端。
           </p>
 
           <div>

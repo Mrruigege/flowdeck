@@ -25,6 +25,7 @@ import {
 import { chatStreamURL, chatTerminalWSURL, fetchAPI } from '../api';
 import type { AttachmentRef, BotAgent, ChatMessage, ChatSession, Project, ToolStep } from '../types';
 import { AttachmentStrip, extractClipboardFiles, uploadFilesList } from './AttachmentStrip';
+import { confirmAction } from './ConfirmDialog';
 import { XTermPane } from './XTermPane';
 import {
   AgentStreamCard,
@@ -42,7 +43,6 @@ import {
 
 interface AgentChatViewProps {
   theme: 'dark' | 'light';
-  coreMode?: string;
   bots: BotAgent[];
   projects: Project[];
   focusSessionUid?: string | null;
@@ -162,7 +162,6 @@ function providerDotColor(provider?: string): string {
 
 export function AgentChatView({
   theme,
-  coreMode = 'local',
   bots,
   projects,
   focusSessionUid,
@@ -171,11 +170,8 @@ export function AgentChatView({
   onWorkspaceDataChanged,
 }: AgentChatViewProps) {
   const availableBots = useMemo(
-    () =>
-      bots.filter(
-        (b) => b.enabled && (coreMode === 'server' || b.executorKind !== 'remote_runner'),
-      ),
-    [bots, coreMode],
+    () => bots.filter((b) => b.enabled),
+    [bots],
   );
   const botByUid = useMemo(() => {
     const map = new Map<string, BotAgent>();
@@ -192,8 +188,22 @@ export function AgentChatView({
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [creatingNew, setCreatingNew] = useState(false);
-  const [historyCollapsed, setHistoryCollapsed] = useState(false);
+  const [historyCollapsed, setHistoryCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('flowdeck.chatHistoryCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [search, setSearch] = useState('');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('flowdeck.chatHistoryCollapsed', historyCollapsed ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [historyCollapsed]);
 
   // Bottom Antigravity-style Agent Switcher & Permission Mode state
   const [pickBotUid, setPickBotUid] = useState<string>('');
@@ -709,7 +719,7 @@ export function AgentChatView({
           body: JSON.stringify({
             botUid: targetBot.uid,
             projectUid: pickProjectUid,
-            scope: coreMode === 'server' ? 'TEAM' : 'PERSONAL',
+            scope: 'PERSONAL',
           }),
         });
         targetSession = created;
@@ -861,7 +871,13 @@ export function AgentChatView({
   };
 
   const handleDeleteSession = async (sess: ChatSession) => {
-    if (!window.confirm(`确定删除对话「${sess.title}」及其全部聊天记录？`)) return;
+    const ok = await confirmAction({
+      title: '删除对话',
+      message: `确定删除对话「${sess.title}」及其全部聊天记录？`,
+      confirmLabel: '确认删除',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await fetchAPI(`/api/v1/chat/sessions/${sess.uid}`, { method: 'DELETE' });
       setSessions((prev) => {
@@ -1490,20 +1506,18 @@ export function AgentChatView({
         </form>
       </div>
 
-      {/* Right: Antigravity-Style Text-Only Conversation History Rail (No Avatars, Title + Gist Summary) */}
+      {/* Right: Compact Text-Only Conversation History Rail (No Avatars, Title + 1-Line Gist) */}
       {!historyCollapsed && (
         <aside className="chat-history-pane is-right">
           <div className="chat-history-head">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <History size={14} className="muted" />
-              <strong style={{ fontSize: 12.5 }}>对话历史</strong>
-              <span className="pill" style={{ fontSize: 10, padding: '0 5px' }}>
-                {sessions.length}
-              </span>
+            <div className="chat-history-head-title">
+              <History size={13} className="muted" />
+              <strong>对话历史</strong>
+              {sessions.length > 0 && <span className="chat-history-count">{sessions.length}</span>}
             </div>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button type="button" className="btn btn-ink btn-xs" onClick={startNewChat}>
-                <Plus size={12} /> 新建
+            <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+              <button type="button" className="icon-btn" title="新建对话" onClick={startNewChat}>
+                <Plus size={14} />
               </button>
               <button
                 type="button"
@@ -1516,13 +1530,13 @@ export function AgentChatView({
             </div>
           </div>
 
-          <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--border)' }}>
-            <div className="sidebar-search">
+          <div className="chat-history-search-wrap">
+            <div className="sidebar-search chat-history-search">
               <Search size={12} />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索对话主题、摘要或 Agent..."
+                placeholder="搜索历史对话..."
               />
               {search && (
                 <button type="button" className="icon-btn" style={{ width: 16, height: 16 }} onClick={() => setSearch('')}>
@@ -1534,14 +1548,14 @@ export function AgentChatView({
 
           <div className="chat-history-list">
             {loadingSessions ? (
-              <div className="muted" style={{ padding: 16, fontSize: 12, textAlign: 'center' }}>
+              <div className="muted" style={{ padding: 14, fontSize: 11.5, textAlign: 'center' }}>
                 加载中...
               </div>
             ) : filteredSessions.length === 0 ? (
-              <div className="muted" style={{ padding: 20, fontSize: 12, textAlign: 'center', lineHeight: 1.6 }}>
+              <div className="muted" style={{ padding: '18px 12px', fontSize: 11.5, textAlign: 'center', lineHeight: 1.55 }}>
                 {sessions.length === 0
-                  ? '暂无保存的对话\n在左侧发送首条消息即可自动保存并提炼主题摘要'
-                  : '没有匹配的对话记录'}
+                  ? '暂无对话记录\n发送首条消息后自动保存'
+                  : '没有匹配的对话'}
               </div>
             ) : (
               groupedSessions.map((group) => (
@@ -1550,20 +1564,37 @@ export function AgentChatView({
                   {group.items.map((sess) => {
                     const isSel = !creatingNew && selectedUid === sess.uid;
                     const proj = sess.projectUid ? projectByUid.get(sess.projectUid) : null;
+                    const sessBot = sess.botUid ? botByUid.get(sess.botUid) : null;
                     const turns = Math.floor((sess.messageCount || 0) / 2);
+                    const fallbackMeta = [sess.botName, proj?.name, turns > 0 ? `${turns} 轮` : '']
+                      .filter(Boolean)
+                      .join(' · ');
+                    const previewLine = sess.summary?.trim() || fallbackMeta;
+                    const tooltipLines = [
+                      sess.title,
+                      sess.summary?.trim() || '',
+                      [sess.botName, proj ? `项目: ${proj.name}` : '', turns > 0 ? `${turns} 轮` : '']
+                        .filter(Boolean)
+                        .join(' · '),
+                    ]
+                      .filter(Boolean)
+                      .join('\n');
                     return (
                       <div
                         key={sess.uid}
                         className={`chat-session-item is-clean ${isSel ? 'active' : ''}`}
+                        title={tooltipLines}
                         onClick={() => {
                           setCreatingNew(false);
                           setSelectedUid(sess.uid);
                         }}
                       >
                         <div className="chat-session-top">
-                          <div className="chat-session-title" title={sess.title}>
-                            {sess.title}
-                          </div>
+                          <span
+                            className="chat-session-provider-dot"
+                            style={{ background: providerDotColor(sessBot?.provider) }}
+                          />
+                          <div className="chat-session-title">{sess.title}</div>
                           <span className="chat-session-time">
                             {formatSessionTime(sess.lastMessageAt || sess.createdAt)}
                           </span>
@@ -1576,33 +1607,11 @@ export function AgentChatView({
                               void handleDeleteSession(sess);
                             }}
                           >
-                            <Trash2 size={12} />
+                            <Trash2 size={11} />
                           </button>
                         </div>
 
-                        {sess.summary && (
-                          <div className="chat-session-gist" title={sess.summary}>
-                            {sess.summary}
-                          </div>
-                        )}
-
-                        <div className="chat-session-sub">
-                          <span className="chat-session-bot-tag">{sess.botName}</span>
-                          {proj && (
-                            <>
-                              <span className="chat-session-dot">·</span>
-                              <span className="chat-session-proj" title={proj.name}>
-                                {proj.name}
-                              </span>
-                            </>
-                          )}
-                          {turns > 0 && (
-                            <>
-                              <span className="chat-session-dot">·</span>
-                              <span>{turns} 轮</span>
-                            </>
-                          )}
-                        </div>
+                        {previewLine && <div className="chat-session-gist">{previewLine}</div>}
                       </div>
                     );
                   })}

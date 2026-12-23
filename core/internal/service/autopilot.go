@@ -148,7 +148,7 @@ func (a *AutopilotService) executeJob(ctx context.Context, job domain.AutopilotJ
 			RunUID:        runUID,
 			NodeKey:       "autopilot",
 			NodeName:      job.Name,
-			Prompt:        prompt,
+			Prompt:        PrependMemoryRulesToPrompt(a.db, job.ProjectUID, prompt),
 			WorkDir:       workDir,
 			SystemPrompt:  composeBotSystemPromptForProject(a.db, &bot, job.ProjectUID),
 			Provider:      bot.Provider,

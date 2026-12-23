@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,9 +77,14 @@ type WorkflowService struct {
 	broker             *EventBroker
 	notifier           *notify.Dispatcher
 
-	bgWG             sync.WaitGroup
-	activeMentionsMu sync.RWMutex
-	activeMentions   map[string]*ActiveMentionStream
+	bgWG                sync.WaitGroup
+	activeMentionsMu    sync.RWMutex
+	activeMentions      map[string]*ActiveMentionStream
+	autonomousCancelsMu sync.Mutex
+	autonomousCancels   map[string]context.CancelFunc
+	runCancelsMu        sync.Mutex
+	runCancels          map[string]context.CancelFunc
+	runFileMu           sync.Mutex
 }
 
 func NewWorkflowService(db *gorm.DB, dataDir string, reg *executor.Registry, broker *EventBroker) *WorkflowService {
@@ -96,7 +103,74 @@ func NewWorkflowService(db *gorm.DB, dataDir string, reg *executor.Registry, bro
 		broker:             broker,
 		notifier:           notify.NewDispatcher(db, nil),
 		activeMentions:     make(map[string]*ActiveMentionStream),
+		autonomousCancels:  make(map[string]context.CancelFunc),
+		runCancels:         make(map[string]context.CancelFunc),
 	}
+}
+
+func (s *WorkflowService) runTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("FLOWDECK_RUN_TIMEOUT_MINUTES")); raw != "" {
+		if mins, err := strconv.Atoi(raw); err == nil && mins > 0 {
+			return time.Duration(mins) * time.Minute
+		}
+	}
+	return 30 * time.Minute
+}
+
+func (s *WorkflowService) newRunContext(runUID string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.runTimeout())
+	s.runCancelsMu.Lock()
+	if s.runCancels == nil {
+		s.runCancels = make(map[string]context.CancelFunc)
+	}
+	if prev, ok := s.runCancels[runUID]; ok && prev != nil {
+		prev()
+	}
+	s.runCancels[runUID] = cancel
+	s.runCancelsMu.Unlock()
+	return ctx, func() {
+		cancel()
+		s.runCancelsMu.Lock()
+		delete(s.runCancels, runUID)
+		s.runCancelsMu.Unlock()
+	}
+}
+
+// CancelRun cancels a running Pipeline or Autonomous workflow run cleanly and records a terminal status.
+func (s *WorkflowService) CancelRun(runUID, reason string) (*domain.WorkflowRun, error) {
+	var run domain.WorkflowRun
+	if err := s.db.Where("uid = ?", runUID).First(&run).Error; err != nil {
+		return nil, fmt.Errorf("workflow run not found")
+	}
+	s.runCancelsMu.Lock()
+	if fn, ok := s.runCancels[runUID]; ok && fn != nil {
+		fn()
+		delete(s.runCancels, runUID)
+	}
+	s.runCancelsMu.Unlock()
+
+	s.autonomousCancelsMu.Lock()
+	if fn, ok := s.autonomousCancels[runUID]; ok && fn != nil {
+		fn()
+		delete(s.autonomousCancels, runUID)
+	}
+	s.autonomousCancelsMu.Unlock()
+
+	now := time.Now().UTC()
+	msg := fallback(strings.TrimSpace(reason), "流水线已由用户手动取消")
+	_ = s.db.Model(&run).Updates(map[string]any{
+		"status":      "CANCELLED",
+		"finished_at": &now,
+	}).Error
+	_ = s.db.Model(&domain.Requirement{}).Where("uid = ?", run.RequirementUID).Update("status", "CANCELLED").Error
+	s.broker.Publish(run.UID, RunEvent{
+		NodeKey: run.CurrentNodeKey,
+		Type:    "done",
+		Content: msg,
+		Meta:    map[string]any{"runStatus": "CANCELLED"},
+	})
+	_ = s.db.Where("uid = ?", runUID).First(&run).Error
+	return &run, nil
 }
 
 func (s *WorkflowService) SetLocalGatewayRPCURL(rpcURL string) {
@@ -285,7 +359,9 @@ func (s *WorkflowService) StartRun(ctx context.Context, in StartRunInput) (*doma
 	s.bgWG.Add(1)
 	go func(id string) {
 		defer s.bgWG.Done()
-		s.executeFrom(context.Background(), id, 0, "")
+		runCtx, cleanup := s.newRunContext(id)
+		defer cleanup()
+		s.executeFrom(runCtx, id, 0, "")
 	}(run.UID)
 
 	return &run, nil
@@ -312,6 +388,12 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 
 	idx := startIdx
 	for idx < len(graph.Nodes) {
+		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				s.failRun(&run, &req, fmt.Sprintf("流水线执行超时（超过 %v）", s.runTimeout()))
+			}
+			return
+		}
 		node := graph.Nodes[idx]
 		nodeName := fallback(node.Name, node.Key)
 		_ = s.db.Model(&run).Update("current_node_key", node.Key).Error
@@ -445,12 +527,22 @@ func (s *WorkflowService) executeFrom(ctx context.Context, runUID string, startI
 			})
 
 			outcomes := make([]stageOutcome, len(node.Branches))
+			// Serialize writable branches on the shared Worktree to prevent file/Git index corruption;
+			// read-only branches still execute concurrently with isolated copies of run/req.
+			var wtWriteMu sync.Mutex
 			var wg sync.WaitGroup
 			for bIdx, branch := range node.Branches {
 				wg.Add(1)
 				go func(bi int, bn GraphNode) {
 					defer wg.Done()
-					outcomes[bi] = s.executeSingleNode(ctx, &run, &req, bn, "")
+					runCopy := run
+					reqCopy := req
+					needsWriteLock := bn.Type == "auto_gate" || bn.CaptureDiff || resolveStagePolicy(bn).AllowWrite
+					if needsWriteLock {
+						wtWriteMu.Lock()
+						defer wtWriteMu.Unlock()
+					}
+					outcomes[bi] = s.executeSingleNode(ctx, &runCopy, &reqCopy, bn, "")
 				}(bIdx, branch)
 			}
 			wg.Wait()
@@ -728,12 +820,7 @@ func (s *WorkflowService) executeSingleNode(
 		return stageOutcome{err: resolveErr}
 	}
 
-	env := map[string]string{
-		"FLOWDECK_OWNER_USER": req.Assignee,
-	}
-	if bot != nil && bot.RunnerTag != "" {
-		env["FLOWDECK_TARGET_RUNNER_TAG"] = bot.RunnerTag
-	}
+	env := map[string]string{}
 
 	stagePolicy := resolveStagePolicy(node)
 	execReq := executor.ExecutionRequest{
@@ -741,7 +828,7 @@ func (s *WorkflowService) executeSingleNode(
 		StageUID: stage.UID,
 		NodeKey:  node.Key,
 		NodeName: nodeName,
-		Prompt:   prompt,
+		Prompt:   PrependMemoryRulesToPrompt(s.db, req.ProjectUID, prompt),
 		WorkDir:  fallback(run.WorktreePath, run.RepoPath),
 		Provider: stage.Provider,
 		Model:    stage.Model,
@@ -758,6 +845,8 @@ func (s *WorkflowService) executeSingleNode(
 			execReq.MCPConfigPath = cfgPath
 			defer os.Remove(cfgPath)
 		}
+	} else {
+		execReq.SystemPrompt = ComposeMemoryRulesBlock(s.db, req.ProjectUID)
 	}
 
 	var textBuf, logBuf strings.Builder
@@ -941,8 +1030,27 @@ func (s *WorkflowService) DecideHumanGate(ctx context.Context, runUID, decision,
 	if run.Status != "WAITING_APPROVAL" {
 		return nil, fmt.Errorf("workflow run is not waiting for approval (status=%s)", run.Status)
 	}
+	// Atomic DB CAS claim: prevent concurrent APPROVE/REJECT requests from double-executing or double-merging.
+	claimStatus := "RUNNING"
+	if decision == "APPROVE" && strings.EqualFold(run.RunMode, "AUTONOMOUS") {
+		claimStatus = "APPROVED"
+	}
+	claimRes := s.db.Model(&domain.WorkflowRun{}).
+		Where("uid = ? AND status = ?", runUID, "WAITING_APPROVAL").
+		Update("status", claimStatus)
+	if claimRes.Error != nil {
+		return nil, claimRes.Error
+	}
+	if claimRes.RowsAffected == 0 {
+		return nil, fmt.Errorf("workflow run approval conflict: gate already decided concurrently")
+	}
+	run.Status = claimStatus
+
 	var req domain.Requirement
 	_ = s.db.Where("uid = ?", run.RequirementUID).First(&req).Error
+	if strings.EqualFold(run.RunMode, "AUTONOMOUS") {
+		return s.decideAutonomousGate(ctx, &run, &req, decision, comment, author)
+	}
 	var tpl domain.WorkflowTemplate
 	if err := s.db.Where("uid = ?", run.TemplateUID).First(&tpl).Error; err != nil {
 		return nil, err
@@ -987,7 +1095,9 @@ func (s *WorkflowService) DecideHumanGate(ctx context.Context, runUID, decision,
 			s.bgWG.Add(1)
 			go func(id string, nextIdx int) {
 				defer s.bgWG.Done()
-				s.executeFrom(context.Background(), id, nextIdx, "")
+				runCtx, cleanup := s.newRunContext(id)
+				defer cleanup()
+				s.executeFrom(runCtx, id, nextIdx, "")
 			}(runUID, gateIdx+1)
 		} else {
 			_ = s.db.Model(&run).Updates(map[string]any{
@@ -1084,7 +1194,9 @@ func (s *WorkflowService) DecideHumanGate(ctx context.Context, runUID, decision,
 	s.bgWG.Add(1)
 	go func(id string, idx int, feedback string) {
 		defer s.bgWG.Done()
-		s.executeFrom(context.Background(), id, idx, feedback)
+		runCtx, cleanup := s.newRunContext(id)
+		defer cleanup()
+		s.executeFrom(runCtx, id, idx, feedback)
 	}(runUID, targetIdx, fb.String())
 
 	var updated domain.WorkflowRun
@@ -1239,7 +1351,9 @@ func (s *WorkflowService) GetRunDetail(runUID string) (*RunDetail, error) {
 	var req domain.Requirement
 	_ = s.db.Where("uid = ?", run.RequirementUID).First(&req).Error
 	var tpl domain.WorkflowTemplate
-	_ = s.db.Where("uid = ?", run.TemplateUID).First(&tpl).Error
+	if strings.TrimSpace(run.TemplateUID) != "" {
+		_ = s.db.Where("uid = ?", run.TemplateUID).First(&tpl).Error
+	}
 
 	var stages []domain.StageExecution
 	_ = s.db.Where("run_uid = ?", runUID).Order("id ASC").Find(&stages).Error
@@ -1256,137 +1370,6 @@ func (s *WorkflowService) GetRunDetail(runUID string) (*RunDetail, error) {
 		Artifacts:   artifacts,
 		Comments:    comments,
 	}, nil
-}
-
-func (s *WorkflowService) PromoteRequirement(reqUID, targetSpaceUID string) (*domain.Requirement, int, error) {
-	var src domain.Requirement
-	if err := s.db.Where("uid = ?", reqUID).First(&src).Error; err != nil {
-		return nil, 0, fmt.Errorf("requirement not found")
-	}
-	if src.Scope == domain.ScopeTeam {
-		return nil, 0, fmt.Errorf("requirement is already in a team space")
-	}
-	if src.PromotedToUID != "" {
-		var existing domain.Requirement
-		if s.db.Where("uid = ?", src.PromotedToUID).First(&existing).Error == nil {
-			return &existing, 0, nil
-		}
-	}
-
-	var target domain.Space
-	if strings.TrimSpace(targetSpaceUID) != "" {
-		if err := s.db.Where("uid = ? AND scope = ?", targetSpaceUID, domain.ScopeTeam).First(&target).Error; err != nil {
-			return nil, 0, fmt.Errorf("target team space not found")
-		}
-	} else {
-		if err := s.db.Where("scope = ?", domain.ScopeTeam).First(&target).Error; err != nil {
-			return nil, 0, fmt.Errorf("no team space available")
-		}
-	}
-
-	var total int64
-	s.db.Model(&domain.Requirement{}).Count(&total)
-	promoted := domain.Requirement{
-		UID:           "req_" + uuid.NewString()[:8],
-		Code:          fmt.Sprintf("FD-%d", 101+total),
-		SpaceUID:      target.UID,
-		Scope:         domain.ScopeTeam,
-		Title:         src.Title,
-		Description:   src.Description,
-		Status:        src.Status,
-		Priority:      src.Priority,
-		SourceType:    "PROMOTED",
-		SourceRef:     src.Code,
-		Assignee:      src.Assignee,
-		RepoPath:      src.RepoPath,
-		ExecutionMode: "HYBRID",
-		OriginUID:     src.UID,
-	}
-
-	var srcArtifacts []domain.Artifact
-	_ = s.db.Where("requirement_uid = ?", src.UID).Order("id ASC").Find(&srcArtifacts).Error
-
-	promotedArtifacts := 0
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(&promoted).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&src).Update("promoted_to_uid", promoted.UID).Error; err != nil {
-			return err
-		}
-		for _, a := range srcArtifacts {
-			cloned := domain.Artifact{
-				UID:            "art_" + uuid.NewString()[:8],
-				RunUID:         a.RunUID,
-				StageUID:       a.StageUID,
-				RequirementUID: promoted.UID,
-				SpaceUID:       target.UID,
-				Scope:          domain.ScopeTeam,
-				Kind:           a.Kind,
-				Title:          a.Title,
-				Content:        a.Content,
-				MetadataJSON:   a.MetadataJSON,
-				OriginUID:      a.UID,
-			}
-			if err := tx.Create(&cloned).Error; err != nil {
-				return err
-			}
-			promotedArtifacts++
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-	return &promoted, promotedArtifacts, nil
-}
-
-func (s *WorkflowService) PromoteMemory(memUID, targetSpaceUID string) (*domain.MemoryItem, error) {
-	var src domain.MemoryItem
-	if err := s.db.Where("uid = ?", memUID).First(&src).Error; err != nil {
-		return nil, fmt.Errorf("memory item not found")
-	}
-	if src.Scope == domain.ScopeTeam {
-		return nil, fmt.Errorf("memory item is already in a team space")
-	}
-	if src.PromotedToUID != "" {
-		var existing domain.MemoryItem
-		if s.db.Where("uid = ?", src.PromotedToUID).First(&existing).Error == nil {
-			return &existing, nil
-		}
-	}
-	var target domain.Space
-	if strings.TrimSpace(targetSpaceUID) != "" {
-		if err := s.db.Where("uid = ? AND scope = ?", targetSpaceUID, domain.ScopeTeam).First(&target).Error; err != nil {
-			return nil, fmt.Errorf("target team space not found")
-		}
-	} else {
-		if err := s.db.Where("scope = ?", domain.ScopeTeam).First(&target).Error; err != nil {
-			return nil, fmt.Errorf("no team space available")
-		}
-	}
-
-	promoted := domain.MemoryItem{
-		UID:       "mem_" + uuid.NewString()[:8],
-		SpaceUID:  target.UID,
-		Scope:     domain.ScopeTeam,
-		Layer:     "TEAM_PROJECT",
-		Category:  src.Category,
-		Title:     src.Title,
-		Content:   src.Content,
-		Pinned:    src.Pinned,
-		OriginUID: src.UID,
-	}
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(&promoted).Error; err != nil {
-			return err
-		}
-		return tx.Model(&src).Update("promoted_to_uid", promoted.UID).Error
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &promoted, nil
 }
 
 func (s *WorkflowService) captureAndStoreDiff(ctx context.Context, run *domain.WorkflowRun, stageUID string) (*domain.Artifact, error) {
@@ -1524,25 +1507,6 @@ func (s *WorkflowService) buildStagePrompt(run *domain.WorkflowRun, req *domain.
 		var proj domain.Project
 		if s.db.Where("uid = ?", req.ProjectUID).First(&proj).Error == nil && strings.TrimSpace(proj.ProjectRules) != "" {
 			b.WriteString("\n## 项目规范 (" + proj.Name + ")\n" + proj.ProjectRules + "\n")
-		}
-	}
-
-	var memories []domain.MemoryItem
-	memQ := s.db.Where("pinned = ?", true)
-	if req.ProjectUID != "" {
-		memQ = memQ.Where("(project_uid IS NULL OR project_uid = '' OR project_uid = ?)", req.ProjectUID)
-	} else {
-		memQ = memQ.Where("(project_uid IS NULL OR project_uid = '')")
-	}
-	_ = memQ.Order("id ASC").Find(&memories).Error
-	if len(memories) > 0 {
-		b.WriteString("\n## 规范记忆上下文（全局规范 + 项目专属避坑）\n")
-		for _, m := range memories {
-			scopeTag := "全局"
-			if m.ProjectUID != "" {
-				scopeTag = "项目专属"
-			}
-			b.WriteString(fmt.Sprintf("- [%s/%s] %s: %s\n", scopeTag, m.Category, m.Title, m.Content))
 		}
 	}
 

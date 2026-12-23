@@ -15,6 +15,7 @@ import (
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/mcp"
+	"github.com/Mrruigege/flowdeck/core/internal/netguard"
 	"github.com/Mrruigege/flowdeck/core/internal/notify"
 	"github.com/Mrruigege/flowdeck/core/internal/service"
 	"github.com/google/uuid"
@@ -86,17 +87,8 @@ func (s *Server) handleCreateMCPTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name and urlTemplate are required")
 		return
 	}
-	scope := in.Scope
-	if scope != domain.ScopePersonal {
-		scope = domain.ScopeTeam
-	}
-	spaceUID := strings.TrimSpace(in.SpaceUID)
-	if spaceUID == "" {
-		var sp domain.Space
-		if err := s.db.Where("scope = ?", scope).First(&sp).Error; err == nil {
-			spaceUID = sp.UID
-		}
-	}
+	scope := domain.ScopePersonal
+	spaceUID := fallback(strings.TrimSpace(in.SpaceUID), "spc_personal_default")
 	groupSlug := normalizeGroupSlug(fallback(strings.TrimSpace(in.GroupName), mcp.InferToolGroupSlug(in.Name)))
 	s.ensureMCPHttpGroup(groupSlug, strings.TrimSpace(in.URLTemplate))
 	tool := domain.MCPTool{
@@ -235,15 +227,14 @@ type openAPIParseResult struct {
 	Tools            []openAPICandidate `json:"tools"`
 }
 
-func parseOpenAPISpec(specJSON, specURL, overrideBaseURL, prefix string) (*openAPIParseResult, error) {
+func parseOpenAPISpec(specJSON, specURL, overrideBaseURL, prefix string, allowPrivate bool) (*openAPIParseResult, error) {
 	rawSpec := strings.TrimSpace(specJSON)
 	if rawSpec == "" && strings.TrimSpace(specURL) != "" {
-		u, err := url.Parse(strings.TrimSpace(specURL))
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			return nil, fmt.Errorf("invalid specUrl: must start with http:// or https://")
+		if err := netguard.ValidateURL(specURL, allowPrivate); err != nil {
+			return nil, fmt.Errorf("invalid or blocked specUrl: %w", err)
 		}
-		client := &http.Client{Timeout: 15 * time.Second}
-		resp, err := client.Get(u.String())
+		client := netguard.SafeHTTPClient(15*time.Second, allowPrivate)
+		resp, err := client.Get(strings.TrimSpace(specURL))
 		if err != nil {
 			return nil, fmt.Errorf("fetch specUrl failed: %w", err)
 		}
@@ -257,7 +248,9 @@ func parseOpenAPISpec(specJSON, specURL, overrideBaseURL, prefix string) (*openA
 		}
 		rawSpec = strings.TrimSpace(string(bodyBytes))
 		if overrideBaseURL == "" {
-			overrideBaseURL = u.Scheme + "://" + u.Host
+			if u, parseErr := url.Parse(strings.TrimSpace(specURL)); parseErr == nil && u.Scheme != "" && u.Host != "" {
+				overrideBaseURL = u.Scheme + "://" + u.Host
+			}
 		}
 	}
 	if rawSpec == "" {
@@ -398,7 +391,7 @@ func (s *Server) handlePreviewOpenAPITools(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	res, err := parseOpenAPISpec(in.SpecJSON, in.SpecURL, in.BaseURL, in.Prefix)
+	res, err := parseOpenAPISpec(in.SpecJSON, in.SpecURL, in.BaseURL, in.Prefix, true)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -422,7 +415,7 @@ func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	parsed, err := parseOpenAPISpec(in.SpecJSON, in.SpecURL, in.BaseURL, in.Prefix)
+	parsed, err := parseOpenAPISpec(in.SpecJSON, in.SpecURL, in.BaseURL, in.Prefix, true)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -469,8 +462,8 @@ func (s *Server) handleImportOpenAPITools(w http.ResponseWriter, r *http.Request
 		} else {
 			rec := domain.MCPTool{
 				UID:             "mcp_" + uuid.NewString()[:8],
-				SpaceUID:        "spc_team_default",
-				Scope:           domain.ScopeTeam,
+				SpaceUID:        "spc_personal_default",
+				Scope:           domain.ScopePersonal,
 				GroupName:       groupSlug,
 				Name:            cand.ToolName,
 				Description:     cand.Description,
@@ -496,7 +489,7 @@ func (s *Server) handleImportLocalSkill(w http.ResponseWriter, r *http.Request) 
 		Code      string       `json:"code"`
 		Scope     domain.Scope `json:"scope"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
@@ -510,14 +503,45 @@ func (s *Server) handleImportLocalSkill(w http.ResponseWriter, r *http.Request) 
 			p = filepath.Join(home, p[2:])
 		}
 	}
-	info, err := os.Stat(p)
+	cleanPath := filepath.Clean(p)
+	resolved, err := filepath.EvalSymlinks(cleanPath)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "path not found: "+err.Error())
 		return
 	}
-	targetFile := p
+	info, err := os.Stat(resolved)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "path not found: "+err.Error())
+		return
+	}
+	targetFile := resolved
 	if info.IsDir() {
-		targetFile = filepath.Join(p, "SKILL.md")
+		targetFile = filepath.Join(resolved, "SKILL.md")
+	}
+	targetFile, err = filepath.EvalSymlinks(targetFile)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "SKILL.md not found: "+err.Error())
+		return
+	}
+	fInfo, err := os.Stat(targetFile)
+	if err != nil || !fInfo.Mode().IsRegular() {
+		writeErr(w, http.StatusBadRequest, "target must be a regular Markdown file")
+		return
+	}
+	if fInfo.Size() > 512*1024 {
+		writeErr(w, http.StatusBadRequest, "SKILL.md exceeds maximum size limit (512KB)")
+		return
+	}
+	lowerPath := strings.ToLower(targetFile)
+	if !strings.HasSuffix(lowerPath, ".md") && !strings.HasSuffix(lowerPath, ".markdown") {
+		writeErr(w, http.StatusBadRequest, "only .md / .markdown skill files can be imported")
+		return
+	}
+	for _, blocked := range []string{"/.ssh/", "/.aws/", "/.gnupg/", "/etc/", "/private/etc/", "/proc/"} {
+		if strings.Contains(lowerPath, blocked) {
+			writeErr(w, http.StatusForbidden, "importing from sensitive system directories is not allowed")
+			return
+		}
 	}
 	raw, err := os.ReadFile(targetFile)
 	if err != nil {
@@ -536,14 +560,8 @@ func (s *Server) handleImportLocalSkill(w http.ResponseWriter, r *http.Request) 
 	if code == "" {
 		code = strings.ToLower(strings.NewReplacer(" ", "-", "_", "-").Replace(name))
 	}
-	scope := in.Scope
-	if scope != domain.ScopePersonal {
-		scope = domain.ScopeTeam
-	}
-	spaceUID := "spc_team_default"
-	if scope == domain.ScopePersonal {
-		spaceUID = "spc_personal_default"
-	}
+	scope := domain.ScopePersonal
+	spaceUID := "spc_personal_default"
 	sk := domain.SkillDefinition{
 		UID:         "skl_" + uuid.NewString()[:8],
 		Code:        code + "-" + uuid.NewString()[:4],
@@ -591,17 +609,8 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name and webhookUrl are required")
 		return
 	}
-	scope := in.Scope
-	if scope != domain.ScopePersonal {
-		scope = domain.ScopeTeam
-	}
-	spaceUID := strings.TrimSpace(in.SpaceUID)
-	if spaceUID == "" {
-		var sp domain.Space
-		if err := s.db.Where("scope = ?", scope).First(&sp).Error; err == nil {
-			spaceUID = sp.UID
-		}
-	}
+	scope := domain.ScopePersonal
+	spaceUID := fallback(strings.TrimSpace(in.SpaceUID), "spc_personal_default")
 	ch := domain.NotificationChannel{
 		UID:        "chn_" + uuid.NewString()[:8],
 		SpaceUID:   spaceUID,

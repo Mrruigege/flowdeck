@@ -6,7 +6,6 @@ import {
   ArrowUp,
   Bot,
   Code2,
-  Download,
   GitBranch,
   Pencil,
   Plus,
@@ -24,13 +23,10 @@ import type { BotAgent, GraphNode, WorkflowTemplate } from '../types';
 import { executorMeta, resolveBotForNode } from '../utils/workflow';
 
 interface PipelinesViewProps {
-  activeScope?: 'PERSONAL' | 'TEAM';
   templates: WorkflowTemplate[];
   bots: BotAgent[];
-  canWrite: boolean;
+  canWrite?: boolean;
   onChanged: () => void;
-  onPullFromTeam?: () => void;
-  onDownloadToLocal?: (tpl: WorkflowTemplate) => Promise<void>;
 }
 
 interface Selection {
@@ -348,13 +344,10 @@ function makeUniqueKey(nodes: GraphNode[], base: string): string {
 }
 
 export function PipelinesView({
-  activeScope = 'TEAM',
   templates,
   bots,
-  canWrite,
+  canWrite = true,
   onChanged,
-  onPullFromTeam,
-  onDownloadToLocal,
 }: PipelinesViewProps) {
   const [view, setView] = useState<'list' | 'editor'>('list');
   const [editingUid, setEditingUid] = useState<string | null>(null);
@@ -654,7 +647,7 @@ export function PipelinesView({
         const created = await fetchAPI<WorkflowTemplate>('/api/v1/templates', {
           method: 'POST',
           body: JSON.stringify({
-            scope: activeScope,
+            scope: 'PERSONAL',
             name: name.trim(),
             description: description.trim(),
             graphJson: serializedGraph,
@@ -706,11 +699,6 @@ export function PipelinesView({
             <span className="muted">可视化拖拽式阶段编排，无需手写 JSON；支持串行、并行分支、自动门禁重试与人工 Diff 审批</span>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            {onPullFromTeam && (
-              <button type="button" className="btn" onClick={onPullFromTeam}>
-                <Download size={13} /> 从团队下载模板
-              </button>
-            )}
             {canWrite && (
               <button type="button" className="btn btn-ink" onClick={() => openNewTemplate(PRESETS[0])}>
                 <Plus size={13} /> 新建流程模板
@@ -760,19 +748,6 @@ export function PipelinesView({
                   <div className="catalog-foot">
                     <span className="mono">{tpl.uid}</span>
                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                      {onDownloadToLocal && (
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            await onDownloadToLocal(tpl);
-                            flash(`已下载「${tpl.name}」到本地空间，切回个人空间即可挂载本地机器人`);
-                          }}
-                        >
-                          <Download size={11} /> 下载到本地
-                        </button>
-                      )}
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                         {canWrite ? '可视化编排' : '查看拓扑'} <ArrowRight size={11} />
                       </span>
@@ -1149,7 +1124,7 @@ export function PipelinesView({
                               }
                             }}
                           >
-                            {bots.filter((b) => b.executorKind !== 'remote_runner').map((b) => (
+                            {bots.map((b) => (
                               <option key={b.uid} value={b.uid}>
                                 {b.name}（{b.provider || b.executorKind}{b.model ? ` · ${b.model}` : ''}）
                               </option>

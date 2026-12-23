@@ -162,11 +162,22 @@ func TestComposeBotSystemPromptIncludesGlobalAndProjectMemories(t *testing.T) {
 	if !strings.Contains(sysA, "消息输出") || !strings.Contains(sysA, "都用中文输出") {
 		t.Fatalf("expected global memory in system prompt, got:\n%s", sysA)
 	}
+	if strings.Index(sysA, "消息输出") > strings.Index(sysA, "你是资深工程师。") {
+		t.Fatalf("expected global memory to appear BEFORE bot system prompt for highest priority, got:\n%s", sysA)
+	}
 	if !strings.Contains(sysA, "项目A部署规范") {
 		t.Fatalf("expected project A memory in system prompt, got:\n%s", sysA)
 	}
 	if strings.Contains(sysA, "项目B部署规范") {
 		t.Fatalf("did not expect project B memory in project A system prompt:\n%s", sysA)
+	}
+
+	prepended := PrependMemoryRulesToPrompt(db, "prj_A", "请帮我检查这段代码")
+	if !strings.HasPrefix(prepended, "<mandatory_rules>\n") || !strings.Contains(prepended, "都用中文输出") {
+		t.Fatalf("expected mandatory_rules block prepended to user prompt, got:\n%s", prepended)
+	}
+	if PrependMemoryRulesToPrompt(db, "prj_A", prepended) != prepended {
+		t.Fatalf("PrependMemoryRulesToPrompt must be idempotent")
 	}
 }
 
@@ -253,7 +264,7 @@ func TestPersistentChatSessionAsyncStreamAndRename(t *testing.T) {
 	_ = db.Create(&bot).Error
 
 	chatSvc := NewChatService(db, executor.NewRegistry())
-	sess, err := chatSvc.CreateSession("usr_1", bot.UID, "", "", domain.ScopePersonal)
+	sess, err := chatSvc.CreateSession(bot.UID, "", "")
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}

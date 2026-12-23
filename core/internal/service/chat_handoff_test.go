@@ -87,7 +87,7 @@ func TestSwitchSessionBot_CarryContextAndFreshContext(t *testing.T) {
 	reg.Register(capExec)
 	chatSvc := NewChatService(db, reg)
 
-	sess, err := chatSvc.CreateSession("usr_1", botA.UID, "", "", domain.ScopePersonal)
+	sess, err := chatSvc.CreateSession(botA.UID, "", "")
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
@@ -249,7 +249,7 @@ func TestStopActiveStream_PreservesPartialReply(t *testing.T) {
 	reg.Register(blk)
 	chatSvc := NewChatService(db, reg)
 
-	sess, err := chatSvc.CreateSession("usr_1", bot.UID, "", "", domain.ScopePersonal)
+	sess, err := chatSvc.CreateSession(bot.UID, "", "")
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}

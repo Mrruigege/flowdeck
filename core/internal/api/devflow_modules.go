@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Mrruigege/flowdeck/core/internal/auth"
-	"github.com/Mrruigege/flowdeck/core/internal/config"
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/executor"
 	"github.com/Mrruigege/flowdeck/core/internal/service"
@@ -60,27 +58,11 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "project name is required")
 		return
 	}
-	scope := in.Scope
-	if scope != domain.ScopePersonal {
-		scope = domain.ScopeTeam
-	}
-	spaceUID := strings.TrimSpace(in.SpaceUID)
-	if spaceUID == "" {
-		var sp domain.Space
-		if err := s.db.Where("scope = ?", scope).First(&sp).Error; err == nil {
-			spaceUID = sp.UID
-		}
-	}
+	scope := domain.ScopePersonal
+	spaceUID := fallback(strings.TrimSpace(in.SpaceUID), "spc_personal_default")
 	code := strings.TrimSpace(in.Code)
 	if code == "" {
 		code = "prj-" + uuid.NewString()[:6]
-	}
-	ownerUID, ownerName := s.resolveUserLabel(in.OwnerUID)
-	if ownerUID == "" {
-		if u := auth.UserFromContext(r.Context()); u != nil {
-			ownerUID = u.UID
-			ownerName = fallback(u.DisplayName, u.Username)
-		}
 	}
 	proj := domain.Project{
 		UID:           "prj_" + uuid.NewString()[:8],
@@ -94,8 +76,6 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		BaseBranch:    fallback(strings.TrimSpace(in.BaseBranch), "main"),
 		BranchPrefix:  fallback(strings.TrimSpace(in.BranchPrefix), "flowdeck/"),
 		MergeStrategy: fallback(strings.ToUpper(strings.TrimSpace(in.MergeStrategy)), "CREATE_MR"),
-		OwnerUID:      ownerUID,
-		OwnerName:     ownerName,
 		ProjectRules:  strings.TrimSpace(in.ProjectRules),
 	}
 	if err := s.db.Create(&proj).Error; err != nil {
@@ -148,11 +128,6 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.MergeStrategy != nil {
 		updates["merge_strategy"] = strings.ToUpper(strings.TrimSpace(*in.MergeStrategy))
-	}
-	if in.OwnerUID != nil {
-		oUID, oName := s.resolveUserLabel(*in.OwnerUID)
-		updates["owner_uid"] = oUID
-		updates["owner_name"] = oName
 	}
 	if in.ProjectRules != nil {
 		updates["project_rules"] = strings.TrimSpace(*in.ProjectRules)
@@ -241,14 +216,8 @@ func (s *Server) handleCreateTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name and graphJson are required")
 		return
 	}
-	scope := in.Scope
-	if scope != domain.ScopePersonal {
-		scope = domain.ScopeTeam
-	}
-	spaceUID := "spc_team_default"
-	if scope == domain.ScopePersonal {
-		spaceUID = "spc_personal_default"
-	}
+	scope := domain.ScopePersonal
+	spaceUID := "spc_personal_default"
 	tpl := domain.WorkflowTemplate{
 		UID:         "wft_" + uuid.NewString()[:8],
 		SpaceUID:    spaceUID,
@@ -334,14 +303,8 @@ func (s *Server) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name and contentMd are required")
 		return
 	}
-	scope := in.Scope
-	if scope != domain.ScopePersonal {
-		scope = domain.ScopeTeam
-	}
-	spaceUID := "spc_team_default"
-	if scope == domain.ScopePersonal {
-		spaceUID = "spc_personal_default"
-	}
+	scope := domain.ScopePersonal
+	spaceUID := "spc_personal_default"
 	code := strings.TrimSpace(in.Code)
 	if code == "" {
 		code = "skill-" + uuid.NewString()[:6]
@@ -397,6 +360,7 @@ func (s *Server) handleUpdateSkill(w http.ResponseWriter, r *http.Request) {
 	if len(updates) > 0 {
 		_ = s.db.Model(&sk).Updates(updates).Error
 		_ = s.db.Where("uid = ?", uid).First(&sk).Error
+		s.syncLocalCodexSkills()
 	}
 	writeOK(w, sk)
 }
@@ -408,6 +372,7 @@ func (s *Server) handleDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "skill not found")
 		return
 	}
+	s.syncLocalCodexSkills()
 	writeOK(w, map[string]any{"deleted": uid})
 }
 
@@ -423,13 +388,7 @@ func (s *Server) handleListMCPLogs(w http.ResponseWriter, r *http.Request) {
 // ==================== AI Chat Workbench ====================
 
 func (s *Server) handleListChatSessions(w http.ResponseWriter, r *http.Request) {
-	userFilter := ""
-	if s.cfg.Mode == config.ModeServer {
-		if u := auth.UserFromContext(r.Context()); u != nil {
-			userFilter = u.UID
-		}
-	}
-	list, err := s.chat.ListSessionsForUser(userFilter)
+	list, err := s.chat.ListSessions()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -439,21 +398,12 @@ func (s *Server) handleListChatSessions(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleCreateChatSession(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		BotUID     string       `json:"botUid"`
-		ProjectUID string       `json:"projectUid"`
-		Title      string       `json:"title"`
-		Scope      domain.Scope `json:"scope"`
+		BotUID     string `json:"botUid"`
+		ProjectUID string `json:"projectUid"`
+		Title      string `json:"title"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&in)
-	userUID := ""
-	if u := auth.UserFromContext(r.Context()); u != nil {
-		userUID = u.UID
-	}
-	scope := in.Scope
-	if s.cfg.Mode == config.ModeServer {
-		scope = domain.ScopeTeam
-	}
-	sess, err := s.chat.CreateSession(userUID, in.BotUID, in.ProjectUID, in.Title, scope)
+	sess, err := s.chat.CreateSession(in.BotUID, in.ProjectUID, in.Title)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -462,23 +412,6 @@ func (s *Server) handleCreateChatSession(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) ensureChatSessionAccess(w http.ResponseWriter, r *http.Request, sessionUID string) bool {
-	if s.cfg.Mode != config.ModeServer {
-		return true
-	}
-	user := auth.UserFromContext(r.Context())
-	if user == nil {
-		writeErr(w, http.StatusUnauthorized, "authentication required")
-		return false
-	}
-	var sess domain.ChatSession
-	if err := s.db.Where("uid = ?", sessionUID).First(&sess).Error; err != nil {
-		writeErr(w, http.StatusNotFound, "chat session not found")
-		return false
-	}
-	if sess.UserUID != "" && sess.UserUID != user.UID && user.Role != domain.RoleAdmin {
-		writeErr(w, http.StatusForbidden, "无权访问其他成员的私有对话")
-		return false
-	}
 	return true
 }
 
@@ -505,6 +438,9 @@ func (s *Server) handleUpdateChatSession(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleSwitchChatSessionBot(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	if !s.ensureChatSessionAccess(w, r, uid) {
+		return
+	}
 	var in struct {
 		BotUID       string `json:"botUid"`
 		CarryContext *bool  `json:"carryContext"`
@@ -578,6 +514,9 @@ func (s *Server) handleSendChatMessageAsync(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleGetActiveChatStream(w http.ResponseWriter, r *http.Request) {
 	uid := strings.TrimSpace(r.PathValue("uid"))
+	if !s.ensureChatSessionAccess(w, r, uid) {
+		return
+	}
 	writeOK(w, map[string]any{
 		"active": s.chat.GetActiveStream(uid),
 	})
@@ -585,6 +524,9 @@ func (s *Server) handleGetActiveChatStream(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleStopChatStream(w http.ResponseWriter, r *http.Request) {
 	uid := strings.TrimSpace(r.PathValue("uid"))
+	if !s.ensureChatSessionAccess(w, r, uid) {
+		return
+	}
 	stopped := s.chat.StopActiveStream(uid)
 	writeOK(w, map[string]any{"stopped": stopped})
 }
@@ -666,6 +608,9 @@ func (s *Server) handleListChatMessages(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleSendChatMessage(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	if !s.ensureChatSessionAccess(w, r, uid) {
+		return
+	}
 	var in struct {
 		Content string `json:"content"`
 		DryRun  bool   `json:"dryRun"`
@@ -740,14 +685,8 @@ func (s *Server) handleCreateAutopilot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name and runbook are required")
 		return
 	}
-	scope := in.Scope
-	if scope != domain.ScopePersonal {
-		scope = domain.ScopeTeam
-	}
-	spaceUID := "spc_team_default"
-	if scope == domain.ScopePersonal {
-		spaceUID = "spc_personal_default"
-	}
+	scope := domain.ScopePersonal
+	spaceUID := "spc_personal_default"
 	var bot domain.BotAgent
 	if strings.TrimSpace(in.BotUID) != "" {
 		_ = s.db.Where("uid = ?", in.BotUID).First(&bot).Error

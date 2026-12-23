@@ -80,7 +80,7 @@ func (r *Registry) Resolve(kind domain.ExecutorKind, dryRun bool) (AgentExecutor
 	}
 	exec, ok := r.executors[kind]
 	if !ok {
-		return nil, fmt.Errorf("unsupported executor kind %q (remote_runner requires M2 WebSocket Hub; enable dry-run to preview locally)", kind)
+		return nil, fmt.Errorf("unsupported executor kind %q", kind)
 	}
 	return exec, nil
 }

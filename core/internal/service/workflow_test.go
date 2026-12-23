@@ -101,23 +101,6 @@ func TestWorkflowThreeStageRejectLoopAndPromote(t *testing.T) {
 	if approvedRun.Status != "APPROVED" {
 		t.Fatalf("expected APPROVED, got %s", approvedRun.Status)
 	}
-
-	// 5. Promote Personal Requirement + Artifacts to Team Space
-	teamReq, promotedArts, err := svc.PromoteRequirement(personalReq.UID, "")
-	if err != nil {
-		t.Fatalf("PromoteRequirement failed: %v", err)
-	}
-	if teamReq.Scope != domain.ScopeTeam || teamReq.OriginUID != personalReq.UID {
-		t.Fatalf("unexpected promoted req: %+v", teamReq)
-	}
-	if promotedArts == 0 {
-		t.Fatalf("expected artifacts to be converged into Team space")
-	}
-	var teamArtCount int64
-	db.Model(&domain.Artifact{}).Where("requirement_uid = ? AND scope = ?", teamReq.UID, domain.ScopeTeam).Count(&teamArtCount)
-	if int(teamArtCount) != promotedArts {
-		t.Fatalf("expected %d team artifacts, got %d", promotedArts, teamArtCount)
-	}
 }
 
 func TestWorkflowParallelFanOutFanIn(t *testing.T) {
@@ -168,8 +151,8 @@ func TestWorkflowAutoGateRetryLoop(t *testing.T) {
 	// Custom template: auto_gate fails on first execution (creates marker file), then succeeds on second attempt after looping back to implement!
 	tpl := domain.WorkflowTemplate{
 		UID:       "wft_test_retry",
-		SpaceUID:  "spc_team_default",
-		Scope:     domain.ScopeTeam,
+		SpaceUID:  "spc_personal_default",
+		Scope:     domain.ScopePersonal,
 		Name:      "Auto-Gate Retry Verification",
 		GraphJSON: `{"nodes":[{"key":"implement","name":"编码实现","type":"ai","role":"local-coder","captureDiff":true},{"key":"unit_test","name":"单元测试门禁","type":"auto_gate","cmd":"if [ -f .gate_passed ]; then echo TESTS_OK; else touch .gate_passed; echo FAIL_MISSING_EDGE_CASE >&2; exit 1; fi","maxRetries":2,"retryTarget":"implement"}]}`,
 	}

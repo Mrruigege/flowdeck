@@ -120,22 +120,6 @@ type StageBottleneckStat struct {
 	AvgDurationMs int64  `json:"avgDurationMs"`
 }
 
-type MemberUsageStat struct {
-	UserUID          string  `json:"userUid"`
-	Username         string  `json:"username"`
-	DisplayName      string  `json:"displayName"`
-	Role             string  `json:"role"`
-	AssignedReqs     int     `json:"assignedReqs"`
-	DoneReqs         int     `json:"doneReqs"`
-	WaitingReqs      int     `json:"waitingReqs"`
-	RunningReqs      int     `json:"runningReqs"`
-	Calls            int     `json:"calls"`
-	PromptTokens     int     `json:"promptTokens"`
-	CompletionTokens int     `json:"completionTokens"`
-	TotalTokens      int     `json:"totalTokens"`
-	EstimatedCostUSD float64 `json:"estimatedCostUsd"`
-}
-
 type AnalyticsOverview struct {
 	WindowDays        int                   `json:"windowDays"`
 	TotalRequirements int                   `json:"totalRequirements"`
@@ -158,7 +142,6 @@ type AnalyticsOverview struct {
 	EstimatedCostUSD  float64               `json:"estimatedCostUsd"`
 	TodayCostUSD      float64               `json:"todayCostUsd"`
 	UnreadInbox       int64                 `json:"unreadInbox"`
-	OnlineRunners     int64                 `json:"onlineRunners"`
 	MCPTotalCalls     int64                 `json:"mcpTotalCalls"`
 	MCPSuccessCalls   int64                 `json:"mcpSuccessCalls"`
 	MCPAvgLatencyMs   int64                 `json:"mcpAvgLatencyMs"`
@@ -166,7 +149,6 @@ type AnalyticsOverview struct {
 	ModelStats        []ModelUsageStat      `json:"modelStats"`
 	SourceBreakdown   []SourceUsageStat     `json:"sourceBreakdown"`
 	ProjectStats      []ProjectUsageStat    `json:"projectStats"`
-	MemberStats       []MemberUsageStat     `json:"memberStats"`
 	DailyUsage        []DailyUsagePoint     `json:"dailyUsage"`
 	MCPTopTools       []MCPToolUsageStat    `json:"mcpTopTools"`
 	RecentCalls       []RecentUsageRecord   `json:"recentCalls"`
@@ -265,7 +247,6 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 		ModelStats:       []ModelUsageStat{},
 		SourceBreakdown:  []SourceUsageStat{},
 		ProjectStats:     []ProjectUsageStat{},
-		MemberStats:      []MemberUsageStat{},
 		DailyUsage:       []DailyUsagePoint{},
 		MCPTopTools:      []MCPToolUsageStat{},
 		RecentCalls:      []RecentUsageRecord{},
@@ -273,49 +254,6 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 	}
 
 	// Lookup tables for clean labels
-	var users []domain.User
-	_ = db.Order("id ASC").Find(&users).Error
-	userByUID := map[string]domain.User{}
-	userByLowerName := map[string]domain.User{}
-	memberMap := map[string]*MemberUsageStat{}
-	for _, u := range users {
-		userByUID[u.UID] = u
-		if u.Username != "" {
-			userByLowerName[strings.ToLower(strings.TrimSpace(u.Username))] = u
-		}
-		if u.DisplayName != "" {
-			userByLowerName[strings.ToLower(strings.TrimSpace(u.DisplayName))] = u
-		}
-		memberMap[u.UID] = &MemberUsageStat{
-			UserUID:     u.UID,
-			Username:    u.Username,
-			DisplayName: fallback(strings.TrimSpace(u.DisplayName), u.Username),
-			Role:        string(u.Role),
-		}
-	}
-	resolveMember := func(userUID, fallbackName string) *MemberUsageStat {
-		uid := strings.TrimSpace(userUID)
-		if uid != "" {
-			if m, ok := memberMap[uid]; ok {
-				return m
-			}
-			m := &MemberUsageStat{
-				UserUID:     uid,
-				Username:    fallback(strings.TrimSpace(fallbackName), uid),
-				DisplayName: fallback(strings.TrimSpace(fallbackName), uid),
-			}
-			memberMap[uid] = m
-			return m
-		}
-		name := strings.TrimSpace(fallbackName)
-		if name != "" {
-			if u, ok := userByLowerName[strings.ToLower(name)]; ok {
-				return memberMap[u.UID]
-			}
-		}
-		return nil
-	}
-
 	var projects []domain.Project
 	_ = db.Find(&projects).Error
 	projNameByUID := map[string]string{}
@@ -347,29 +285,6 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 			out.WaitingReview++
 		case "RUNNING":
 			out.RunningCount++
-		}
-		mStat := resolveMember(r.AssigneeUID, r.Assignee)
-		if mStat == nil && len(users) > 0 {
-			mStat = memberMap["_unassigned"]
-			if mStat == nil {
-				mStat = &MemberUsageStat{
-					UserUID:     "_unassigned",
-					Username:    "unassigned",
-					DisplayName: "未分配 / 历史需求",
-				}
-				memberMap["_unassigned"] = mStat
-			}
-		}
-		if mStat != nil {
-			mStat.AssignedReqs++
-			switch r.Status {
-			case "DONE":
-				mStat.DoneReqs++
-			case "WAITING_REVIEW":
-				mStat.WaitingReqs++
-			case "RUNNING":
-				mStat.RunningReqs++
-			}
 		}
 	}
 	if out.TotalRequirements > 0 {
@@ -462,7 +377,6 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 
 	recordCall := func(
 		recID, source, botUID, botName, execKind, provider, model, projUID, contextTitle, status string,
-		memberUID, memberFallback string,
 		promptTokens, compTokens int,
 		durMs int64,
 		ts time.Time,
@@ -634,15 +548,6 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 		pAcc.TotalTokens += tot
 		pAcc.EstimatedCostUSD += cost
 
-		// Member bucket
-		if mAcc := resolveMember(memberUID, memberFallback); mAcc != nil {
-			mAcc.Calls++
-			mAcc.PromptTokens += promptTokens
-			mAcc.CompletionTokens += compTokens
-			mAcc.TotalTokens += tot
-			mAcc.EstimatedCostUSD += cost
-		}
-
 		srcLabel := source
 		if src, ok := sourceMap[source]; ok {
 			srcLabel = src.Label
@@ -674,13 +579,11 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 		if st.StartedAt != nil && !st.StartedAt.IsZero() {
 			ts = *st.StartedAt
 		}
-		var projUID, ctxTitle, memberUID, memberFallback string
+		var projUID, ctxTitle string
 		if rn, ok := runByUID[st.RunUID]; ok {
 			if rq, ok := reqByUID[rn.RequirementUID]; ok {
 				projUID = rq.ProjectUID
 				ctxTitle = rq.Title + " · " + st.NodeName
-				memberUID = fallback(rq.AssigneeUID, rq.CreatorUID)
-				memberFallback = fallback(rq.Assignee, rq.CreatorName)
 			}
 		}
 		if ctxTitle == "" {
@@ -688,7 +591,7 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 		}
 		recordCall(
 			st.UID, "pipeline", st.BotUID, st.BotName, string(st.ExecutorKind), st.Provider, st.Model,
-			projUID, ctxTitle, st.Status, memberUID, memberFallback, st.PromptTokens, st.CompletionTokens, st.DurationMs, ts,
+			projUID, ctxTitle, st.Status, st.PromptTokens, st.CompletionTokens, st.DurationMs, ts,
 		)
 
 		if inWindow(ts) {
@@ -718,7 +621,7 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 		b := botByUID[botUID]
 		recordCall(
 			m.UID, "chat", botUID, botName, string(b.ExecutorKind), b.Provider, fallback(m.ModelName, b.Model),
-			sess.ProjectUID, sess.Title, m.Status, sess.UserUID, "", m.PromptTokens, m.CompletionTokens, m.ElapsedMs, m.CreatedAt,
+			sess.ProjectUID, sess.Title, m.Status, m.PromptTokens, m.CompletionTokens, m.ElapsedMs, m.CreatedAt,
 		)
 	}
 
@@ -745,7 +648,6 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 		recordCall(
 			gm.UID, "group_mention", gm.BotUID, gm.SenderName, gm.ExecutorKind, meta.Provider, meta.Model,
 			rq.ProjectUID, rq.Title, fallback(meta.Status, "DONE"),
-			fallback(rq.AssigneeUID, rq.CreatorUID), fallback(rq.Assignee, rq.CreatorName),
 			meta.PromptTokens, meta.CompletionTokens, meta.DurationMs, gm.CreatedAt,
 		)
 	}
@@ -762,7 +664,7 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 		}
 		recordCall(
 			r.UID, "autopilot", job.BotUID, fallback(job.BotName, b.Name), string(b.ExecutorKind), b.Provider, b.Model,
-			job.ProjectUID, fallback(job.Name, r.JobUID), r.Status, "", "", r.PromptTokens, r.CompletionTokens, r.DurationMs, ts,
+			job.ProjectUID, fallback(job.Name, r.JobUID), r.Status, r.PromptTokens, r.CompletionTokens, r.DurationMs, ts,
 		)
 	}
 
@@ -816,25 +718,6 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 			return out.ProjectStats[i].TotalTokens > out.ProjectStats[j].TotalTokens
 		}
 		return out.ProjectStats[i].Calls > out.ProjectStats[j].Calls
-	})
-
-	for _, m := range memberMap {
-		out.MemberStats = append(out.MemberStats, *m)
-	}
-	sort.Slice(out.MemberStats, func(i, j int) bool {
-		if (out.MemberStats[i].UserUID == "_unassigned") != (out.MemberStats[j].UserUID == "_unassigned") {
-			return out.MemberStats[i].UserUID != "_unassigned"
-		}
-		if out.MemberStats[i].TotalTokens != out.MemberStats[j].TotalTokens {
-			return out.MemberStats[i].TotalTokens > out.MemberStats[j].TotalTokens
-		}
-		if out.MemberStats[i].AssignedReqs != out.MemberStats[j].AssignedReqs {
-			return out.MemberStats[i].AssignedReqs > out.MemberStats[j].AssignedReqs
-		}
-		if out.MemberStats[i].Calls != out.MemberStats[j].Calls {
-			return out.MemberStats[i].Calls > out.MemberStats[j].Calls
-		}
-		return out.MemberStats[i].DisplayName < out.MemberStats[j].DisplayName
 	})
 
 	for _, acc := range stageMap {
@@ -903,7 +786,6 @@ func ComputeAnalyticsWithWindow(db *gorm.DB, windowDays int) (*AnalyticsOverview
 	}
 
 	db.Model(&domain.InboxItem{}).Where("status = ?", "UNREAD").Count(&out.UnreadInbox)
-	db.Model(&domain.RunnerNode{}).Where("status IN ?", []string{"ONLINE", "BUSY"}).Count(&out.OnlineRunners)
 
 	return out, nil
 }

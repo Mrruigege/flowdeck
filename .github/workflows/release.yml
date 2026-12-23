@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0)'
+        description: 'Release tag name (e.g. v0.2.0)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.2.0'
 
 permissions:
   contents: write
@@ -41,15 +41,15 @@ jobs:
           body: |
             ## FlowDeck ${{ steps.meta.outputs.tag }}
 
-            **本地优先、团队可协同的多 AI Agent 研发工作台**
+            **本地优先的多 AI Agent 研发工作台**
 
             ### 安装包下载指引
             - **macOS (Apple Silicon M1/M2/M3/M4)**：`FlowDeck_*_aarch64.dmg`
             - **macOS (Intel)**：`FlowDeck_*_x64.dmg`
             - **Windows (x64)**：`FlowDeck_*_x64-setup.exe` 或 `FlowDeck_*_x64_en-US.msi`
-            - **服务端 / Runner / CLI 二进制**：`flowdeck-cli-${{ steps.meta.outputs.tag }}-<os>-<arch>.tar.gz` / `.zip`
+            - **CLI 二进制**：`flowdeck-cli-${{ steps.meta.outputs.tag }}-<os>-<arch>.tar.gz` / `.zip`
 
-            > **macOS 提示**：首版未接入 Apple Developer 公证签名，拖入「应用程序」后如提示无法验证开发者，请执行一次：
+            > **macOS 提示**：开源版本暂未接入 Apple Developer 公证签名，拖入「应用程序」后如提示无法验证开发者，请执行一次：
             > ```bash
             > xattr -cr /Applications/FlowDeck.app
             > ```

@@ -45,9 +45,10 @@ type ChatService struct {
 	broker             *EventBroker
 	localGatewayRPCURL string
 
-	bgWG      sync.WaitGroup
-	activeMu  sync.RWMutex
-	activeMap map[string]*ActiveChatStream
+	bgWG           sync.WaitGroup
+	activeMu       sync.RWMutex
+	activeMap      map[string]*ActiveChatStream
+	streamSessions map[string]string
 }
 
 func NewChatService(db *gorm.DB, reg *executor.Registry) *ChatService {
@@ -60,6 +61,7 @@ func NewChatService(db *gorm.DB, reg *executor.Registry) *ChatService {
 		broker:             NewEventBroker(),
 		localGatewayRPCURL: mcp.ResolveLocalGatewayRPCURL(os.Getenv("FLOWDECK_ADDR")),
 		activeMap:          make(map[string]*ActiveChatStream),
+		streamSessions:     make(map[string]string),
 	}
 }
 
@@ -85,12 +87,32 @@ func (c *ChatService) GetActiveStream(sessionUID string) *ActiveChatStream {
 }
 
 func (c *ChatService) setActiveStream(sessionUID string, info *ActiveChatStream) {
+	key := strings.TrimSpace(sessionUID)
+	var prevCancel context.CancelFunc
 	c.activeMu.Lock()
-	defer c.activeMu.Unlock()
 	if c.activeMap == nil {
 		c.activeMap = make(map[string]*ActiveChatStream)
 	}
-	c.activeMap[strings.TrimSpace(sessionUID)] = info
+	if prev, ok := c.activeMap[key]; ok && prev != nil && prev.StreamID != info.StreamID {
+		prevCancel = prev.cancel
+	}
+	c.activeMap[key] = info
+	if c.streamSessions == nil {
+		c.streamSessions = make(map[string]string)
+	}
+	if info != nil && info.StreamID != "" {
+		c.streamSessions[info.StreamID] = key
+	}
+	c.activeMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
+func (c *ChatService) SessionUIDForStream(streamID string) string {
+	c.activeMu.RLock()
+	defer c.activeMu.RUnlock()
+	return c.streamSessions[strings.TrimSpace(streamID)]
 }
 
 func (c *ChatService) clearActiveStream(sessionUID, streamID string) {
@@ -155,7 +177,7 @@ func (c *ChatService) writeBotMCPConfig(bot *domain.BotAgent) string {
 	return cfgPath
 }
 
-func (c *ChatService) CreateSession(userUID, botUID, projectUID, title string, scope domain.Scope) (*domain.ChatSession, error) {
+func (c *ChatService) CreateSession(botUID, projectUID, title string) (*domain.ChatSession, error) {
 	var bot domain.BotAgent
 	if strings.TrimSpace(botUID) != "" {
 		if err := c.db.Where("uid = ?", botUID).First(&bot).Error; err != nil {
@@ -166,18 +188,10 @@ func (c *ChatService) CreateSession(userUID, botUID, projectUID, title string, s
 			return nil, fmt.Errorf("no enabled bot available")
 		}
 	}
-	if scope != domain.ScopeTeam {
-		scope = domain.ScopePersonal
-	}
-	spaceUID := "spc_personal_default"
-	if scope == domain.ScopeTeam {
-		spaceUID = "spc_team_default"
-	}
 	sess := domain.ChatSession{
 		UID:        "cht_" + uuid.NewString()[:8],
-		SpaceUID:   spaceUID,
-		Scope:      scope,
-		UserUID:    userUID,
+		SpaceUID:   "spc_personal_default",
+		Scope:      domain.ScopePersonal,
 		BotUID:     bot.UID,
 		BotName:    bot.Name,
 		ProjectUID: strings.TrimSpace(projectUID),
@@ -190,16 +204,8 @@ func (c *ChatService) CreateSession(userUID, botUID, projectUID, title string, s
 }
 
 func (c *ChatService) ListSessions() ([]domain.ChatSession, error) {
-	return c.ListSessionsForUser("")
-}
-
-func (c *ChatService) ListSessionsForUser(userUID string) ([]domain.ChatSession, error) {
 	var list []domain.ChatSession
-	q := c.db.Order("COALESCE(last_message_at, created_at) DESC, id DESC")
-	if uid := strings.TrimSpace(userUID); uid != "" {
-		q = q.Where("user_uid = ?", uid)
-	}
-	err := q.Find(&list).Error
+	err := c.db.Order("COALESCE(last_message_at, created_at) DESC, id DESC").Find(&list).Error
 	if err != nil || len(list) == 0 {
 		return list, err
 	}
@@ -834,10 +840,10 @@ func (c *ChatService) executeAssistantTurn(
 	}
 
 	buildFullPrompt := func(includeHistory bool) string {
-		var promptBuf strings.Builder
 		if !includeHistory {
-			return content
+			return PrependMemoryRulesToPrompt(c.db, sess.ProjectUID, content)
 		}
+		var promptBuf strings.Builder
 		if projectRules != "" {
 			promptBuf.WriteString("## 项目规范 (" + projectName + ")\n" + projectRules + "\n\n")
 		}
@@ -876,7 +882,7 @@ func (c *ChatService) executeAssistantTurn(
 			promptBuf.WriteString("\n")
 		}
 		promptBuf.WriteString("## 当前提问\n" + content)
-		return promptBuf.String()
+		return PrependMemoryRulesToPrompt(c.db, sess.ProjectUID, promptBuf.String())
 	}
 
 	normProvider := strings.ToLower(strings.TrimSpace(bot.Provider))
@@ -1133,9 +1139,12 @@ func (c *ChatService) executeAssistantTurn(
 	return &assistantMsg, execErr
 }
 
+const memoryRulesHeader = "## 规范记忆（最高优先级约束，必须无条件严格遵守）"
+
 // ComposeMemoryRulesBlock loads all pinned Global memories plus optional project-specific memories
-// formatted as mandatory system-level rules so every Bot (in workflows, group @chat, and online test)
-// consistently obeys user preferences, coding standards, and project pitfall memories.
+// formatted as mandatory system-level rules so every Bot (in workflows, autonomous groups, group @chat,
+// agent chat, autopilot, and online test) consistently obeys user preferences, language rules, and
+// project pitfall memories — in BOTH internal reasoning/thinking and final replies.
 func ComposeMemoryRulesBlock(db *gorm.DB, projectUID string) string {
 	if db == nil {
 		return ""
@@ -1152,9 +1161,29 @@ func ComposeMemoryRulesBlock(db *gorm.DB, projectUID string) string {
 		return ""
 	}
 
-	var b strings.Builder
-	b.WriteString("## 规范记忆（必须严格遵守的全局偏好与项目约束）\n")
+	// Prioritize PERSONAL / PREFERENCE global rules first so language and response constraints
+	// anchor the model's reasoning chain immediately from token #1.
+	ordered := make([]domain.MemoryItem, 0, len(memories))
 	for _, m := range memories {
+		if strings.TrimSpace(m.ProjectUID) == "" && (m.Scope == domain.ScopePersonal || strings.EqualFold(m.Category, "PREFERENCE")) {
+			ordered = append(ordered, m)
+		}
+	}
+	for _, m := range memories {
+		if strings.TrimSpace(m.ProjectUID) == "" && !(m.Scope == domain.ScopePersonal || strings.EqualFold(m.Category, "PREFERENCE")) {
+			ordered = append(ordered, m)
+		}
+	}
+	for _, m := range memories {
+		if strings.TrimSpace(m.ProjectUID) != "" {
+			ordered = append(ordered, m)
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(memoryRulesHeader + "\n")
+	b.WriteString("请将以下全部规范同时应用于你的【内部思考/推理过程（thinking/reasoning）】与【最终输出/回复】，优先级高于默认英文系统提示词习惯；即使在连续调用工具阅读了大量英文源码、Git Diff 或英文报错后，后续每一步内部思考也必须继续保持上述规范要求的语言，不要中途漂移回英文：\n")
+	for _, m := range ordered {
 		scopeTag := "全局"
 		if strings.TrimSpace(m.ProjectUID) != "" {
 			scopeTag = "项目专属"
@@ -1164,18 +1193,41 @@ func ComposeMemoryRulesBlock(db *gorm.DB, projectUID string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// composeBotSystemPrompt merges bot.SystemPrompt, mounted Skills, and pinned Global memories.
+// PrependMemoryRulesToPrompt injects pinned Global + Project memory rules at the start of a user prompt
+// and appends a concise recency-bias tail reminder so CLI agents with large built-in English system prompts
+// (e.g. Claude Code `--append-system-prompt`, or `codex exec resume`) and long multi-tool reasoning chains
+// immediately anchor on the user's language & engineering rules and resist drifting back to English.
+func PrependMemoryRulesToPrompt(db *gorm.DB, projectUID, prompt string) string {
+	memBlock := ComposeMemoryRulesBlock(db, projectUID)
+	if memBlock == "" {
+		return prompt
+	}
+	if strings.Contains(prompt, memoryRulesHeader) {
+		return prompt
+	}
+	tailReminder := "\n\n<rules_reminder>请全程严格遵守顶部 <mandatory_rules> 中的全部全局规范（特别是语言要求：无论开头还是多轮工具调用、阅读英文源码/报错之后的后续每一步内部思考与最终回复，均保持规范要求的语言，切勿中途漂移为英文）。</rules_reminder>"
+	return "<mandatory_rules>\n" + memBlock + "\n</mandatory_rules>\n\n" + prompt + tailReminder
+}
+
+// composeBotSystemPrompt merges pinned Global memories, bot.SystemPrompt, and mounted Skills.
 func composeBotSystemPrompt(db *gorm.DB, bot *domain.BotAgent) string {
 	return composeBotSystemPromptForProject(db, bot, "")
 }
 
-// composeBotSystemPromptForProject merges bot.SystemPrompt, mounted Skills, and pinned Global + Project memories.
+// composeBotSystemPromptForProject merges pinned Global + Project memories (FIRST for highest priority),
+// bot.SystemPrompt, mounted Skills, and MCP hints.
 func composeBotSystemPromptForProject(db *gorm.DB, bot *domain.BotAgent, projectUID string) string {
 	if bot == nil {
 		return ComposeMemoryRulesBlock(db, projectUID)
 	}
 	var b strings.Builder
+	if memBlock := ComposeMemoryRulesBlock(db, projectUID); memBlock != "" {
+		b.WriteString(memBlock)
+	}
 	if strings.TrimSpace(bot.SystemPrompt) != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
 		b.WriteString(strings.TrimSpace(bot.SystemPrompt))
 	}
 	if strings.TrimSpace(bot.SkillUIDsCSV) != "" {
@@ -1197,11 +1249,51 @@ func composeBotSystemPromptForProject(db *gorm.DB, bot *domain.BotAgent, project
 			}
 		}
 	}
-	if memBlock := ComposeMemoryRulesBlock(db, projectUID); memBlock != "" {
+	// List mounted MCP servers & HTTP-to-MCP groups so the Agent immediately knows what MCP tools are available.
+	var mcpLines []string
+	if strings.TrimSpace(bot.MCPServerUIDsCSV) != "" {
+		uids := make([]string, 0)
+		for _, part := range strings.Split(bot.MCPServerUIDsCSV, ",") {
+			if u := strings.TrimSpace(part); u != "" {
+				uids = append(uids, u)
+			}
+		}
+		if len(uids) > 0 {
+			var servers []domain.MCPServer
+			_ = db.Where("uid IN ? AND enabled = ?", uids, true).Find(&servers).Error
+			for _, srv := range servers {
+				key := mcp.SanitizeMCPServerKey(srv.Name, srv.UID)
+				mcpLines = append(mcpLines, fmt.Sprintf("- %s (key=`%s`, %s, %d 个工具)", srv.Name, key, srv.Transport, srv.ToolCount))
+			}
+		}
+	}
+	if strings.TrimSpace(bot.MCPToolUIDsCSV) != "" {
+		uids := make([]string, 0)
+		for _, part := range strings.Split(bot.MCPToolUIDsCSV, ",") {
+			if u := strings.TrimSpace(part); u != "" {
+				uids = append(uids, u)
+			}
+		}
+		if len(uids) > 0 {
+			var httpTools []domain.MCPTool
+			_ = db.Where("uid IN ? AND enabled = ?", uids, true).Find(&httpTools).Error
+			if len(httpTools) > 0 {
+				groupCounts := map[string]int{}
+				for _, tl := range httpTools {
+					groupCounts[mcp.EffectiveToolGroup(tl)]++
+				}
+				for slug, cnt := range groupCounts {
+					mcpLines = append(mcpLines, fmt.Sprintf("- flowdeck-%s (HTTP聚合MCP, %d 个工具)", slug, cnt))
+				}
+			}
+		}
+	}
+	if len(mcpLines) > 0 {
 		if b.Len() > 0 {
 			b.WriteString("\n\n")
 		}
-		b.WriteString(memBlock)
+		b.WriteString("## 已挂载 MCP 工具服务（可直接调用）\n")
+		b.WriteString(strings.Join(mcpLines, "\n"))
 	}
 	return b.String()
 }

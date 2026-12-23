@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,21 +18,11 @@ import (
 )
 
 type ResolvedCapabilities struct {
-	TeamServerURL      string                   `json:"teamServerUrl,omitempty"`
 	Skills             []domain.SkillDefinition `json:"skills"`
 	MCPTools           []domain.MCPTool         `json:"mcpTools"`
 	Memories           []domain.MemoryItem      `json:"memories"`
 	GeneratedContextMD string                   `json:"generatedContextMd"`
 	GeneratedMCPJSON   string                   `json:"generatedMcpJson"`
-}
-
-type TeamSyncResult struct {
-	ServerURL      string `json:"serverUrl"`
-	SyncedSkills   int    `json:"syncedSkills"`
-	SyncedMCPTools int    `json:"syncedMcpTools"`
-	SyncedMemories int    `json:"syncedMemories"`
-	SyncedProjects int    `json:"syncedProjects"`
-	SyncedAt       string `json:"syncedAt"`
 }
 
 type SessionSnapshot struct {
@@ -42,14 +31,12 @@ type SessionSnapshot struct {
 	Comments []domain.DiffComment    `json:"comments"`
 }
 
-// WorkspaceService powers the local Orca-style Worktree workbench AND its integration with Team Control Plane
-// (Capability Pull/Overlay, Task Checkout Team->Local, and Session Publish Local->Team).
+// WorkspaceService powers the local Worktree workbench.
 type WorkspaceService struct {
 	db       *gorm.DB
 	dataDir  string
 	wtMgr    *worktree.Manager
 	registry *executor.Registry
-	client   *http.Client
 }
 
 func NewWorkspaceService(db *gorm.DB, dataDir string, reg *executor.Registry) *WorkspaceService {
@@ -61,7 +48,6 @@ func NewWorkspaceService(db *gorm.DB, dataDir string, reg *executor.Registry) *W
 		dataDir:  dataDir,
 		wtMgr:    worktree.NewManager(dataDir),
 		registry: reg,
-		client:   &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
@@ -122,7 +108,7 @@ type CreateSessionInput struct {
 	ExtraContextMD  string `json:"extraContextMd"`
 }
 
-func (w *WorkspaceService) CreateSession(ctx context.Context, in CreateSessionInput, localAddr, teamURL string) (*domain.WorkspaceSession, error) {
+func (w *WorkspaceService) CreateSession(ctx context.Context, in CreateSessionInput, localAddr string) (*domain.WorkspaceSession, error) {
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = "Worktree " + time.Now().Format("15:04")
@@ -154,8 +140,8 @@ func (w *WorkspaceService) CreateSession(ctx context.Context, in CreateSessionIn
 		return nil, fmt.Errorf("create worktree: %w", err)
 	}
 
-	// Materialize merged Team Baseline + Local Overlay into `.flowdeck/` (git-excluded!)
-	resolved := w.GetResolvedCapabilities(localAddr, teamURL)
+	// Materialize local capability overlay into `.flowdeck/` (git-excluded!)
+	resolved := w.GetResolvedCapabilities(localAddr)
 	ctxMD := resolved.GeneratedContextMD
 	if strings.TrimSpace(in.ExtraContextMD) != "" {
 		ctxMD = in.ExtraContextMD + "\n\n---\n\n" + ctxMD
@@ -271,7 +257,7 @@ func (w *WorkspaceService) RunSessionAgent(
 	ctx context.Context,
 	sessUID, botUID, userPrompt string,
 	dryRun bool,
-	localAddr, teamURL string,
+	localAddr string,
 	emit func(executor.StreamEvent),
 ) (string, error) {
 	sess, err := w.GetSession(sessUID)
@@ -286,7 +272,7 @@ func (w *WorkspaceService) RunSessionAgent(
 		_ = w.db.Where("enabled = ?", true).Order("id ASC").First(&bot).Error
 	}
 
-	resolved := w.GetResolvedCapabilities(localAddr, teamURL)
+	resolved := w.GetResolvedCapabilities(localAddr)
 	_ = w.wtMgr.WriteContextOverlay(ctx, sess.WorktreePath, resolved.GeneratedContextMD, resolved.GeneratedMCPJSON)
 
 	var comments []domain.DiffComment
@@ -316,7 +302,7 @@ func (w *WorkspaceService) RunSessionAgent(
 		RunUID:       sess.UID,
 		NodeKey:      "implement",
 		NodeName:     sess.Title,
-		Prompt:       promptBuf.String(),
+		Prompt:       PrependMemoryRulesToPrompt(w.db, "", promptBuf.String()),
 		WorkDir:      sess.WorktreePath,
 		SystemPrompt: composeBotSystemPrompt(w.db, &bot) + "\n\n" + resolved.GeneratedContextMD,
 		Provider:     bot.Provider,
@@ -336,37 +322,31 @@ func (w *WorkspaceService) RunSessionAgent(
 	return strings.TrimSpace(out.String()), err
 }
 
-// ==================== Team <-> Local Integration (Sync, Overlay, Checkout, Publish) ====================
-
-// GetResolvedCapabilities computes the live merged Team Baseline + Local Personal Overlay.
-func (w *WorkspaceService) GetResolvedCapabilities(localAddr, teamURL string) ResolvedCapabilities {
+// GetResolvedCapabilities computes the live local Skills, MCP tools, and pinned Memories overlay.
+func (w *WorkspaceService) GetResolvedCapabilities(localAddr string) ResolvedCapabilities {
 	var skills []domain.SkillDefinition
-	_ = w.db.Where("enabled = ?", true).Order("CASE WHEN scope = 'TEAM' THEN 0 ELSE 1 END, id ASC").Find(&skills).Error
+	_ = w.db.Where("enabled = ?", true).Order("id ASC").Find(&skills).Error
 
 	var tools []domain.MCPTool
-	_ = w.db.Where("enabled = ?", true).Order("CASE WHEN scope = 'TEAM' THEN 0 ELSE 1 END, id ASC").Find(&tools).Error
+	_ = w.db.Where("enabled = ?", true).Order("id ASC").Find(&tools).Error
 
 	var memories []domain.MemoryItem
 	_ = w.db.Where("pinned = ?", true).
-		Order("CASE WHEN layer = 'TEAM_GLOBAL' THEN 0 WHEN layer = 'TEAM_PROJECT' THEN 1 ELSE 2 END, id ASC").
+		Order("id ASC").
 		Find(&memories).Error
 
 	var ctxBuf strings.Builder
-	ctxBuf.WriteString("# FlowDeck Resolved Runtime Context (Team Baseline + Local Overlay)\n")
+	ctxBuf.WriteString("# FlowDeck Resolved Runtime Context\n")
 	if len(memories) > 0 {
-		ctxBuf.WriteString("\n## Layered Memories (TEAM_GLOBAL -> TEAM_PROJECT -> PERSONAL)\n")
+		ctxBuf.WriteString("\n## Memories\n")
 		for _, m := range memories {
-			ctxBuf.WriteString(fmt.Sprintf("- **[%s]** %s: %s\n", fallback(m.Layer, string(m.Scope)), m.Title, m.Content))
+			ctxBuf.WriteString(fmt.Sprintf("- %s: %s\n", m.Title, m.Content))
 		}
 	}
 	if len(skills) > 0 {
 		ctxBuf.WriteString("\n## Active Skills\n")
 		for _, sk := range skills {
-			origin := "Local"
-			if sk.Scope == domain.ScopeTeam || sk.TeamSynced {
-				origin = "Team"
-			}
-			ctxBuf.WriteString(fmt.Sprintf("\n### [%s] %s (`%s`)\n%s\n", origin, sk.Name, sk.Code, sk.ContentMd))
+			ctxBuf.WriteString(fmt.Sprintf("\n### %s (`%s`)\n%s\n", sk.Name, sk.Code, sk.ContentMd))
 		}
 	}
 
@@ -376,265 +356,15 @@ func (w *WorkspaceService) GetResolvedCapabilities(localAddr, teamURL string) Re
 			"url":  fmt.Sprintf("http://%s/api/v1/mcp/rpc", fallback(localAddr, "127.0.0.1:18420")),
 		},
 	}
-	if strings.TrimSpace(teamURL) != "" {
-		mcpServers["flowdeck-team"] = map[string]any{
-			"type": "http",
-			"url":  strings.TrimRight(teamURL, "/") + "/api/v1/mcp/rpc",
-		}
-	}
 	mcpBytes, _ := json.MarshalIndent(map[string]any{"mcpServers": mcpServers}, "", "  ")
 
 	return ResolvedCapabilities{
-		TeamServerURL:      teamURL,
 		Skills:             skills,
 		MCPTools:           tools,
 		Memories:           memories,
 		GeneratedContextMD: ctxBuf.String(),
 		GeneratedMCPJSON:   string(mcpBytes),
 	}
-}
-
-// SyncFromTeam pulls Team-governed Skills, MCP tools, Memories, and Projects into local read-only baseline cache.
-func (w *WorkspaceService) SyncFromTeam(ctx context.Context, serverURL, token string) (*TeamSyncResult, error) {
-	base := strings.TrimRight(strings.TrimSpace(serverURL), "/")
-	if base == "" {
-		return nil, fmt.Errorf("team server URL is empty")
-	}
-
-	res := &TeamSyncResult{
-		ServerURL: base,
-		SyncedAt:  time.Now().UTC().Format(time.RFC3339),
-	}
-
-	var teamSkills []domain.SkillDefinition
-	if err := w.fetchJSON(ctx, base+"/api/v1/skills", token, &teamSkills); err == nil {
-		for _, sk := range teamSkills {
-			if sk.Scope != domain.ScopeTeam {
-				continue
-			}
-			sk.ID = 0
-			sk.TeamSynced = true
-			var existing domain.SkillDefinition
-			if w.db.Where("code = ?", sk.Code).First(&existing).Error == nil {
-				_ = w.db.Model(&existing).Updates(map[string]any{
-					"name":        sk.Name,
-					"description": sk.Description,
-					"content_md":  sk.ContentMd,
-					"team_synced": true,
-					"scope":       domain.ScopeTeam,
-				}).Error
-			} else {
-				_ = w.db.Create(&sk).Error
-			}
-			res.SyncedSkills++
-		}
-	}
-
-	var teamTools []domain.MCPTool
-	if err := w.fetchJSON(ctx, base+"/api/v1/mcp/tools", token, &teamTools); err == nil {
-		for _, tl := range teamTools {
-			if tl.Scope != domain.ScopeTeam {
-				continue
-			}
-			tl.ID = 0
-			tl.TeamSynced = true
-			var existing domain.MCPTool
-			if w.db.Where("name = ?", tl.Name).First(&existing).Error == nil {
-				_ = w.db.Model(&existing).Updates(map[string]any{
-					"description":       tl.Description,
-					"method":            tl.Method,
-					"url_template":      tl.URLTemplate,
-					"headers_json":      tl.HeadersJSON,
-					"input_schema_json": tl.InputSchemaJSON,
-					"body_template":     tl.BodyTemplate,
-					"team_synced":       true,
-					"scope":             domain.ScopeTeam,
-				}).Error
-			} else {
-				_ = w.db.Create(&tl).Error
-			}
-			res.SyncedMCPTools++
-		}
-	}
-
-	var teamMems []domain.MemoryItem
-	if err := w.fetchJSON(ctx, base+"/api/v1/memories?scope=TEAM", token, &teamMems); err == nil {
-		for _, m := range teamMems {
-			m.ID = 0
-			m.TeamSynced = true
-			var existing domain.MemoryItem
-			if w.db.Where("title = ? AND scope = ?", m.Title, domain.ScopeTeam).First(&existing).Error == nil {
-				_ = w.db.Model(&existing).Updates(map[string]any{
-					"layer":       m.Layer,
-					"category":    m.Category,
-					"content":     m.Content,
-					"pinned":      m.Pinned,
-					"team_synced": true,
-				}).Error
-			} else {
-				_ = w.db.Create(&m).Error
-			}
-			res.SyncedMemories++
-		}
-	}
-
-	var teamProjs []domain.Project
-	if err := w.fetchJSON(ctx, base+"/api/v1/projects?scope=TEAM", token, &teamProjs); err == nil {
-		for _, p := range teamProjs {
-			p.ID = 0
-			var existing domain.Project
-			if w.db.Where("code = ?", p.Code).First(&existing).Error == nil {
-				_ = w.db.Model(&existing).Updates(map[string]any{
-					"name":          p.Name,
-					"description":   p.Description,
-					"base_branch":   p.BaseBranch,
-					"project_rules": p.ProjectRules,
-				}).Error
-			} else {
-				_ = w.db.Create(&p).Error
-			}
-			res.SyncedProjects++
-		}
-	}
-
-	return res, nil
-}
-
-// CheckoutTeamTask pulls a Team Requirement directly into a local isolated Git Worktree session!
-func (w *WorkspaceService) CheckoutTeamTask(ctx context.Context, reqUID, repoPath, agentCmd, localAddr, teamURL string) (*domain.WorkspaceSession, error) {
-	var req domain.Requirement
-	if err := w.db.Where("uid = ?", reqUID).First(&req).Error; err != nil {
-		return nil, fmt.Errorf("team requirement not found")
-	}
-	if strings.TrimSpace(repoPath) == "" {
-		repoPath = req.RepoPath
-		if repoPath == "" && req.ProjectUID != "" {
-			var proj domain.Project
-			if w.db.Where("uid = ?", req.ProjectUID).First(&proj).Error == nil {
-				repoPath = proj.RepoPath
-			}
-		}
-	}
-
-	extraCtx := fmt.Sprintf("# Checked-Out Team Task [%s] %s\n\n%s\n", req.Code, req.Title, req.Description)
-	sess, err := w.CreateSession(ctx, CreateSessionInput{
-		Title:           fmt.Sprintf("[%s] %s", req.Code, req.Title),
-		RepoPath:        repoPath,
-		AgentCommand:    fallback(agentCmd, "shell"),
-		Mode:            "TEAM_TASK",
-		ProjectUID:      req.ProjectUID,
-		RequirementUID:  req.UID,
-		RequirementCode: req.Code,
-		ExtraContextMD:  extraCtx,
-	}, localAddr, teamURL)
-	if err != nil {
-		return nil, err
-	}
-	_ = w.db.Model(&req).Update("status", "RUNNING").Error
-	return sess, nil
-}
-
-// PublishSessionToTeam converges a local free-form Worktree session's Diff & summary into the Team Space for review!
-func (w *WorkspaceService) PublishSessionToTeam(ctx context.Context, sessUID, summary, author string) (*domain.Requirement, *domain.Artifact, error) {
-	sess, err := w.GetSession(sessUID)
-	if err != nil {
-		return nil, nil, err
-	}
-	diff, _ := w.wtMgr.CaptureDiff(ctx, sess.WorktreePath, sess.BaseCommit)
-	if diff == nil {
-		diff = &worktree.DiffSnapshot{}
-	}
-
-	var teamSpace domain.Space
-	_ = w.db.Where("scope = ?", domain.ScopeTeam).First(&teamSpace).Error
-
-	var req domain.Requirement
-	if sess.RequirementUID != "" && w.db.Where("uid = ?", sess.RequirementUID).First(&req).Error == nil {
-		_ = w.db.Model(&req).Update("status", "WAITING_REVIEW").Error
-		req.Status = "WAITING_REVIEW"
-	} else {
-		var total int64
-		w.db.Model(&domain.Requirement{}).Count(&total)
-		req = domain.Requirement{
-			UID:           "req_" + uuid.NewString()[:8],
-			Code:          fmt.Sprintf("FD-%d", 101+total),
-			SpaceUID:      fallback(teamSpace.UID, "spc_team_default"),
-			ProjectUID:    fallback(sess.ProjectUID, "prj_flowdeck_core"),
-			Scope:         domain.ScopeTeam,
-			Title:         sess.Title,
-			Description:   fallback(strings.TrimSpace(summary), fmt.Sprintf("由本地 Worktree 分支 `%s` 发布至团队审阅（%d files, +%d/-%d）。", sess.BranchName, diff.FilesChanged, diff.Additions, diff.Deletions)),
-			Status:        "WAITING_REVIEW",
-			Priority:      "MEDIUM",
-			SourceType:    "LOCAL_SESSION",
-			SourceRef:     sess.BranchName,
-			Assignee:      fallback(author, "developer"),
-			RepoPath:      sess.RepoPath,
-			ExecutionMode: "HYBRID",
-		}
-		if err := w.db.Create(&req).Error; err != nil {
-			return nil, nil, err
-		}
-	}
-
-	art := domain.Artifact{
-		UID:            "art_" + uuid.NewString()[:8],
-		RunUID:         sess.UID,
-		RequirementUID: req.UID,
-		SpaceUID:       req.SpaceUID,
-		Scope:          domain.ScopeTeam,
-		Kind:           "GIT_DIFF",
-		Title:          fmt.Sprintf("Local Worktree Diff (%s: %d files, +%d/-%d)", sess.BranchName, diff.FilesChanged, diff.Additions, diff.Deletions),
-		Content:        diff.UnifiedDiff,
-	}
-	_ = w.db.Create(&art).Error
-
-	_ = w.db.Model(sess).Updates(map[string]any{
-		"status":               "WAITING_REVIEW",
-		"team_requirement_uid": req.UID,
-		"requirement_uid":      req.UID,
-		"requirement_code":     req.Code,
-	}).Error
-
-	_ = w.db.Create(&domain.InboxItem{
-		UID:      "ibx_" + uuid.NewString()[:8],
-		SpaceUID: req.SpaceUID,
-		Scope:    domain.ScopeTeam,
-		Category: "APPROVAL",
-		Severity: "WARNING",
-		Title:    fmt.Sprintf("本地成果待团队审阅 [%s] %s", req.Code, req.Title),
-		Body:     fmt.Sprintf("来自本地分支 `%s`（%d 个文件变更，+%d/-%d）。", sess.BranchName, diff.FilesChanged, diff.Additions, diff.Deletions),
-		RefType:  "REQUIREMENT",
-		RefUID:   req.UID,
-		Status:   "UNREAD",
-	}).Error
-
-	return &req, &art, nil
-}
-
-func (w *WorkspaceService) fetchJSON(ctx context.Context, url, token string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(token) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
-	}
-	resp, err := w.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	var env struct {
-		OK   bool            `json:"ok"`
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil || !env.OK {
-		return fmt.Errorf("invalid envelope")
-	}
-	return json.Unmarshal(env.Data, out)
 }
 
 func (w *WorkspaceService) initScratchRepo(ctx context.Context, sessUID, title string) (string, error) {

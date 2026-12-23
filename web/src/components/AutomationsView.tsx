@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { fetchAPI } from '../api';
 import type { AutopilotJob, AutopilotRun, BotAgent, Project } from '../types';
+import { confirmAction } from './ConfirmDialog';
 import { BotAvatar } from './BotAvatar';
 
 interface AutomationsViewProps {
@@ -259,7 +260,13 @@ export function AutomationsView({ bots, projects, onDataChanged }: AutomationsVi
   };
 
   const handleDelete = async (job: AutopilotJob) => {
-    if (!window.confirm(`确认删除定时任务「${job.name}」及其执行记录？`)) return;
+    const ok = await confirmAction({
+      title: '删除定时任务',
+      message: `确认删除定时任务「${job.name}」及其执行记录？`,
+      confirmLabel: '确认删除',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await fetchAPI(`/api/v1/autopilots/${job.uid}`, { method: 'DELETE' });
       await loadJobs();

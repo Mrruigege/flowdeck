@@ -9,6 +9,7 @@ import (
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/mcp"
+	"github.com/Mrruigege/flowdeck/core/internal/netguard"
 	"github.com/google/uuid"
 )
 
@@ -56,6 +57,12 @@ func (s *Server) handleCreateMCPServer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "HTTP / SSE 类型必须填写服务地址 url")
 		return
 	}
+	if transport == "http" || transport == "sse" {
+		if err := netguard.ValidateURL(in.URL, true); err != nil {
+			writeErr(w, http.StatusBadRequest, "无效或不安全的 MCP URL: "+err.Error())
+			return
+		}
+	}
 
 	argsJSON := strings.TrimSpace(in.ArgsJSON)
 	if argsJSON == "" && len(in.Args) > 0 {
@@ -73,10 +80,7 @@ func (s *Server) handleCreateMCPServer(w http.ResponseWriter, r *http.Request) {
 		headersJSON = string(b)
 	}
 
-	scope := in.Scope
-	if scope != domain.ScopeTeam {
-		scope = domain.ScopePersonal
-	}
+	scope := domain.ScopePersonal
 	spaceUID := s.resolveDefaultSpaceUID(scope)
 	enabled := true
 	if in.Enabled != nil {
@@ -216,10 +220,7 @@ func (s *Server) handleImportMCPServersJSON(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	scope := in.Scope
-	if scope != domain.ScopeTeam {
-		scope = domain.ScopePersonal
-	}
+	scope := domain.ScopePersonal
 	spaceUID := s.resolveDefaultSpaceUID(scope)
 
 	var imported []domain.MCPServer
@@ -409,11 +410,11 @@ func (s *Server) handleCallMCPServerTool(w http.ResponseWriter, r *http.Request)
 	writeOK(w, res)
 }
 
-// GET /api/v1/mcp/servers/export-config — returns standard {"mcpServers": {...}} JSON.
+// GET /api/v1/mcp/servers/export-config — returns standard {"mcpServers": {...}} JSON with secrets redacted.
 func (s *Server) handleExportMCPServersConfig(w http.ResponseWriter, r *http.Request) {
 	var servers []domain.MCPServer
 	_ = s.db.Where("enabled = ?", true).Order("id ASC").Find(&servers).Error
-	writeOK(w, mcp.BuildMCPConfigMap(servers))
+	writeOK(w, mcp.BuildMCPConfigMapRedacted(servers))
 }
 
 func (s *Server) syncMCPServerIntoDB(ctx interface{ Deadline() (time.Time, bool); Done() <-chan struct{}; Err() error; Value(any) any }, srv *domain.MCPServer) (*mcp.SyncResult, error) {
@@ -444,11 +445,8 @@ func (s *Server) syncMCPServerIntoDB(ctx interface{ Deadline() (time.Time, bool)
 
 func (s *Server) resolveDefaultSpaceUID(scope domain.Scope) string {
 	var sp domain.Space
-	if err := s.db.Where("scope = ?", scope).First(&sp).Error; err == nil {
+	if err := s.db.Where("scope = ?", domain.ScopePersonal).First(&sp).Error; err == nil {
 		return sp.UID
-	}
-	if scope == domain.ScopeTeam {
-		return "spc_team_default"
 	}
 	return "spc_personal_default"
 }

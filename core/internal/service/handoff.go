@@ -70,6 +70,9 @@ func (s *WorkflowService) syncWorktreeHandoffDossier(
 	if strings.TrimSpace(workDir) == "" {
 		return ""
 	}
+	s.runFileMu.Lock()
+	defer s.runFileMu.Unlock()
+
 	ensureFlowDeckGitExcluded(workDir)
 
 	flowDir := filepath.Join(workDir, ".flowdeck")

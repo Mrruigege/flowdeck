@@ -21,31 +21,12 @@ function detectLocalApiBase(): string {
 
 export const LOCAL_API_BASE = detectLocalApiBase();
 
-let activeBase = LOCAL_API_BASE;
-let activeToken = '';
-
-export function setActiveConnection(base: string, token: string) {
-  activeBase = base.replace(/\/+$/, '');
-  activeToken = token.trim();
-}
-
 export async function fetchAPI<T>(path: string, init?: RequestInit): Promise<T> {
-  return fetchAt<T>(activeBase, activeToken, path, init);
-}
-
-export async function fetchLocalAPI<T>(path: string, init?: RequestInit): Promise<T> {
-  return fetchAt<T>(LOCAL_API_BASE, '', path, init);
-}
-
-export async function fetchAt<T>(base: string, token: string, path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((init?.headers as Record<string, string>) || {}),
   };
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-  const resp = await fetch(`${base.replace(/\/+$/, '')}${path}`, {
+  const resp = await fetch(`${LOCAL_API_BASE}${path}`, {
     ...init,
     headers,
   });
@@ -57,32 +38,19 @@ export async function fetchAt<T>(base: string, token: string, path: string, init
 }
 
 export function runStreamURL(runUid: string, afterSeq?: number): string {
-  const base = `${activeBase}/api/v1/runs/${encodeURIComponent(runUid)}/stream`;
-  const params = new URLSearchParams();
-  if (activeToken) {
-    params.set('token', activeToken);
-  }
+  const base = `${LOCAL_API_BASE}/api/v1/runs/${encodeURIComponent(runUid)}/stream`;
   if (typeof afterSeq === 'number' && afterSeq > 0) {
-    params.set('afterSeq', String(afterSeq));
+    return `${base}?afterSeq=${encodeURIComponent(String(afterSeq))}`;
   }
-  const qs = params.toString();
-  return qs ? `${base}?${qs}` : base;
+  return base;
 }
 
 export function mentionStreamURL(streamId: string): string {
-  const base = `${activeBase}/api/v1/mentions/${encodeURIComponent(streamId)}/stream`;
-  if (activeToken) {
-    return `${base}?token=${encodeURIComponent(activeToken)}`;
-  }
-  return base;
+  return `${LOCAL_API_BASE}/api/v1/mentions/${encodeURIComponent(streamId)}/stream`;
 }
 
 export function chatStreamURL(streamId: string): string {
-  const base = `${activeBase}/api/v1/chat/streams/${encodeURIComponent(streamId)}/stream`;
-  if (activeToken) {
-    return `${base}?token=${encodeURIComponent(activeToken)}`;
-  }
-  return base;
+  return `${LOCAL_API_BASE}/api/v1/chat/streams/${encodeURIComponent(streamId)}/stream`;
 }
 
 export function sessionTerminalWSURL(sessionUid: string, cmd = ''): string {
@@ -111,7 +79,7 @@ export function chatTerminalWSURL(
 }
 
 export function attachmentURL(uid: string): string {
-  return `${activeBase.replace(/\/+$/, '')}/api/v1/attachments/${encodeURIComponent(uid)}`;
+  return `${LOCAL_API_BASE}/api/v1/attachments/${encodeURIComponent(uid)}`;
 }
 
 export async function uploadAttachment(file: File): Promise<{
@@ -144,27 +112,27 @@ export async function streamPostSSE(
   onEvent: (eventType: string, data: any) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'text/event-stream',
-  };
-  if (activeToken) {
-    headers['Authorization'] = `Bearer ${activeToken}`;
-  }
-  const resp = await fetch(`${activeBase.replace(/\/+$/, '')}${path}`, {
+  const resp = await fetch(`${LOCAL_API_BASE}${path}`, {
     method: 'POST',
-    headers,
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
     body: JSON.stringify(body),
     signal,
   });
   if (!resp.ok) {
     const raw = await resp.text();
+    let message = raw || `HTTP ${resp.status}`;
     try {
       const parsed = JSON.parse(raw) as { error?: string };
-      throw new Error(parsed.error || `HTTP ${resp.status}`);
+      if (parsed?.error) {
+        message = parsed.error;
+      }
     } catch {
-      throw new Error(raw || `HTTP ${resp.status}`);
+      // Non-JSON response body; keep raw text
     }
+    throw new Error(message);
   }
   if (!resp.body) {
     throw new Error('当前浏览器不支持流式响应');

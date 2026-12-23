@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { BookOpen, FolderGit2, Globe, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { fetchAPI } from '../api';
 import type { MemoryItem, Project } from '../types';
+import { confirmAction } from './ConfirmDialog';
 
 interface MemoriesCenterViewProps {
   memories: MemoryItem[];
@@ -129,7 +130,13 @@ export function MemoriesCenterView({ memories, projects, onDataChanged }: Memori
   };
 
   const handleDelete = async (m: MemoryItem) => {
-    if (!window.confirm(`确定删除记忆「${m.title}」？`)) return;
+    const ok = await confirmAction({
+      title: '删除规范记忆',
+      message: `确定删除记忆「${m.title}」？`,
+      confirmLabel: '确认删除',
+      danger: true,
+    });
+    if (!ok) return;
     await fetchAPI(`/api/v1/memories/${m.uid}`, { method: 'DELETE' });
     flash('已删除规范记忆');
     onDataChanged();

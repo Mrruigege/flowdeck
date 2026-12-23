@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { fetchAPI } from '../api';
 import type { DiscoveredMCPTool, MCPServer } from '../types';
+import { confirmAction } from './ConfirmDialog';
 
 export interface McpServersPanelHandle {
   openCreateForm: () => void;
@@ -29,7 +30,7 @@ export interface McpServersPanelHandle {
 }
 
 interface McpServersPanelProps {
-  canWrite: boolean;
+  canWrite?: boolean;
   onDataChanged: () => void;
   onCountChange?: (count: number) => void;
   onDetailModeChange?: (isDetail: boolean) => void;
@@ -176,7 +177,7 @@ function serverEndpointPreview(s: MCPServer): string {
 }
 
 export const McpServersPanel = forwardRef<McpServersPanelHandle, McpServersPanelProps>(
-  function McpServersPanel({ canWrite, onDataChanged, onCountChange, onDetailModeChange }, ref) {
+  function McpServersPanel({ canWrite = true, onDataChanged, onCountChange, onDetailModeChange }, ref) {
   const [servers, setServers] = useState<MCPServer[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
@@ -187,6 +188,7 @@ export const McpServersPanel = forwardRef<McpServersPanelHandle, McpServersPanel
   const [err, setErr] = useState<string | null>(null);
 
   // Tool debug inside detail view
+  const [toolQuery, setToolQuery] = useState<string>('');
   const [selectedToolName, setSelectedToolName] = useState<string>('');
   const [callArgs, setCallArgs] = useState('{}');
   const [calling, setCalling] = useState(false);
@@ -247,10 +249,23 @@ export const McpServersPanel = forwardRef<McpServersPanelHandle, McpServersPanel
   }, [active, onDetailModeChange]);
 
   const activeTools = useMemo(() => (active ? parseDiscoveredTools(active.discoveredToolsJson) : []), [active]);
+  const filteredTools = useMemo(() => {
+    const q = toolQuery.trim().toLowerCase();
+    if (!q) return activeTools;
+    return activeTools.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        (t.description || '').toLowerCase().includes(q),
+    );
+  }, [activeTools, toolQuery]);
   const activeTool = useMemo(
-    () => activeTools.find((t) => t.name === selectedToolName) || activeTools[0] || null,
-    [activeTools, selectedToolName],
+    () => activeTools.find((t) => t.name === selectedToolName) || filteredTools[0] || activeTools[0] || null,
+    [activeTools, filteredTools, selectedToolName],
   );
+
+  useEffect(() => {
+    setToolQuery('');
+  }, [active?.uid]);
 
   useEffect(() => {
     if (activeTool) {
@@ -441,7 +456,13 @@ export const McpServersPanel = forwardRef<McpServersPanelHandle, McpServersPanel
   };
 
   const handleDelete = async (srv: MCPServer) => {
-    if (!window.confirm(`确定移除 MCP 服务「${srv.name}」？`)) return;
+    const ok = await confirmAction({
+      title: '移除 MCP 服务',
+      message: `确定移除 MCP 服务「${srv.name}」？`,
+      confirmLabel: '确认移除',
+      danger: true,
+    });
+    if (!ok) return;
     await fetchAPI(`/api/v1/mcp/servers/${srv.uid}`, { method: 'DELETE' });
     if (selectedUid === srv.uid) setSelectedUid(null);
     await load();
@@ -550,9 +571,9 @@ export const McpServersPanel = forwardRef<McpServersPanelHandle, McpServersPanel
           <div className="alert-strip">最近一次连接报错：{active.lastError}</div>
         )}
 
-        <div className="page-scroll">
+        <div className="mcp-detail-viewport">
           {/* Connection Metadata Bar */}
-          <div className="panel-box" style={{ gap: 8 }}>
+          <div className="panel-box" style={{ gap: 8, flexShrink: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                 {active.transport === 'stdio' ? <Terminal size={14} color="var(--violet)" /> : <Globe size={14} color="var(--accent)" />}
@@ -561,13 +582,13 @@ export const McpServersPanel = forwardRef<McpServersPanelHandle, McpServersPanel
                 </code>
               </div>
               <span className="muted" style={{ fontSize: 11.5 }}>
-                {active.description || '挂载到 Bot 后，Claude CLI 将自动通过 --mcp-config 加载该服务'}
+                {active.description || '挂载到 Bot 后，Claude / Codex / ACP 引擎将自动加载该 MCP 服务'}
               </span>
             </div>
           </div>
 
           {activeTools.length === 0 ? (
-            <div className="group-empty-state">
+            <div className="group-empty-state" style={{ flex: 1 }}>
               <div className="empty-state-icon"><Wrench size={22} /></div>
               <strong>尚未拉取到该 MCP 服务的工具清单</strong>
               <p className="muted" style={{ maxWidth: 440, textAlign: 'center', margin: 0 }}>
@@ -585,39 +606,67 @@ export const McpServersPanel = forwardRef<McpServersPanelHandle, McpServersPanel
             </div>
           ) : (
             <div className="mcp-server-detail-grid">
-              {/* Left: Discovered Tools List */}
-              <div className="panel-box" style={{ gap: 8 }}>
-                <strong style={{ fontSize: 12.5 }}>
-                  发现的 MCP 工具（{activeTools.length}）
-                </strong>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                  {activeTools.map((t) => {
-                    const isSel = activeTool?.name === t.name;
-                    return (
+              {/* Left: Independently Scrollable & Searchable Discovered Tools List */}
+              <div className="panel-box mcp-tools-pane">
+                <div className="mcp-tools-pane-head">
+                  <strong style={{ fontSize: 12.5 }}>
+                    发现的 MCP 工具（{toolQuery.trim() ? `${filteredTools.length}/${activeTools.length}` : activeTools.length}）
+                  </strong>
+                  <div className="sidebar-search" style={{ width: '100%', height: 28 }}>
+                    <Search size={12} />
+                    <input
+                      value={toolQuery}
+                      onChange={(e) => setToolQuery(e.target.value)}
+                      placeholder={`搜索 ${activeTools.length} 个工具名或描述...`}
+                    />
+                    {toolQuery && (
                       <button
-                        key={t.name}
                         type="button"
-                        className={`mcp-tool-list-item ${isSel ? 'active' : ''}`}
-                        onClick={() => setSelectedToolName(t.name)}
+                        className="icon-btn"
+                        style={{ width: 16, height: 16 }}
+                        onClick={() => setToolQuery('')}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <Wrench size={12} color={isSel ? 'var(--accent)' : 'var(--text-muted)'} />
-                          <span className="mono" style={{ fontWeight: 600, fontSize: 12 }}>{t.name}</span>
-                        </div>
-                        {t.description && (
-                          <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.4 }}>
-                            {t.description}
-                          </div>
-                        )}
+                        <X size={10} />
                       </button>
-                    );
-                  })}
+                    )}
+                  </div>
+                </div>
+                <div className="mcp-tools-scroll">
+                  {filteredTools.length === 0 ? (
+                    <div className="muted" style={{ fontSize: 12, padding: '16px 8px', textAlign: 'center' }}>
+                      没有匹配「{toolQuery}」的工具
+                    </div>
+                  ) : (
+                    filteredTools.map((t) => {
+                      const isSel = activeTool?.name === t.name;
+                      return (
+                        <button
+                          key={t.name}
+                          type="button"
+                          className={`mcp-tool-list-item ${isSel ? 'active' : ''}`}
+                          onClick={() => setSelectedToolName(t.name)}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <Wrench size={12} style={{ flexShrink: 0 }} color={isSel ? 'var(--accent)' : 'var(--text-muted)'} />
+                            <span className="mono" style={{ fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {t.name}
+                            </span>
+                          </div>
+                          {t.description && (
+                            <div className="muted mcp-tool-item-desc">
+                              {t.description}
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
               </div>
 
-              {/* Right: Schema + Real Live tools/call Tester */}
+              {/* Right: Always-Visible Independently Scrollable Schema + Live tools/call Tester */}
               {activeTool && (
-                <div className="panel-box" style={{ gap: 12 }}>
+                <div className="panel-box mcp-tool-inspector">
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     <div>
                       <strong className="mono" style={{ fontSize: 14 }}>{activeTool.name}</strong>

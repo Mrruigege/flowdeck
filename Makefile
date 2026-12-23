@@ -1,19 +1,10 @@
-.PHONY: dev-core dev-server dev-runner dev-web test-core build-core build-cli build-sidecar dev-desktop build-desktop package-release
+.PHONY: dev-core dev-web test-core build-core build-cli build-sidecar dev-desktop build-desktop package-release
 
-VERSION ?= v0.1.0
+VERSION ?= v0.2.0
 TARGET_TRIPLE := $(shell rustc -vV 2>/dev/null | sed -n 's/host: //p')
 
 dev-core:
 	cd core && go run ./cmd/flowdeck-core --mode=local --addr=127.0.0.1:18420
-
-dev-server:
-	cd core && go run ./cmd/flowdeck-core --mode=server --addr=0.0.0.0:18421 --data-dir=$(HOME)/.flowdeck-server
-
-dev-server-mysql:
-	cd core && go run ./cmd/flowdeck-core --mode=server --addr=0.0.0.0:18421 --db-driver=mysql --db-dsn="$${FLOWDECK_DB_DSN:-root:password@tcp(127.0.0.1:3306)/flowdeck?charset=utf8mb4&parseTime=True&loc=Local}"
-
-dev-runner:
-	cd core && go run ./cmd/flowdeck-core --mode=runner --server-url=$${FLOWDECK_SERVER_URL:-http://127.0.0.1:18421} --token=$${FLOWDECK_RUNNER_TOKEN} --runner-tags=$${FLOWDECK_RUNNER_TAGS:-local}
 
 dev-web:
 	cd web && npm install && npm run dev

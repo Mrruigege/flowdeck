@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/Mrruigege/flowdeck/core/internal/auth"
 	"github.com/Mrruigege/flowdeck/core/internal/executor"
 	"github.com/Mrruigege/flowdeck/core/internal/service"
 )
@@ -45,7 +44,7 @@ func (s *Server) handleDeleteLocalRepo(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"deleted": uid})
 }
 
-// ==================== First-Class Workspace Sessions (Orca Worktrees) ====================
+// ==================== First-Class Local Worktree Sessions ====================
 
 func (s *Server) handleListWorkspaceSessions(w http.ResponseWriter, r *http.Request) {
 	list, err := s.workspace.ListSessions()
@@ -62,8 +61,7 @@ func (s *Server) handleCreateWorkspaceSession(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	teamURL := s.bridge.Status().ServerURL
-	sess, err := s.workspace.CreateSession(r.Context(), in, s.cfg.Addr, teamURL)
+	sess, err := s.workspace.CreateSession(r.Context(), in, s.cfg.Addr)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -142,13 +140,7 @@ func (s *Server) handleAddSessionComment(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	author := strings.TrimSpace(in.Author)
-	if author == "" {
-		if u := auth.UserFromContext(r.Context()); u != nil {
-			author = u.Username
-		}
-	}
-	c, err := s.workspace.AddSessionComment(uid, in.FilePath, in.LineNumber, in.Side, author, in.Body)
+	c, err := s.workspace.AddSessionComment(uid, in.FilePath, in.LineNumber, in.Side, strings.TrimSpace(in.Author), in.Body)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -168,7 +160,6 @@ func (s *Server) handleRunSessionAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	teamURL := s.bridge.Status().ServerURL
 
 	if in.Stream || strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
 		flusher, ok := w.(http.Flusher)
@@ -179,7 +170,7 @@ func (s *Server) handleRunSessionAgent(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
-		out, err := s.workspace.RunSessionAgent(r.Context(), uid, in.BotUID, in.Prompt, in.DryRun, s.cfg.Addr, teamURL, func(ev executor.StreamEvent) {
+		out, err := s.workspace.RunSessionAgent(r.Context(), uid, in.BotUID, in.Prompt, in.DryRun, s.cfg.Addr, func(ev executor.StreamEvent) {
 			raw, _ := json.Marshal(ev)
 			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, string(raw))
 			flusher.Flush()
@@ -190,7 +181,7 @@ func (s *Server) handleRunSessionAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out, err := s.workspace.RunSessionAgent(r.Context(), uid, in.BotUID, in.Prompt, in.DryRun, s.cfg.Addr, teamURL, nil)
+	out, err := s.workspace.RunSessionAgent(r.Context(), uid, in.BotUID, in.Prompt, in.DryRun, s.cfg.Addr, nil)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -198,66 +189,6 @@ func (s *Server) handleRunSessionAgent(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"output": out})
 }
 
-func (s *Server) handlePublishSessionToTeam(w http.ResponseWriter, r *http.Request) {
-	uid := r.PathValue("uid")
-	var in struct {
-		Summary string `json:"summary"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&in)
-	author := "developer"
-	if u := auth.UserFromContext(r.Context()); u != nil {
-		author = u.Username
-	}
-	req, art, err := s.workspace.PublishSessionToTeam(r.Context(), uid, in.Summary, author)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeOK(w, map[string]any{"requirement": req, "artifact": art})
-}
-
-// ==================== Team <-> Local Integration APIs ====================
-
 func (s *Server) handleResolvedCapabilities(w http.ResponseWriter, r *http.Request) {
-	teamURL := strings.TrimSpace(r.URL.Query().Get("teamUrl"))
-	if teamURL == "" {
-		teamURL = s.bridge.Status().ServerURL
-	}
-	writeOK(w, s.workspace.GetResolvedCapabilities(s.cfg.Addr, teamURL))
-}
-
-func (s *Server) handleSyncFromTeam(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		ServerURL string `json:"serverUrl"`
-		Token     string `json:"token"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
-		return
-	}
-	res, err := s.workspace.SyncFromTeam(r.Context(), in.ServerURL, in.Token)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeOK(w, res)
-}
-
-func (s *Server) handleCheckoutTeamTask(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		RequirementUID string `json:"requirementUid"`
-		RepoPath       string `json:"repoPath"`
-		AgentCommand   string `json:"agentCommand"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
-		return
-	}
-	teamURL := s.bridge.Status().ServerURL
-	sess, err := s.workspace.CheckoutTeamTask(r.Context(), in.RequirementUID, in.RepoPath, in.AgentCommand, s.cfg.Addr, teamURL)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeOK(w, sess)
+	writeOK(w, s.workspace.GetResolvedCapabilities(s.cfg.Addr))
 }

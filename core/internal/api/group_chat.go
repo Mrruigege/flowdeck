@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Mrruigege/flowdeck/core/internal/auth"
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
 	"github.com/Mrruigege/flowdeck/core/internal/executor"
 	"github.com/Mrruigege/flowdeck/core/internal/service"
@@ -41,9 +40,6 @@ func (s *Server) handlePostRequirementMessage(w http.ResponseWriter, r *http.Req
 		return
 	}
 	sender := "你"
-	if u := auth.UserFromContext(r.Context()); u != nil {
-		sender = fallback(u.DisplayName, u.Username)
-	}
 	res, err := s.workflow.PostGroupMessage(r.Context(), service.PostGroupMessageInput{
 		RequirementUID: reqUID,
 		SenderName:     sender,
@@ -75,9 +71,6 @@ func (s *Server) handlePostRequirementMessageStream(w http.ResponseWriter, r *ht
 		return
 	}
 	sender := "你"
-	if u := auth.UserFromContext(r.Context()); u != nil {
-		sender = fallback(u.DisplayName, u.Username)
-	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -131,9 +124,6 @@ func (s *Server) handlePostRequirementMessageAsync(w http.ResponseWriter, r *htt
 		return
 	}
 	sender := "你"
-	if u := auth.UserFromContext(r.Context()); u != nil {
-		sender = fallback(u.DisplayName, u.Username)
-	}
 	res, err := s.workflow.StartGroupMessageAsync(service.PostGroupMessageInput{
 		RequirementUID: reqUID,
 		SenderName:     sender,
@@ -249,6 +239,11 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 		RepoPath         string            `json:"repoPath"`
 		TemplateUID      string            `json:"templateUid"`
 		NodeBotOverrides map[string]string `json:"nodeBotOverrides"`
+		RunMode          string            `json:"runMode"` // PIPELINE | AUTONOMOUS
+		RefereeBotUID    string            `json:"refereeBotUid"`
+		MemberBotUIDs    []string          `json:"memberBotUids"`
+		MaxTurns         int               `json:"maxTurns"`
+		AutonomousGoal   string            `json:"autonomousGoal"`
 		AutoStart        *bool             `json:"autoStart"`
 		DryRun           bool              `json:"dryRun"`
 	}
@@ -282,16 +277,13 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 	if space.ID == 0 && strings.TrimSpace(in.SpaceUID) != "" {
 		_ = s.db.Where("uid = ?", in.SpaceUID).First(&space).Error
 	}
-	if space.ID == 0 && (in.Scope == domain.ScopePersonal || in.Scope == domain.ScopeTeam) {
-		_ = s.db.Where("scope = ?", in.Scope).First(&space).Error
-	}
 	if space.ID == 0 {
-		if err := s.db.Where("scope = ?", domain.ScopeTeam).First(&space).Error; err != nil {
+		if err := s.db.Where("scope = ?", domain.ScopePersonal).First(&space).Error; err != nil {
 			_ = s.db.Order("id ASC").First(&space).Error
 		}
 	}
 	if projectUID == "" && space.ID != 0 {
-		if s.db.Where("scope = ?", space.Scope).Order("id ASC").First(&proj).Error == nil {
+		if s.db.Order("id ASC").First(&proj).Error == nil {
 			projectUID = proj.UID
 		}
 	}
@@ -308,21 +300,7 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 	}
 
 	sender := "开发者"
-	creatorUID := ""
-	assigneeUID := ""
 	assignee := strings.TrimSpace(in.Assignee)
-	if u := auth.UserFromContext(r.Context()); u != nil {
-		sender = fallback(u.DisplayName, u.Username)
-		creatorUID = u.UID
-		assigneeUID = u.UID
-		if assignee == "" {
-			assignee = sender
-		}
-	}
-	if strings.TrimSpace(in.AssigneeUID) != "" {
-		assigneeUID, assignee = s.resolveUserLabel(in.AssigneeUID)
-	}
-	reviewerUID, reviewerName := s.resolveUserLabel(in.ReviewerUID)
 
 	var total int64
 	s.db.Model(&domain.Requirement{}).Count(&total)
@@ -340,22 +318,17 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 	req := domain.Requirement{
 		UID:           "req_" + uuid.NewString()[:8],
 		Code:          code,
-		SpaceUID:      space.UID,
+		SpaceUID:      fallback(space.UID, "spc_personal_default"),
 		ProjectUID:    projectUID,
-		Scope:         space.Scope,
+		Scope:         domain.ScopePersonal,
 		Title:         title,
 		Description:   desc,
 		Status:        "BACKLOG",
 		Priority:      fallback(strings.ToUpper(strings.TrimSpace(in.Priority)), "MEDIUM"),
 		SourceType:    "MANUAL",
-		AssigneeUID:   assigneeUID,
 		Assignee:      assignee,
-		CreatorUID:    creatorUID,
-		CreatorName:   sender,
-		ReviewerUID:   reviewerUID,
-		ReviewerName:  reviewerName,
 		RepoPath:      repoPath,
-		ExecutionMode: "HYBRID",
+		ExecutionMode: "LOCAL",
 	}
 	if err := s.db.Create(&req).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -386,18 +359,35 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 
 	var startedRun *domain.WorkflowRun
 	if autoStart {
-		run, err := s.workflow.StartRun(r.Context(), service.StartRunInput{
-			RequirementUID:   req.UID,
-			TemplateUID:      in.TemplateUID,
-			RepoPath:         repoPath,
-			DryRun:           in.DryRun,
-			NodeBotOverrides: in.NodeBotOverrides,
-		})
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
+		if strings.EqualFold(strings.TrimSpace(in.RunMode), service.RunModeAutonomous) {
+			run, err := s.workflow.StartAutonomousRun(r.Context(), service.StartAutonomousRunInput{
+				RequirementUID: req.UID,
+				RefereeBotUID:  in.RefereeBotUID,
+				MemberBotUIDs:  in.MemberBotUIDs,
+				MaxTurns:       in.MaxTurns,
+				Goal:           in.AutonomousGoal,
+				RepoPath:       repoPath,
+				DryRun:         in.DryRun,
+			})
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			startedRun = run
+		} else {
+			run, err := s.workflow.StartRun(r.Context(), service.StartRunInput{
+				RequirementUID:   req.UID,
+				TemplateUID:      in.TemplateUID,
+				RepoPath:         repoPath,
+				DryRun:           in.DryRun,
+				NodeBotOverrides: in.NodeBotOverrides,
+			})
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			startedRun = run
 		}
-		startedRun = run
 		_ = s.db.Where("uid = ?", req.UID).First(&req).Error
 	}
 
@@ -407,4 +397,67 @@ func (s *Server) handleLaunchRequirementGroup(w http.ResponseWriter, r *http.Req
 		"run":         startedRun,
 		"messages":    msgs,
 	})
+}
+
+// POST /api/v1/requirements/{uid}/autonomous/start — starts or upgrades any requirement group into Referee Autonomous Mode.
+func (s *Server) handleStartAutonomousRun(w http.ResponseWriter, r *http.Request) {
+	reqUID := r.PathValue("uid")
+	var in struct {
+		RefereeBotUID string   `json:"refereeBotUid"`
+		MemberBotUIDs []string `json:"memberBotUids"`
+		MaxTurns      int      `json:"maxTurns"`
+		Goal          string   `json:"goal"`
+		RepoPath      string   `json:"repoPath"`
+		DryRun        bool     `json:"dryRun"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	run, err := s.workflow.StartAutonomousRun(r.Context(), service.StartAutonomousRunInput{
+		RequirementUID: reqUID,
+		RefereeBotUID:  in.RefereeBotUID,
+		MemberBotUIDs:  in.MemberBotUIDs,
+		MaxTurns:       in.MaxTurns,
+		Goal:           in.Goal,
+		RepoPath:       in.RepoPath,
+		DryRun:         in.DryRun,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, run)
+}
+
+// POST /api/v1/runs/{uid}/autonomous/pause — immediately pauses/stops a running autonomous referee loop.
+func (s *Server) handlePauseAutonomousRun(w http.ResponseWriter, r *http.Request) {
+	runUID := r.PathValue("uid")
+	var in struct {
+		Reason string `json:"reason"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	run, err := s.workflow.PauseAutonomousRun(runUID, in.Reason)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, run)
+}
+
+// POST /api/v1/runs/{uid}/autonomous/resume — resumes a paused autonomous referee run with optional human guidance and extra turns.
+func (s *Server) handleResumeAutonomousRun(w http.ResponseWriter, r *http.Request) {
+	runUID := r.PathValue("uid")
+	var in struct {
+		ExtraTurns int    `json:"extraTurns"`
+		HumanNote  string `json:"humanNote"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	author := "你"
+	run, err := s.workflow.ResumeAutonomousRun(r.Context(), runUID, in.ExtraTurns, in.HumanNote, author)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, run)
 }

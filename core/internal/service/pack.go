@@ -29,7 +29,6 @@ type PackBot struct {
 	BaseURL      string              `json:"baseUrl,omitempty"`
 	APIKeyEnv    string              `json:"apiKeyEnv,omitempty"`
 	SystemPrompt string              `json:"systemPrompt,omitempty"`
-	RunnerTag    string              `json:"runnerTag,omitempty"`
 }
 
 type PackMemory struct {
@@ -144,7 +143,6 @@ func (s *WorkflowService) ExportPack(scopeFilter, name, description string) (*Wo
 			BaseURL:      b.BaseURL,
 			APIKeyEnv:    b.APIKeyEnv,
 			SystemPrompt: b.SystemPrompt,
-			RunnerTag:    b.RunnerTag,
 		})
 	}
 	for _, m := range mems {
@@ -174,18 +172,15 @@ func (s *WorkflowService) ImportPack(pack WorkflowPack, targetScope domain.Scope
 	if pack.SchemaVersion != "" && pack.SchemaVersion != PackSchemaVersion {
 		return nil, fmt.Errorf("unsupported pack schemaVersion %q (expected %s)", pack.SchemaVersion, PackSchemaVersion)
 	}
-	if targetScope != domain.ScopeTeam {
-		targetScope = domain.ScopePersonal
-	}
+	targetScope = domain.ScopePersonal
 	var sp domain.Space
 	if strings.TrimSpace(targetSpaceUID) != "" {
 		if err := s.db.Where("uid = ?", targetSpaceUID).First(&sp).Error; err != nil {
 			return nil, fmt.Errorf("target space not found")
 		}
-		targetScope = sp.Scope
 	} else {
 		if err := s.db.Where("scope = ?", targetScope).First(&sp).Error; err != nil {
-			return nil, fmt.Errorf("default space for scope %s not found", targetScope)
+			return nil, fmt.Errorf("default space not found")
 		}
 	}
 
@@ -235,7 +230,6 @@ func (s *WorkflowService) ImportPack(pack WorkflowPack, targetScope domain.Scope
 					"base_url":      b.BaseURL,
 					"api_key_env":   b.APIKeyEnv,
 					"system_prompt": b.SystemPrompt,
-					"runner_tag":    b.RunnerTag,
 				}).Error
 			} else {
 				rec := domain.BotAgent{
@@ -251,7 +245,6 @@ func (s *WorkflowService) ImportPack(pack WorkflowPack, targetScope domain.Scope
 					BaseURL:      b.BaseURL,
 					APIKeyEnv:    b.APIKeyEnv,
 					SystemPrompt: b.SystemPrompt,
-					RunnerTag:    b.RunnerTag,
 					Enabled:      true,
 				}
 				if err := tx.Create(&rec).Error; err != nil {
@@ -265,14 +258,7 @@ func (s *WorkflowService) ImportPack(pack WorkflowPack, targetScope domain.Scope
 			if strings.TrimSpace(m.Title) == "" || strings.TrimSpace(m.Content) == "" {
 				continue
 			}
-			layer := strings.ToUpper(strings.TrimSpace(m.Layer))
-			if layer != "TEAM_GLOBAL" && layer != "TEAM_PROJECT" && layer != "PERSONAL" {
-				if targetScope == domain.ScopeTeam {
-					layer = "TEAM_PROJECT"
-				} else {
-					layer = "PERSONAL"
-				}
-			}
+			layer := "PERSONAL"
 			var existing domain.MemoryItem
 			if tx.Where("title = ? AND space_uid = ?", m.Title, sp.UID).First(&existing).Error == nil {
 				_ = tx.Model(&existing).Updates(map[string]any{

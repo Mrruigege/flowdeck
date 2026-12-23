@@ -167,3 +167,39 @@ func TestClaudeMCPConfigAutoAllowedToolsAndThinkingDedup(t *testing.T) {
 		t.Fatalf("expected deduplicated thinking, got %q", thinking.String())
 	}
 }
+
+func TestExtractCodexMCPConfigArgs(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := dir + "/mcp.json"
+	raw := `{
+		"mcpServers": {
+			"flowdeck-jenkins": {
+				"type": "http",
+				"url": "http://127.0.0.1:18420/api/v1/mcp/rpc?tools=mcp_1",
+				"headers": {"Authorization": "Bearer secret"}
+			},
+			"fs_local": {
+				"command": "npx",
+				"args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+				"env": {"NODE_ENV": "production"}
+			}
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := extractCodexMCPConfigArgs(cfgPath)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		`mcp_servers.flowdeck-jenkins.url="http://127.0.0.1:18420/api/v1/mcp/rpc?tools=mcp_1"`,
+		`mcp_servers.flowdeck-jenkins.http_headers={Authorization="Bearer secret"}`,
+		`mcp_servers.flowdeck-jenkins.enabled=true`,
+		`mcp_servers.fs_local.command="npx"`,
+		`mcp_servers.fs_local.args=["-y","@modelcontextprotocol/server-filesystem","/tmp"]`,
+		`mcp_servers.fs_local.env={NODE_ENV="production"}`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected codex args to contain %q, got: %s", want, joined)
+		}
+	}
+}

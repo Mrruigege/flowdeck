@@ -86,12 +86,20 @@ func (s *WorkflowService) GetActiveMention(reqUID string) *ActiveMentionStream {
 }
 
 func (s *WorkflowService) setActiveMention(reqUID string, info *ActiveMentionStream) {
+	key := strings.TrimSpace(reqUID)
+	var prevCancel context.CancelFunc
 	s.activeMentionsMu.Lock()
-	defer s.activeMentionsMu.Unlock()
 	if s.activeMentions == nil {
 		s.activeMentions = make(map[string]*ActiveMentionStream)
 	}
-	s.activeMentions[strings.TrimSpace(reqUID)] = info
+	if prev, ok := s.activeMentions[key]; ok && prev != nil && prev.StreamID != info.StreamID {
+		prevCancel = prev.cancel
+	}
+	s.activeMentions[key] = info
+	s.activeMentionsMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 }
 
 func (s *WorkflowService) clearActiveMention(reqUID, streamID string) {
@@ -406,12 +414,7 @@ func (s *WorkflowService) executeGroupMention(
 		return agentMsg, nil
 	}
 
-	env := map[string]string{
-		"FLOWDECK_OWNER_USER": fallback(req.Assignee, senderName),
-	}
-	if targetBot.RunnerTag != "" {
-		env["FLOWDECK_TARGET_RUNNER_TAG"] = targetBot.RunnerTag
-	}
+	env := map[string]string{}
 	workDir := fallback(latestRun.WorktreePath, fallback(latestRun.RepoPath, req.RepoPath))
 
 	mcpConfigPath := s.writeBotMCPConfig(targetBot)
@@ -423,7 +426,7 @@ func (s *WorkflowService) executeGroupMention(
 		RunUID:              latestRun.UID,
 		NodeKey:             "group_mention",
 		NodeName:            "群聊 @对话 — " + targetBot.Name,
-		Prompt:              prompt,
+		Prompt:              PrependMemoryRulesToPrompt(s.db, req.ProjectUID, prompt),
 		SystemPrompt:        composeBotSystemPromptForProject(s.db, targetBot, req.ProjectUID),
 		WorkDir:             workDir,
 		Provider:            targetBot.Provider,

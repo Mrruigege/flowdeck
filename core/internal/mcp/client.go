@@ -648,9 +648,56 @@ func (c *Client) callSSE(ctx context.Context, srv domain.MCPServer, toolName str
 
 // ==================== Helpers & Standard mcpServers Config Export ====================
 
+// SanitizeMCPServerKey converts an arbitrary display name into a CLI-safe ASCII key
+// compatible with Claude Code (--mcp-config / --allowedTools mcp__<key>__*), Codex TOML
+// (-c mcp_servers.<key>...), and ACP clients.
+func SanitizeMCPServerKey(name, fallbackUID string) string {
+	raw := strings.TrimSpace(name)
+	var b strings.Builder
+	for _, r := range raw {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-':
+			b.WriteRune(r)
+		case r == ' ' || r == '.' || r == '/' || r == ':':
+			b.WriteRune('_')
+		}
+	}
+	key := strings.Trim(b.String(), "_-")
+	if key == "" {
+		uid := strings.TrimSpace(fallbackUID)
+		if uid != "" {
+			key = "mcp_" + uid
+		} else {
+			key = "mcp_server"
+		}
+	}
+	return key
+}
+
 // BuildMCPConfigMap converts FlowDeck MCPServer entries into the standard {"mcpServers": {...}} structure
-// accepted by Claude Code (--mcp-config), Cursor, Claude Desktop, and Windsurf.
+// accepted by Claude Code (--mcp-config), Codex CLI (-c mcp_servers.*), Cursor, and Windsurf.
 func BuildMCPConfigMap(servers []domain.MCPServer) map[string]any {
+	return buildMCPConfigMap(servers, true)
+}
+
+// BuildMCPConfigMapRedacted exports standard {"mcpServers": {...}} JSON without expanding ${ENV}
+// references and with sensitive header/env values masked so secrets are never leaked by export endpoints.
+func BuildMCPConfigMapRedacted(servers []domain.MCPServer) map[string]any {
+	return buildMCPConfigMap(servers, false)
+}
+
+func maskSecretMapValue(k, v string) string {
+	low := strings.ToLower(strings.TrimSpace(k))
+	if strings.Contains(low, "auth") || strings.Contains(low, "token") || strings.Contains(low, "secret") || strings.Contains(low, "key") || strings.Contains(low, "pass") {
+		if strings.Contains(v, "${") {
+			return v
+		}
+		return "***REDACTED***"
+	}
+	return v
+}
+
+func buildMCPConfigMap(servers []domain.MCPServer, expandSecrets bool) map[string]any {
 	mcpServers := make(map[string]any, len(servers))
 	for _, s := range servers {
 		if !s.Enabled {
@@ -662,38 +709,57 @@ func BuildMCPConfigMap(servers []domain.MCPServer) map[string]any {
 			entry["type"] = "http"
 			entry["url"] = s.URL
 			if hdrs := parseStringMap(s.HeadersJSON); len(hdrs) > 0 {
-				expanded := make(map[string]string, len(hdrs))
+				out := make(map[string]string, len(hdrs))
 				for k, v := range hdrs {
-					expanded[k] = expandEnv(v)
+					if expandSecrets {
+						out[k] = expandEnv(v)
+					} else {
+						out[k] = maskSecretMapValue(k, v)
+					}
 				}
-				entry["headers"] = expanded
+				entry["headers"] = out
 			}
 		case "sse":
 			entry["type"] = "sse"
 			entry["url"] = s.URL
 			if hdrs := parseStringMap(s.HeadersJSON); len(hdrs) > 0 {
-				expanded := make(map[string]string, len(hdrs))
+				out := make(map[string]string, len(hdrs))
 				for k, v := range hdrs {
-					expanded[k] = expandEnv(v)
+					if expandSecrets {
+						out[k] = expandEnv(v)
+					} else {
+						out[k] = maskSecretMapValue(k, v)
+					}
 				}
-				entry["headers"] = expanded
+				entry["headers"] = out
 			}
 		default: // stdio
 			entry["command"] = s.Command
-			var args []string
+			args := []string{}
 			if strings.TrimSpace(s.ArgsJSON) != "" {
 				_ = json.Unmarshal([]byte(s.ArgsJSON), &args)
 			}
+			if args == nil {
+				args = []string{}
+			}
 			entry["args"] = args
 			if envMap := parseStringMap(s.EnvJSON); len(envMap) > 0 {
-				expanded := make(map[string]string, len(envMap))
+				out := make(map[string]string, len(envMap))
 				for k, v := range envMap {
-					expanded[k] = expandEnv(v)
+					if expandSecrets {
+						out[k] = expandEnv(v)
+					} else {
+						out[k] = maskSecretMapValue(k, v)
+					}
 				}
-				entry["env"] = expanded
+				entry["env"] = out
 			}
 		}
-		mcpServers[s.Name] = entry
+		key := SanitizeMCPServerKey(s.Name, s.UID)
+		if _, exists := mcpServers[key]; exists && s.UID != "" {
+			key = key + "_" + s.UID
+		}
+		mcpServers[key] = entry
 	}
 	return map[string]any{"mcpServers": mcpServers}
 }

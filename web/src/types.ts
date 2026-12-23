@@ -1,4 +1,4 @@
-export type Scope = 'PERSONAL' | 'TEAM';
+export type Scope = 'PERSONAL';
 
 export interface WorkspaceSession {
   uid: string;
@@ -8,13 +8,12 @@ export interface WorkspaceSession {
   worktreePath: string;
   branchName: string;
   baseCommit?: string;
-  mode: 'FREE' | 'TEAM_TASK' | 'PIPELINE' | string;
+  mode: 'FREE' | 'PIPELINE' | string;
   status: string;
   agentCommand: string;
   projectUid?: string;
   requirementUid?: string;
   requirementCode?: string;
-  teamRequirementUid?: string;
   workflowRunUid?: string;
   lastActiveAt?: string;
   createdAt: string;
@@ -57,8 +56,6 @@ export interface Project {
   baseBranch: string;
   branchPrefix: string;
   mergeStrategy: string;
-  ownerUid?: string;
-  ownerName?: string;
   projectRules?: string;
   repositories?: ProjectRepository[];
   createdAt: string;
@@ -77,15 +74,8 @@ export interface Requirement {
   sourceType: string;
   sourceRef?: string;
   repoPath?: string;
-  assigneeUid?: string;
   assignee?: string;
-  creatorUid?: string;
-  creatorName?: string;
-  reviewerUid?: string;
-  reviewerName?: string;
   executionMode: string;
-  originUid?: string;
-  promotedToUid?: string;
   createdAt: string;
 }
 
@@ -97,13 +87,12 @@ export interface BotAgent {
   name: string;
   avatar?: string;
   description: string;
-  executorKind: 'builtin_api' | 'local_cli' | 'local_ollama' | 'remote_runner';
+  executorKind: 'builtin_api' | 'local_cli' | 'local_ollama';
   provider: string;
   model: string;
   baseUrl?: string;
   apiKeyEnv?: string;
   systemPrompt?: string;
-  runnerTag?: string;
   skillUidsCsv?: string;
   mcpServerUidsCsv?: string;
   mcpToolUidsCsv?: string;
@@ -152,6 +141,12 @@ export interface WorkflowRun {
   baseCommit?: string;
   mergedCommit?: string;
   nodeBotOverridesJson?: string;
+  runMode?: 'PIPELINE' | 'AUTONOMOUS' | string;
+  refereeBotUid?: string;
+  memberBotUidsJson?: string;
+  maxTurns?: number;
+  currentTurn?: number;
+  autonomousGoal?: string;
   dryRun: boolean;
   errorMsg?: string;
   startedAt: string;
@@ -175,7 +170,7 @@ export interface RequirementMessage {
   runUid?: string;
   stageUid?: string;
   nodeKey?: string;
-  msgKind: 'text' | 'stage_event' | 'gate_card' | 'system' | string;
+  msgKind: 'text' | 'stage_event' | 'gate_card' | 'referee_decision' | 'system' | string;
   senderType: 'user' | 'agent' | 'system' | string;
   senderName: string;
   roleKey?: string;
@@ -253,14 +248,11 @@ export interface MemoryItem {
   spaceUid: string;
   projectUid?: string;
   scope: Scope;
-  layer?: 'TEAM_GLOBAL' | 'TEAM_PROJECT' | 'PERSONAL' | string;
+  layer?: string;
   category: string;
   title: string;
   content: string;
   pinned: boolean;
-  originUid?: string;
-  promotedToUid?: string;
-  teamSynced?: boolean;
 }
 
 export interface LocalTool {
@@ -519,33 +511,6 @@ export interface PaginatedUsageCalls {
   totalPages: number;
 }
 
-export interface AuthUser {
-  uid: string;
-  username: string;
-  displayName: string;
-  email?: string;
-  role: 'ADMIN' | 'MAINTAINER' | 'MEMBER' | 'VIEWER' | string;
-  active: boolean;
-  createdAt?: string;
-}
-
-export interface RunnerNode {
-  uid: string;
-  name: string;
-  ownerUid?: string;
-  tagsCsv?: string;
-  osArch?: string;
-  status: 'ONLINE' | 'BUSY' | 'OFFLINE' | string;
-  lastHeartbeatAt?: string;
-  createdAt?: string;
-}
-
-export interface TeamConnectionState {
-  serverUrl: string;
-  token: string;
-  user: AuthUser;
-}
-
 export interface SourceUsageStat {
   source: 'chat' | 'group_mention' | 'pipeline' | 'autopilot' | string;
   label: string;
@@ -612,22 +577,6 @@ export interface StageBottleneckStat {
   avgDurationMs: number;
 }
 
-export interface MemberUsageStat {
-  userUid: string;
-  username: string;
-  displayName: string;
-  role: string;
-  assignedReqs: number;
-  doneReqs: number;
-  waitingReqs: number;
-  runningReqs: number;
-  calls: number;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  estimatedCostUsd: number;
-}
-
 export interface AnalyticsOverview {
   windowDays: number;
   totalRequirements: number;
@@ -650,7 +599,6 @@ export interface AnalyticsOverview {
   estimatedCostUsd: number;
   todayCostUsd: number;
   unreadInbox: number;
-  onlineRunners: number;
   mcpTotalCalls: number;
   mcpSuccessCalls: number;
   mcpAvgLatencyMs: number;
@@ -658,7 +606,6 @@ export interface AnalyticsOverview {
   modelStats: ModelUsageStat[];
   sourceBreakdown: SourceUsageStat[];
   projectStats: ProjectUsageStat[];
-  memberStats?: MemberUsageStat[];
   dailyUsage: DailyUsagePoint[];
   mcpTopTools: MCPToolUsageStat[];
   recentCalls: RecentUsageRecord[];

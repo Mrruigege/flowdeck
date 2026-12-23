@@ -16,15 +16,12 @@ import {
   Sparkles,
   Star,
   Terminal,
-  User,
-  Users,
   Workflow,
   X,
   Zap,
 } from 'lucide-react';
 import type {
   AnalyticsOverview,
-  AuthUser,
   BotAgent,
   ChatSession,
   LocalTool,
@@ -46,16 +43,9 @@ export type PersonalNavTab =
   | 'pipelines'
   | 'mcp'
   | 'skills'
-  | 'memories'
-  | 'team_pull'
-  | 'team_admin';
+  | 'memories';
 
 interface HomeOverviewProps {
-  spaceMode?: 'personal' | 'team';
-  onlineRunners?: number;
-  dbDriver?: string;
-  teamUsers?: AuthUser[];
-  currentUser?: AuthUser | null;
   projects: Project[];
   requirements: Requirement[];
   runs: WorkflowRun[];
@@ -68,7 +58,6 @@ interface HomeOverviewProps {
   tools: LocalTool[];
   onNavigate: (tab: PersonalNavTab) => void;
   onOpenProject: (projectUid: string, reqUid?: string) => void;
-  onFilterByMember?: (assigneeUid: string) => void;
   onOpenChatSession: (sessionUid: string) => void;
   onLaunchGroup: (projectUid?: string) => void;
   onAddProject: () => void;
@@ -109,11 +98,6 @@ function formatCompactTime(iso?: string): string {
 }
 
 export function HomeOverview({
-  spaceMode = 'personal',
-  onlineRunners = 0,
-  dbDriver = 'sqlite',
-  teamUsers = [],
-  currentUser = null,
   projects,
   requirements,
   runs,
@@ -126,7 +110,6 @@ export function HomeOverview({
   tools,
   onNavigate,
   onOpenProject,
-  onFilterByMember,
   onOpenChatSession,
   onLaunchGroup,
   onAddProject,
@@ -136,64 +119,8 @@ export function HomeOverview({
   const [projFilterMode, setProjFilterMode] = useState<'active' | 'pinned'>('active');
   const [projQuery, setProjQuery] = useState('');
   const [activityTab, setActivityTab] = useState<'reqs' | 'chats'>('reqs');
-  const [teamViewScope, setTeamViewScope] = useState<'all' | 'mine'>('all');
 
-  const isTeam = spaceMode === 'team';
-
-  const matchesMember = (r: Requirement, u: AuthUser): boolean => {
-    if (r.assigneeUid && r.assigneeUid === u.uid) return true;
-    if (!r.assigneeUid && r.assignee) {
-      const low = r.assignee.trim().toLowerCase();
-      return low === u.username.toLowerCase() || (!!u.displayName && low === u.displayName.toLowerCase());
-    }
-    return false;
-  };
-
-  const scopedRequirements = useMemo(() => {
-    if (!isTeam || teamViewScope === 'all' || !currentUser) return requirements;
-    return requirements.filter(
-      (r) =>
-        matchesMember(r, currentUser) ||
-        r.reviewerUid === currentUser.uid ||
-        r.creatorUid === currentUser.uid,
-    );
-  }, [isTeam, teamViewScope, currentUser, requirements]);
-
-  const memberWorkloads = useMemo(() => {
-    if (!isTeam) return [];
-    const activeUsers = teamUsers.filter((u) => u.active !== false);
-    const list = activeUsers.map((u) => {
-      let total = 0;
-      let running = 0;
-      let waiting = 0;
-      let done = 0;
-      for (const r of requirements) {
-        if (!matchesMember(r, u)) continue;
-        total++;
-        const isWaiting =
-          r.status === 'WAITING_REVIEW' ||
-          runs.some((run) => run.requirementUid === r.uid && run.status === 'WAITING_APPROVAL');
-        const isRunning =
-          r.status === 'RUNNING' ||
-          runs.some((run) => run.requirementUid === r.uid && run.status === 'RUNNING');
-        if (r.status === 'DONE') done++;
-        else if (isWaiting) waiting++;
-        else if (isRunning) running++;
-      }
-      return { user: u, total, running, waiting, done };
-    });
-    return list.sort((a, b) => {
-      if (b.waiting !== a.waiting) return b.waiting - a.waiting;
-      if (b.running !== a.running) return b.running - a.running;
-      if (b.total !== a.total) return b.total - a.total;
-      return (a.user.displayName || a.user.username).localeCompare(b.user.displayName || b.user.username);
-    });
-  }, [isTeam, teamUsers, requirements, runs]);
-
-  const unassignedCount = useMemo(() => {
-    if (!isTeam) return 0;
-    return requirements.filter((r) => !r.assigneeUid && !r.assignee?.trim()).length;
-  }, [isTeam, requirements]);
+  const scopedRequirements = requirements;
 
   const pinnedSet = useMemo(() => new Set(pinnedUids), [pinnedUids]);
 
@@ -316,29 +243,9 @@ export function HomeOverview({
       {/* Top Bar */}
       <div className="ws-topbar">
         <div className="ws-topbar-left">
-          <h2 className="ws-title">{isTeam ? '团队概览' : '个人概览'}</h2>
-          {isTeam && currentUser ? (
-            <div className="usage-window-tabs">
-              <button
-                type="button"
-                className={`usage-window-tab ${teamViewScope === 'all' ? 'active' : ''}`}
-                onClick={() => setTeamViewScope('all')}
-              >
-                全部团队
-              </button>
-              <button
-                type="button"
-                className={`usage-window-tab ${teamViewScope === 'mine' ? 'active' : ''}`}
-                onClick={() => setTeamViewScope('mine')}
-              >
-                与我相关
-              </button>
-            </div>
-          ) : null}
+          <h2 className="ws-title">工作台概览</h2>
           <span className="muted" style={{ fontSize: 12 }}>
-            {isTeam
-              ? `团队云端协作空间 · ${(dbDriver || 'mysql').toUpperCase()} · 在线 Runner ${onlineRunners} 台`
-              : '本机私有 AI 多 Agent 研发工作台'}
+            本机私有 AI 多 Agent 研发工作台
           </span>
         </div>
         <div className="ws-topbar-right">
@@ -422,106 +329,35 @@ export function HomeOverview({
           <button
             type="button"
             className="home-kpi-card"
-            onClick={() => onNavigate(isTeam ? 'team_admin' : 'bots')}
+            onClick={() => onNavigate('bots')}
           >
             <div className="home-kpi-top">
-              <span className="muted">{isTeam ? '云端 Runner 算力' : '本机 AI 引擎'}</span>
+              <span className="muted">本机 AI 引擎</span>
               <Terminal size={14} color="var(--green)" />
             </div>
-            {isTeam ? (
-              <>
-                <div className="home-kpi-val mono">
-                  {onlineRunners}
-                  <span className="home-kpi-unit">在线节点</span>
-                </div>
-                <div className="home-kpi-sub">
-                  团队共有 {bots.length} 个云端 Bot · 点击管理 Runner →
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="home-kpi-val mono">
-                  {readyCliAgents.length}
-                  <span className="home-kpi-unit">/ {cliAgents.length || 25} 就绪</span>
-                </div>
-                <div className="home-engine-chips">
-                  {readyCliAgents.length === 0 ? (
-                    <span className="muted" style={{ fontSize: 11 }}>点击查看全部 CLI / ACP 引擎</span>
-                  ) : (
-                    <>
-                      {readyCliAgents.slice(0, 3).map((t) => (
-                        <span key={t.id || t.command} className="home-mini-chip mono">
-                          <span className="dot is-done" style={{ width: 5, height: 5 }} />
-                          {t.command}
-                        </span>
-                      ))}
-                      {readyCliAgents.length > 3 && (
-                        <span className="home-mini-chip mono">+{readyCliAgents.length - 3}</span>
-                      )}
-                    </>
+            <div className="home-kpi-val mono">
+              {readyCliAgents.length}
+              <span className="home-kpi-unit">/ {cliAgents.length || 25} 就绪</span>
+            </div>
+            <div className="home-engine-chips">
+              {readyCliAgents.length === 0 ? (
+                <span className="muted" style={{ fontSize: 11 }}>点击查看全部 CLI / ACP 引擎</span>
+              ) : (
+                <>
+                  {readyCliAgents.slice(0, 3).map((t) => (
+                    <span key={t.id || t.command} className="home-mini-chip mono">
+                      <span className="dot is-done" style={{ width: 5, height: 5 }} />
+                      {t.command}
+                    </span>
+                  ))}
+                  {readyCliAgents.length > 3 && (
+                    <span className="home-mini-chip mono">+{readyCliAgents.length - 3}</span>
                   )}
-                </div>
-              </>
-            )}
+                </>
+              )}
+            </div>
           </button>
         </section>
-
-        {/* Layer 1.5 (Team Space only): Member Workload Strip — click any member to inspect their requirements */}
-        {isTeam && (memberWorkloads.length > 0 || unassignedCount > 0) && (
-          <section className="panel-box team-member-workload-panel">
-            <div className="home-section-head" style={{ marginBottom: 8 }}>
-              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <Users size={14} color="var(--accent)" />
-                团队成员与需求负载
-              </strong>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {unassignedCount > 0 && (
-                  <button
-                    type="button"
-                    className="pill is-amber"
-                    style={{ cursor: 'pointer', border: 'none' }}
-                    onClick={() => onFilterByMember?.('__unassigned__')}
-                    title="点击查看未指派负责人的历史需求"
-                  >
-                    未指派 {unassignedCount} 个 →
-                  </button>
-                )}
-                <span className="muted" style={{ fontSize: 11.5 }}>点击成员查看其名下需求</span>
-              </div>
-            </div>
-            <div className="team-member-workload-grid">
-              {memberWorkloads.map(({ user, total, running, waiting, done }) => {
-                const label = user.displayName || user.username;
-                const isMe = currentUser?.uid === user.uid;
-                return (
-                  <button
-                    key={user.uid}
-                    type="button"
-                    className={`team-member-card ${isMe ? 'is-me' : ''} ${waiting > 0 ? 'has-wait' : ''}`}
-                    onClick={() => onFilterByMember?.(user.uid)}
-                  >
-                    <div className="team-member-card-top">
-                      <span className="team-member-avatar">{label.slice(0, 1).toUpperCase()}</span>
-                      <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
-                        <div className="team-member-name">
-                          {label}
-                          {isMe && <span className="pill" style={{ fontSize: 9.5, padding: '0 4px', marginLeft: 4 }}>我</span>}
-                        </div>
-                        <div className="muted mono" style={{ fontSize: 10.5 }}>@{user.username}</div>
-                      </div>
-                      <span className="team-member-total mono">{total}</span>
-                    </div>
-                    <div className="team-member-card-stats">
-                      <span className={running > 0 ? 'is-accent' : 'muted'}>进行 {running}</span>
-                      <span className={waiting > 0 ? 'is-amber' : 'muted'}>待审 {waiting}</span>
-                      <span className={done > 0 ? 'is-green' : 'muted'}>完成 {done}</span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-        )}
 
         {/* Layer 2: Balanced 2-Column Main Workbench */}
         <div className="home-main-grid">
@@ -531,7 +367,7 @@ export function HomeOverview({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <FolderGit2 size={14} color="var(--accent)" />
-                  {isTeam ? '团队项目' : '本地项目'}
+                  本地项目
                 </strong>
                 <div className="usage-window-tabs">
                   <button
@@ -624,11 +460,6 @@ export function HomeOverview({
                               {reqCnt} 需求
                             </span>
                           )}
-                          {isTeam && p.ownerName && (
-                            <span className="member-pill" title="项目负责人">
-                              <User size={9} /> {p.ownerName}
-                            </span>
-                          )}
                         </div>
                         <div className="home-proj-path mono" title={p.repoPath || p.description}>
                           {p.repoPath || p.description || p.code}
@@ -657,7 +488,7 @@ export function HomeOverview({
               <span className="muted" style={{ fontSize: 11.5 }}>
                 {rankedProjects.length > MAX_OVERVIEW_PROJECTS
                   ? `已展示最活跃的前 ${MAX_OVERVIEW_PROJECTS} / ${rankedProjects.length} 个项目`
-                  : `共 ${projects.length} 个${isTeam ? '团队' : '本地'}项目 · 点击星标可置顶常用仓库`}
+                  : `共 ${projects.length} 个本地项目 · 点击星标可置顶常用仓库`}
               </span>
               {rankedProjects.length > MAX_OVERVIEW_PROJECTS ? (
                 <button type="button" className="btn btn-xs" onClick={() => onNavigate('projects')}>
@@ -695,11 +526,6 @@ export function HomeOverview({
                         <strong style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {r.title}
                         </strong>
-                        {isTeam && (
-                          <span className={`member-pill ${!r.assignee ? 'is-missing' : ''}`}>
-                            <User size={9} /> {r.assignee || '未指派'}
-                          </span>
-                        )}
                       </div>
                       <span className="muted" style={{ fontSize: 11.5, flexShrink: 0 }}>审阅 →</span>
                     </button>
@@ -716,7 +542,7 @@ export function HomeOverview({
                     className={`usage-subtab ${activityTab === 'reqs' ? 'active' : ''}`}
                     onClick={() => setActivityTab('reqs')}
                   >
-                    <Workflow size={12} /> {isTeam && teamViewScope === 'mine' ? '与我相关需求' : '最近需求群'} ({scopedRequirements.length})
+                    <Workflow size={12} /> 最近需求群 ({scopedRequirements.length})
                   </button>
                   <button
                     type="button"
@@ -765,11 +591,6 @@ export function HomeOverview({
                             </strong>
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                            {isTeam && (
-                              <span className={`member-pill ${!r.assignee ? 'is-missing' : ''}`}>
-                                <User size={9} /> {r.assignee || '未指派'}
-                              </span>
-                            )}
                             {proj && <span className="muted" style={{ fontSize: 11 }}>{proj.name}</span>}
                             <span className="pill">{r.status}</span>
                           </div>
@@ -832,7 +653,7 @@ export function HomeOverview({
         <section className="home-equip-bar">
           <span className="muted" style={{ fontSize: 11.5 }}>能力与配置：</span>
           <button type="button" className="btn btn-xs" onClick={() => onNavigate('bots')}>
-            <Bot size={11} /> {isTeam ? '团队 BOTS' : '我的 BOTS'} ({bots.length})
+            <Bot size={11} /> 我的 BOTS ({bots.length})
           </button>
           <button type="button" className="btn btn-xs" onClick={() => onNavigate('pipelines')}>
             <Workflow size={11} /> 流程模版 ({templates.length})

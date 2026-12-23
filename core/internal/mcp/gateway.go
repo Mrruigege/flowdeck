@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Mrruigege/flowdeck/core/internal/domain"
+	"github.com/Mrruigege/flowdeck/core/internal/netguard"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -573,6 +574,9 @@ func expandEnv(v string) string {
 		m := envExpandRe.FindStringSubmatch(match)
 		if len(m) < 2 {
 			return match
+		}
+		if netguard.IsSensitiveEnvKey(m[1]) {
+			return ""
 		}
 		return os.Getenv(m[1])
 	})

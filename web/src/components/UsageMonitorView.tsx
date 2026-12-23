@@ -77,8 +77,7 @@ const SOURCE_COLORS: Record<string, string> = {
   autopilot: 'var(--amber)',
 };
 
-export function UsageMonitorView({ spaceMode = 'personal' }: { spaceMode?: 'personal' | 'team' }) {
-  const isTeam = spaceMode === 'team';
+export function UsageMonitorView() {
   const [windowDays, setWindowDays] = useState<number>(7);
   const [data, setData] = useState<AnalyticsOverview | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -87,7 +86,7 @@ export function UsageMonitorView({ spaceMode = 'personal' }: { spaceMode?: 'pers
   const [chartMetric, setChartMetric] = useState<'tokens' | 'calls'>('tokens');
   const [hoverDay, setHoverDay] = useState<DailyUsagePoint | null>(null);
   const [rankTab, setRankTab] = useState<'bots' | 'models' | 'stages'>('bots');
-  const [rightTab, setRightTab] = useState<'projects' | 'members' | 'mcp'>(isTeam ? 'members' : 'projects');
+  const [rightTab, setRightTab] = useState<'projects' | 'mcp'>('projects');
 
   // Server-side paginated AI call traces (default 10 rows/page)
   const [traceSource, setTraceSource] = useState<string>('all');
@@ -586,15 +585,6 @@ export function UsageMonitorView({ spaceMode = 'personal' }: { spaceMode?: 'pers
           <section className="panel-box">
             <div className="home-section-head">
               <div className="usage-subtabs">
-                {isTeam && (
-                  <button
-                    type="button"
-                    className={`usage-subtab ${rightTab === 'members' ? 'active' : ''}`}
-                    onClick={() => setRightTab('members')}
-                  >
-                    <Users size={12} /> 按成员统计
-                  </button>
-                )}
                 <button
                   type="button"
                   className={`usage-subtab ${rightTab === 'projects' ? 'active' : ''}`}
@@ -611,48 +601,6 @@ export function UsageMonitorView({ spaceMode = 'personal' }: { spaceMode?: 'pers
                 </button>
               </div>
             </div>
-
-            {rightTab === 'members' && (
-              (data?.memberStats || []).length === 0 ? (
-                <div className="home-empty-inline">
-                  <Users size={14} className="muted" />
-                  <span>当前时间窗口内暂无成员统计数据</span>
-                </div>
-              ) : (
-                <div className="usage-table-wrap">
-                  <table className="usage-table">
-                    <thead>
-                      <tr>
-                        <th>成员</th>
-                        <th className="num">负责需求 (完成)</th>
-                        <th className="num">AI 调用</th>
-                        <th className="num">总 Token</th>
-                        <th className="num">参考成本</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(data?.memberStats || []).map((m) => (
-                        <tr key={m.userUid}>
-                          <td>
-                            <div className="usage-cell-main">{m.displayName || m.username}</div>
-                            <div className="usage-cell-sub mono">
-                              {m.userUid === '_unassigned' ? '未指派' : `@${m.username}${m.role ? ` · ${m.role}` : ''}`}
-                            </div>
-                          </td>
-                          <td className="num mono">
-                            {m.assignedReqs}
-                            <span className="muted"> ({m.doneReqs})</span>
-                          </td>
-                          <td className="num mono">{m.calls}</td>
-                          <td className="num mono">{formatTokensCompact(m.totalTokens)}</td>
-                          <td className="num mono">{formatUSD(m.estimatedCostUsd)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )
-            )}
 
             {rightTab === 'projects' && (
               (data?.projectStats || []).length === 0 ? (

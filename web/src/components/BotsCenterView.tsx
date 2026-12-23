@@ -28,6 +28,7 @@ import { fetchAPI, streamPostSSE } from '../api';
 import type { BotAgent, LocalTool, MCPHttpGroup, MCPServer, MCPTool, SkillDefinition, ToolStep } from '../types';
 import { executorMeta } from '../utils/workflow';
 import { BotAvatar, BotAvatarPicker } from './BotAvatar';
+import { confirmAction } from './ConfirmDialog';
 import {
   AgentStreamCard,
   applyToolResult,
@@ -503,7 +504,13 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
   };
 
   const handleDelete = async (bot: BotAgent) => {
-    if (!window.confirm(`确定删除 Bot「${bot.name}」？`)) return;
+    const ok = await confirmAction({
+      title: '删除 Bot',
+      message: `确定删除 Bot「${bot.name}」？删除后无法恢复。`,
+      confirmLabel: '确认删除',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await fetchAPI(`/api/v1/bots/${bot.uid}`, { method: 'DELETE' });
       flash(`已删除「${bot.name}」`);
@@ -659,21 +666,18 @@ export function BotsCenterView({ bots, tools, ollamaModels = [], onDataChanged }
         ? { label: 'Ollama 已就绪', ok: true, title: t.path || '' }
         : { label: 'Ollama 未安装', ok: false, title: '未检测到本机 ollama 命令' };
     }
-    if (bot.executorKind === 'builtin_api') {
-      return {
-        label: `${bot.provider || 'API'}`,
-        ok: true,
-        title: bot.apiKeyEnv ? `密钥环境变量: ${bot.apiKeyEnv}` : '内置云端 API',
-      };
-    }
-    return { label: '远程节点', ok: false, title: '需连接团队远程 Runner' };
+    return {
+      label: `${bot.provider || 'API'}`,
+      ok: true,
+      title: bot.apiKeyEnv ? `密钥环境变量: ${bot.apiKeyEnv}` : '内置云端 API',
+    };
   };
 
-  // Local-first list (put local_cli / local_ollama / builtin_api before dormant remote_runner)
+  // Local-first list (local_cli -> local_ollama -> builtin_api)
   const sortedBots = useMemo(
     () =>
       [...bots].sort((a, b) => {
-        const score = (k: BotAgent['executorKind']) => (k === 'local_cli' ? 0 : k === 'local_ollama' ? 1 : k === 'builtin_api' ? 2 : 3);
+        const score = (k: BotAgent['executorKind']) => (k === 'local_cli' ? 0 : k === 'local_ollama' ? 1 : 2);
         return score(a.executorKind) - score(b.executorKind);
       }),
     [bots],

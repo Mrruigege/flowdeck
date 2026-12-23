@@ -145,6 +145,9 @@ func (s *WorkflowService) writeStageArtifactMarkdown(
 	if strings.EqualFold(strings.TrimSpace(artKind), "GIT_DIFF") {
 		return ""
 	}
+	s.runFileMu.Lock()
+	defer s.runFileMu.Unlock()
+
 	archiveDir := s.resolveArtifactArchiveDir(run, req)
 	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
 		return ""
