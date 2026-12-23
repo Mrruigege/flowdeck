@@ -89,9 +89,10 @@ export function App() {
   const [analytics, setAnalytics] = useState<AnalyticsOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Launch Requirement Group Modal
+  // Launch Requirement Modal
   const [launchModalOpen, setLaunchModalOpen] = useState(false);
   const [launchDefaultProjUid, setLaunchDefaultProjUid] = useState<string | undefined>(undefined);
+  const [launchProjectLocked, setLaunchProjectLocked] = useState(false);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -216,6 +217,7 @@ export function App() {
   }, [refreshWorkspaceData]);
 
   const openLaunchModal = (projectUid?: string) => {
+    setLaunchProjectLocked(Boolean(projectUid));
     setLaunchDefaultProjUid(projectUid || projects[0]?.uid);
     setLaunchModalOpen(true);
   };
@@ -544,10 +546,11 @@ export function App() {
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
       />
 
-      {/* Launch Requirement Group Modal */}
+      {/* Create Requirement Modal */}
       <LaunchGroupModal
         open={launchModalOpen}
         defaultProjectUid={launchDefaultProjUid}
+        projectLocked={launchProjectLocked}
         projects={projects}
         templates={templates}
         bots={bots}

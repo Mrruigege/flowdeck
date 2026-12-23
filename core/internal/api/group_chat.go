@@ -461,3 +461,19 @@ func (s *Server) handleResumeAutonomousRun(w http.ResponseWriter, r *http.Reques
 	}
 	writeOK(w, run)
 }
+
+// POST /api/v1/requirements/refine — asks a read-only local Agent to inspect the project repository
+// and enrich a brief requirement idea into a structured title & description before launch.
+func (s *Server) handleRefineRequirement(w http.ResponseWriter, r *http.Request) {
+	var in service.RefineRequirementInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	res, err := s.workflow.RefineRequirement(r.Context(), in)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, res)
+}

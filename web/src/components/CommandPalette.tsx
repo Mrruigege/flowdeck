@@ -80,11 +80,11 @@ export function CommandPalette({
       {
         id: 'act-launch-group',
         group: '快捷操作',
-        title: '发起新需求群',
-        subtitle: '拉起多 Agent 协作需求群与流程模板',
-        keywords: 'new requirement launch group 发起 需求',
+        title: '创建需求',
+        subtitle: '创建一个新需求并由多 Agent 协作完成',
+        keywords: 'new requirement launch group 创建 发起 需求',
         icon: <Plus size={14} color="var(--accent)" />,
-        run: () => onLaunchGroup(projects[0]?.uid),
+        run: () => onLaunchGroup(),
       },
       {
         id: 'act-new-chat',

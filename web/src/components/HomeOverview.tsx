@@ -261,9 +261,9 @@ export function HomeOverview({
           <button
             type="button"
             className="btn btn-ink btn-xs"
-            onClick={() => onLaunchGroup(visibleProjects[0]?.uid || projects[0]?.uid)}
+            onClick={() => onLaunchGroup()}
           >
-            <Plus size={12} /> 发起需求群
+            <Plus size={12} /> 创建需求
           </button>
         </div>
       </div>
@@ -475,7 +475,7 @@ export function HomeOverview({
                             onLaunchGroup(p.uid);
                           }}
                         >
-                          <Plus size={11} /> 需求群
+                          <Plus size={11} /> 创建需求
                         </button>
                       </div>
                     </div>
@@ -556,9 +556,9 @@ export function HomeOverview({
                   <button
                     type="button"
                     className="btn btn-xs"
-                    onClick={() => onLaunchGroup(visibleProjects[0]?.uid || projects[0]?.uid)}
+                    onClick={() => onLaunchGroup()}
                   >
-                    <Plus size={11} /> 发起
+                    <Plus size={11} /> 创建
                   </button>
                 ) : (
                   <button type="button" className="btn btn-xs" onClick={() => onOpenChatSession('__new__')}>

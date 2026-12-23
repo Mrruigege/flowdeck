@@ -425,7 +425,7 @@ export function ProjectsWorkspaceView({
                           <Trash2 size={11} />
                         </button>
                         <button type="button" className="btn btn-ink btn-xs" onClick={() => onLaunchGroup(p.uid)}>
-                          <Plus size={11} /> 发起需求群
+                          <Plus size={11} /> 创建需求
                         </button>
                       </div>
                     </div>
@@ -548,7 +548,7 @@ export function ProjectsWorkspaceView({
           <button
             type="button"
             className="icon-btn"
-            title="新建需求"
+            title="创建需求"
             onClick={() => onLaunchGroup(activeProject.uid)}
           >
             <Plus size={15} />
@@ -603,7 +603,7 @@ export function ProjectsWorkspaceView({
                 style={{ flex: 1, justifyContent: 'center' }}
                 onClick={() => onLaunchGroup(activeProject.uid)}
               >
-                <Plus size={12} /> 新建需求群
+                <Plus size={12} /> 创建需求
               </button>
               <button
                 type="button"
@@ -627,7 +627,7 @@ export function ProjectsWorkspaceView({
               className="proj-req-empty"
               onClick={() => onLaunchGroup(activeProject.uid)}
             >
-              + 发起首个需求群聊
+              + 创建首个需求
             </button>
           ) : (
             projectReqs.map((r) => {
@@ -757,9 +757,9 @@ export function ProjectsWorkspaceView({
         ) : (
           <div className="group-empty-state" style={{ flex: 1 }}>
             <div className="empty-state-icon"><MessageSquare size={22} /></div>
-            <strong>项目「{activeProject.name}」还没有需求群聊</strong>
+            <strong>项目「{activeProject.name}」还没有需求</strong>
             <p className="muted" style={{ maxWidth: 420, textAlign: 'center', margin: 0 }}>
-              点击下方按钮发起一个需求群，选一条流程模版并挂上你的 BOTS，自动在隔离 Worktree 里接力编码与审阅。
+              点击下方按钮创建一个需求，支持 AI 读仓自动补全详情，并由多 Agent 在隔离 Worktree 中协同编码与审阅。
             </p>
             <div style={{ display: 'flex', gap: 8 }}>
               <button
@@ -767,7 +767,7 @@ export function ProjectsWorkspaceView({
                 className="btn btn-ink"
                 onClick={() => onLaunchGroup(activeProject.uid)}
               >
-                <Plus size={13} /> 发起需求群
+                <Plus size={13} /> 创建需求
               </button>
               <button type="button" className="btn" onClick={handleCreateFreeWorktree}>
                 <Terminal size={13} /> 先开自由 Worktree 终端

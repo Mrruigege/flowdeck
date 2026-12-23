@@ -107,6 +107,7 @@ func (s *Server) routes() {
 	// Requirements & Group Chat Orchestration
 	s.mux.HandleFunc("GET /api/v1/requirements", s.handleListRequirements)
 	s.mux.HandleFunc("POST /api/v1/requirements", s.handleCreateRequirement)
+	s.mux.HandleFunc("POST /api/v1/requirements/refine", s.handleRefineRequirement)
 	s.mux.HandleFunc("POST /api/v1/requirements/launch-group", s.handleLaunchRequirementGroup)
 	s.mux.HandleFunc("POST /api/v1/requirements/{uid}/autonomous/start", s.handleStartAutonomousRun)
 	s.mux.HandleFunc("PATCH /api/v1/requirements/{uid}", s.handleUpdateRequirement)
